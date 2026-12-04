@@ -1,0 +1,189 @@
+import axios, { type AxiosError, type AxiosRequestConfig } from 'axios'
+import { ElMessage } from 'element-plus'
+
+export interface ApiError {
+  code: string
+  message: string
+  detail?: Record<string, unknown>
+  trace_id?: string
+}
+
+export const TOKEN_KEY = 'dsj_access_token'
+
+export const http = axios.create({
+  baseURL: '/api/v1',
+  timeout: 30000,
+  withCredentials: true,
+})
+
+http.interceptors.request.use((config) => {
+  const token = localStorage.getItem(TOKEN_KEY)
+  if (token) config.headers.Authorization = `Bearer ${token}`
+  return config
+})
+
+let redirecting = false
+
+/** 业务错误码 -> 可直接展示的兜底文案（docs/10 §12） */
+const CODE_TEXT: Record<string, string> = {
+  UNAUTHORIZED: '登录已过期，请重新登录',
+  FORBIDDEN: '没有权限执行该操作',
+  NOT_FOUND: '数据不存在或无权访问',
+  VALIDATION_ERROR: '参数校验失败',
+  VERSION_CONFLICT: '数据已被他人修改，请刷新后重试',
+  LOCK_HELD: '该任务正被他人编辑',
+  LOCK_LOST: '编辑锁已失效',
+  RESOURCE_IN_USE: '仍被关联使用，无法删除',
+  CHECK_FAILED: '采集失败',
+  AI_UNAVAILABLE: 'AI 服务不可用（已降级）',
+  SHARE_EXPIRED: '分享已失效',
+  RATE_LIMITED: '请求过于频繁，请稍后再试',
+}
+
+export function errorMessage(error: unknown): string {
+  const e = error as AxiosError<ApiError>
+  const data = e?.response?.data
+  if (data?.message) return data.message
+  if (data?.code && CODE_TEXT[data.code]) return CODE_TEXT[data.code]
+  if (e?.message) return e.message
+  return '请求失败'
+}
+
+/** 静默错误：不发 toast，只 reject，页面自行空态兜底 */
+export const isSilent = (error: unknown) =>
+  !!(error as { config?: AxiosRequestConfig & { silent?: boolean } })?.config?.silent
+
+http.interceptors.response.use(
+  (resp) => resp,
+  async (error: AxiosError<ApiError>) => {
+    const status = error.response?.status
+    const msg = errorMessage(error)
+    if (status === 401 && !redirecting) {
+      redirecting = true
+      localStorage.removeItem(TOKEN_KEY)
+      const back = encodeURIComponent(location.pathname + location.search)
+      if (!location.pathname.startsWith('/login')) location.href = `/login?redirect=${back}`
+      setTimeout(() => (redirecting = false), 1500)
+      return Promise.reject(error)
+    }
+    if (!(error.config as (AxiosRequestConfig & { silent?: boolean }) | undefined)?.silent) {
+      // 失败提示停留 5s，带 trace_id 便于排查（docs/11 §4）
+      const trace = error.response?.data?.trace_id
+      ElMessage({
+        type: 'error',
+        message: trace ? `${msg}（trace: ${trace.slice(0, 8)}）` : msg,
+        duration: 5000,
+        showClose: true,
+      })
+    }
+    return Promise.reject(error)
+  },
+)
+
+function cfg(extra?: Record<string, unknown>): AxiosRequestConfig {
+  return (extra || {}) as AxiosRequestConfig
+}
+
+export async function get<T = unknown>(url: string, params?: Record<string, unknown>, silent = false): Promise<T> {
+  const resp = await http.get<T>(url, cfg({ params, silent }))
+  return resp.data
+}
+
+export async function post<T = unknown>(url: string, data?: unknown, silent = false): Promise<T> {
+  const resp = await http.post<T>(url, data, cfg({ silent }))
+  return resp.data
+}
+
+export async function put<T = unknown>(url: string, data?: unknown, silent = false): Promise<T> {
+  const resp = await http.put<T>(url, data, cfg({ silent }))
+  return resp.data
+}
+
+export async function del<T = unknown>(url: string, params?: Record<string, unknown>, silent = false): Promise<T> {
+  const resp = await http.delete<T>(url, cfg({ params, silent }))
+  return resp.data
+}
+
+/** multipart 上传（Excel 导入、图片附件） */
+export async function upload<T = unknown>(url: string, file: File, field = 'file', extra?: Record<string, string>): Promise<T> {
+  const fd = new FormData()
+  fd.append(field, file)
+  for (const [k, v] of Object.entries(extra || {})) fd.append(k, v)
+  const resp = await http.post<T>(url, fd, { headers: { 'Content-Type': 'multipart/form-data' } })
+  return resp.data
+}
+
+function filenameFrom(resp: { headers?: Record<string, unknown> }, fallback: string) {
+  const cd = (resp.headers?.['content-disposition'] as string) || ''
+  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd)
+  if (!m) return fallback
+  try {
+    return decodeURIComponent(m[1])
+  } catch {
+    return m[1]
+  }
+}
+
+/**
+ * 带鉴权下载（导出 Excel / 报告导出）。
+ * 直接 window.open 无法带 Authorization 头，故用 blob 方式下载。
+ */
+export async function download(
+  url: string,
+  params: Record<string, unknown> | undefined,
+  fallbackName: string,
+): Promise<void> {
+  const resp = await http.get(url, {
+    params,
+    responseType: 'blob',
+    timeout: 120000,
+  } as AxiosRequestConfig)
+  const blob = resp.data as Blob
+  // 后端若返回 JSON（错误），提示出来
+  if (blob.type.includes('application/json')) {
+    const text = await blob.text()
+    try {
+      const j = JSON.parse(text)
+      ElMessage.error(j?.message || '下载失败')
+    } catch {
+      ElMessage.error('下载失败')
+    }
+    return
+  }
+  const name = filenameFrom(resp, fallbackName)
+  const a = document.createElement('a')
+  const href = URL.createObjectURL(blob)
+  a.href = href
+  a.download = name
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(href), 4000)
+}
+
+export interface PageResult<T> {
+  items: T[]
+  total: number
+  page: number
+  page_size: number
+  pages?: number
+}
+
+/** 空分页结果（接口缺失/失败时的兜底，避免页面白屏） */
+export function emptyPage<T>(pageSize = 20): PageResult<T> {
+  return { items: [], total: 0, page: 1, page_size: pageSize }
+}
+
+/** 静默拉取，失败返回兜底值 */
+export async function safeGet<T>(url: string, params: Record<string, unknown> | undefined, fallback: T): Promise<T> {
+  try {
+    return await get<T>(url, params, true)
+  } catch {
+    return fallback
+  }
+}
+
+/** 静默拉取分页，失败返回空页 */
+export async function safePage<T>(url: string, params?: Record<string, unknown>): Promise<PageResult<T>> {
+  return safeGet<PageResult<T>>(url, params, emptyPage<T>(Number(params?.page_size) || 20))
+}

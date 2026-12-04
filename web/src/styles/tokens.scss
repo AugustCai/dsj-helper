@@ -1,0 +1,45 @@
+// 设计令牌（docs/11-前端界面设计.md §2）
+:root {
+  --dsj-primary: #2f6bff;
+  --dsj-primary-hover: #1f5af0;
+  --dsj-primary-soft: #eaf0ff;
+  --dsj-success: #16a34a;
+  --dsj-warning: #f59e0b;
+  --dsj-danger: #dc2626;
+  --dsj-info: #6b7280;
+  --dsj-bg: #f5f7fa;
+  --dsj-surface: #ffffff;
+  --dsj-border: #e5e7eb;
+  --dsj-border-soft: #f0f2f5;
+  --dsj-text-1: #111827;
+  --dsj-text-2: #4b5563;
+  --dsj-text-3: #9ca3af;
+  --dsj-radius: 8px;
+  --dsj-radius-sm: 4px;
+  --dsj-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.06);
+  --dsj-shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.08), 0 4px 12px rgba(0, 0, 0, 0.06);
+  --dsj-sidebar-width: 220px;
+  --dsj-sidebar-collapsed: 64px;
+  --dsj-header-height: 56px;
+  --dsj-font-mono: 'SFMono-Regular', 'SF Mono', Consolas, 'Liberation Mono', Menlo, monospace;
+
+  // 覆盖 Element Plus 主色
+  --el-color-primary: #2f6bff;
+  --el-color-primary-light-3: #6b94ff;
+  --el-color-primary-light-5: #97b4ff;
+  --el-color-primary-light-7: #c3d3ff;
+  --el-color-primary-light-8: #dae3ff;
+  --el-color-primary-light-9: #eaf0ff;
+  --el-color-primary-dark-2: #1f5af0;
+  --el-color-success: #16a34a;
+  --el-color-warning: #f59e0b;
+  --el-color-danger: #dc2626;
+  --el-color-info: #6b7280;
+  --el-border-radius-base: 6px;
+  --el-font-size-base: 13px;
+  --el-text-color-primary: #111827;
+  --el-text-color-regular: #4b5563;
+  --el-text-color-secondary: #9ca3af;
+  --el-border-color-lighter: #f0f2f5;
+  --el-fill-color-light: #f7f9fc;
+}

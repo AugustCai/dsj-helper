@@ -1,0 +1,27 @@
+# 依赖与构建产物
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.pytest-files/
+backend/data/files/
+deploy/data/
+deploy/backup/
+deploy/logs/
+deploy/.env
+backend/.env
+*.log
+
+# 系统文件
+.DS_Store
+.idea/
+.vscode/
+
+# 离线交付产物（体积大，走构建脚本产出，不入库）
+deploy/images/
+dist/
+dist.zip
+*.tgz
+*.tar.gz

@@ -1,0 +1,37 @@
+"""集中导入全部 ORM model，供 `Base.metadata.create_all()` / Alembic 自动发现。
+
+各模块 model 就绪后由 root 在此登记；子智能体**不要修改本文件**。
+"""
+from app.db.base import Base
+
+_MODELS = [
+    "app.modules.user.models",
+    "app.modules.datasource.models",
+    "app.modules.resource.models",
+    "app.modules.project.models",
+    "app.modules.inspect.models",
+    "app.modules.alert.models",
+    "app.modules.task.models",
+    "app.modules.ai.models",
+    "app.modules.report.models",
+    "app.modules.dashboard.models",
+    "app.modules.applink.models",
+    "app.modules.audit.models",
+    "app.modules.file.models",
+    "app.modules.notify.channels",   # sys_notify_config（通知渠道配置）
+]
+
+
+def import_all_models() -> None:
+    import importlib
+
+    for path in _MODELS:
+        try:
+            importlib.import_module(path)
+        except ImportError:
+            continue
+
+
+def metadata():
+    import_all_models()
+    return Base.metadata

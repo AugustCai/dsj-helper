@@ -1,0 +1,50 @@
+# 后端镜像（api + worker 共用同一镜像，启动命令不同）
+# 构建（在仓库根目录）：docker build --platform linux/amd64 -f deploy/Dockerfile.api -t dsj-helper/api:1.0.0 backend/
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Shanghai \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+# 安装源（构建机可联网时使用；离线镜像内不会访问网络）
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+WORKDIR /app
+
+# curl 用于容器健康检查；tzdata 保证 TZ 生效
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+# 依赖：若构建上下文含 wheels/（离线包），则完全离线安装
+COPY requirements.txt ./
+COPY wheels/ /tmp/wheels/
+RUN if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
+        echo "使用离线 wheels 安装依赖"; \
+        pip install --no-index --find-links /tmp/wheels -r requirements.txt; \
+    else \
+        echo "wheels/ 为空，从 PyPI 安装依赖（构建机可联网时使用）"; \
+        (pip install -i "${PIP_INDEX_URL}" --timeout 120 --retries 5 -r requirements.txt \
+          || pip install --timeout 120 --retries 5 -r requirements.txt); \
+    fi \
+    && rm -rf /tmp/wheels
+
+COPY app ./app
+COPY migrations ./migrations
+COPY pytest.ini ./pytest.ini
+COPY scripts ./scripts
+
+# 非 root 运行
+RUN groupadd --system --gid 10001 dsj \
+    && useradd --system --uid 10001 --gid dsj --home /app --shell /usr/sbin/nologin dsj \
+    && mkdir -p /app/data/files /app/logs \
+    && chown -R dsj:dsj /app
+USER 10001
+
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=5 \
+    CMD curl -fs http://127.0.0.1:8000/api/v1/healthz || exit 1
+
+CMD ["sh", "-c", "alembic -c migrations/alembic.ini upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"]

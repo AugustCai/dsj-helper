@@ -1,0 +1,433 @@
+"""看板业务层（docs/08）：看板 CRUD、从模板复制、批量布局、组件 CRUD、首页概览/趋势。"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.errors import forbidden, not_found, validation_error
+from app.core.logging import get_logger
+from app.core.timeutil import as_iso, local_date_of, now_utc, today_local
+from app.core.permissions import CurrentUser, SCOPE_ALL
+from app.db.seed_templates import BOARD_TEMPLATES
+from app.modules.dashboard import datasets
+from app.modules.dashboard.models import BOARD_GLOBAL, BOARD_PERSONAL, BOARD_PROJECT, BOARD_TEMPLATE, Board, BoardWidget
+from app.modules.dashboard.registry import default_config, default_layout, get_widget_type
+
+logger = get_logger(__name__)
+
+
+# ====================================================================== 序列化
+def serialize_widget(w: BoardWidget) -> dict[str, Any]:
+    return {
+        "id": w.id,
+        "board_id": w.board_id,
+        "widget_type": w.widget_type,
+        "title": w.title,
+        "config": w.config_json or {},
+        "layout": w.layout_json or {},
+        "sort": w.sort,
+        "auto_refresh": w.auto_refresh,
+    }
+
+
+def serialize_board(board: Board, *, widgets: list[BoardWidget] | None = None, user: CurrentUser | None = None) -> dict[str, Any]:
+    out = {
+        "id": board.id,
+        "name": board.name,
+        "board_type": board.board_type,
+        "scope_type": board.scope_type,
+        "scope_id": board.scope_id,
+        "owner_id": board.owner_id,
+        "template_id": board.template_id,
+        "is_default": bool(board.is_default),
+        "visibility": board.visibility,
+        "collapse": board.collapse,
+        "updated_at": as_iso(board.updated_at),
+        "created_at": as_iso(board.created_at),
+    }
+    if widgets is not None:
+        out["widgets"] = [serialize_widget(w) for w in widgets]
+        out["widget_count"] = len(widgets)
+    if user is not None:
+        out["editable"] = can_edit_board(board, user)
+    return out
+
+
+def can_edit_board(board: Board, user: CurrentUser) -> bool:
+    if user.is_admin:
+        return True
+    if board.board_type == BOARD_GLOBAL:
+        return user.has("board:global:edit")
+    if board.board_type == BOARD_TEMPLATE:
+        return user.has("board:global:edit")
+    return board.owner_id == user.id
+
+
+def _get_board(db: Session, board_id: int, user: CurrentUser, *, need_edit: bool = False) -> Board:
+    board = db.get(Board, board_id)
+    if board is None:
+        raise not_found("看板")
+    if board.board_type == BOARD_TEMPLATE:
+        if not (user.is_admin or user.has("board:global:edit")):
+            raise not_found("看板")
+    elif board.visibility == "private" and board.owner_id != user.id and not user.is_admin:
+        raise not_found("看板")
+    if need_edit and not can_edit_board(board, user):
+        raise forbidden("无权编辑该看板")
+    return board
+
+
+def list_boards(db: Session, user: CurrentUser, *, board_type: str | None = None, scope_id: int | None = None) -> list[dict[str, Any]]:
+    stmt = select(Board)
+    if board_type:
+        stmt = stmt.where(Board.board_type == board_type)
+    if scope_id:
+        stmt = stmt.where(Board.scope_id == scope_id)
+    if not user.is_admin:
+        visible = [Board.owner_id == user.id, Board.visibility.in_(["team", "public"])]
+        if user.has("board:global:edit"):
+            visible.append(Board.board_type.in_([BOARD_GLOBAL, BOARD_TEMPLATE]))
+        stmt = stmt.where(Board.board_type != BOARD_TEMPLATE) if not user.has("board:global:edit") else stmt
+        from sqlalchemy import or_
+
+        stmt = stmt.where(or_(*visible))
+    boards = list(db.execute(stmt.order_by(Board.board_type.asc(), Board.id.asc())).scalars().all())
+    counts = dict(
+        db.execute(select(BoardWidget.board_id, func.count()).group_by(BoardWidget.board_id)).all()
+    )
+    return [serialize_board(b, user=user) | {"widget_count": int(counts.get(b.id, 0))} for b in boards]
+
+
+def _template_defs() -> dict[str, dict[str, Any]]:
+    return {t["key"]: t for t in BOARD_TEMPLATES}
+
+
+def create_board(
+    db: Session,
+    user: CurrentUser,
+    *,
+    name: str,
+    board_type: str = BOARD_PERSONAL,
+    template_id: int | None = None,
+    template_key: str | None = None,
+    scope_type: str | None = None,
+    scope_id: int | None = None,
+    visibility: str = "private",
+    is_default: bool = False,
+) -> Board:
+    if board_type not in (BOARD_PERSONAL, BOARD_PROJECT, BOARD_GLOBAL):
+        raise validation_error("非法的看板类型")
+    if board_type == BOARD_GLOBAL and not (user.is_admin or user.has("board:global:edit")):
+        raise forbidden("无权创建全体大板")
+    board = Board(
+        name=(name or "未命名看板")[:128],
+        board_type=board_type,
+        scope_type=scope_type or ("project" if board_type == BOARD_PROJECT else ("all" if board_type == BOARD_GLOBAL else "self")),
+        scope_id=scope_id if scope_id is not None else (user.id if board_type == BOARD_PERSONAL else None),
+        owner_id=user.id,
+        template_id=template_id,
+        is_default=is_default,
+        visibility=visibility,
+        created_at=now_utc(),
+        updated_at=now_utc(),
+    )
+    db.add(board)
+    db.flush()
+
+    template_widgets: list[dict[str, Any]] = []
+    if template_id:
+        src = db.get(Board, template_id)
+        if src is None:
+            raise not_found("看板模板")
+        rows = db.execute(select(BoardWidget).where(BoardWidget.board_id == src.id).order_by(BoardWidget.sort.asc())).scalars().all()
+        template_widgets = [
+            {
+                "widget_type": w.widget_type,
+                "title": w.title,
+                "config": json.loads(json.dumps(w.config_json or {})),
+                "layout": json.loads(json.dumps(w.layout_json or {})),
+                "auto_refresh": w.auto_refresh,
+            }
+            for w in rows
+        ]
+        board.template_id = src.id
+    elif template_key:
+        tpl = _template_defs().get(template_key)
+        if tpl is None:
+            raise not_found("看板模板")
+        template_widgets = _widgets_from_template(tpl)
+    elif not template_id:
+        template_widgets = _widgets_from_template(_template_defs().get("personal_default", {}))
+
+    _insert_widgets(db, board.id, template_widgets)
+    db.flush()
+    return board
+
+
+def _widgets_from_template(tpl: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(tpl.get("widgets") or []):
+        widget_type = item.get("widget_type")
+        meta = get_widget_type(widget_type)
+        if meta is None:
+            continue
+        layout = dict(item.get("layout") or default_layout(widget_type, idx))
+        layout.setdefault("i", f"w_{idx}")
+        out.append(
+            {
+                "widget_type": widget_type,
+                "title": item.get("title") or meta.get("default_title") or widget_type,
+                "config": {**default_config(widget_type), **(item.get("config") or {})},
+                "layout": layout,
+                "auto_refresh": int(item.get("auto_refresh") or 0),
+            }
+        )
+    return out
+
+
+def _insert_widgets(db: Session, board_id: int, widgets: list[dict[str, Any]]) -> None:
+    for idx, item in enumerate(widgets):
+        db.add(
+            BoardWidget(
+                board_id=board_id,
+                widget_type=item["widget_type"],
+                title=(item.get("title") or "")[:128],
+                config_json=item.get("config") or {},
+                layout_json=item.get("layout") or {},
+                auto_refresh=int(item.get("auto_refresh") or 0),
+                sort=int(item.get("sort", idx)),
+                created_at=now_utc(),
+            )
+        )
+
+
+def get_board(db: Session, user: CurrentUser, board_id: int) -> dict[str, Any]:
+    board = _get_board(db, board_id, user)
+    widgets = db.execute(select(BoardWidget).where(BoardWidget.board_id == board.id).order_by(BoardWidget.sort.asc(), BoardWidget.id.asc())).scalars().all()
+    return serialize_board(board, widgets=list(widgets), user=user)
+
+
+def update_board(db: Session, user: CurrentUser, board_id: int, *, name: str | None = None, visibility: str | None = None, collapse: int | None = None) -> dict[str, Any]:
+    board = _get_board(db, board_id, user, need_edit=True)
+    if name:
+        board.name = name[:128]
+    if visibility in ("private", "team", "public"):
+        board.visibility = visibility
+    if collapse is not None:
+        board.collapse = int(collapse)
+    board.updated_at = now_utc()
+    db.flush()
+    return get_board(db, user, board_id)
+
+
+def delete_board(db: Session, user: CurrentUser, board_id: int) -> dict[str, Any]:
+    board = _get_board(db, board_id, user, need_edit=True)
+    from sqlalchemy import delete as sqla_delete
+
+    db.execute(sqla_delete(BoardWidget).where(BoardWidget.board_id == board.id))
+    db.delete(board)
+    db.flush()
+    return {"ok": True, "id": board_id}
+
+
+def save_layout(db: Session, user: CurrentUser, board_id: int, widgets: list[dict[str, Any]]) -> dict[str, Any]:
+    board = _get_board(db, board_id, user, need_edit=True)
+    existing = {w.id: w for w in db.execute(select(BoardWidget).where(BoardWidget.board_id == board.id)).scalars().all()}
+    index_by_layout = {str((w.layout_json or {}).get("i", f"w_{w.id}")): w for w in existing.values()}
+    for idx, item in enumerate(widgets or []):
+        wid = item.get("id")
+        widget = existing.get(int(wid)) if wid is not None and str(wid).isdigit() else None
+        if widget is None:
+            widget = index_by_layout.get(str(wid)) if wid is not None else None
+        if widget is None:
+            continue
+        if item.get("layout") is not None:
+            widget.layout_json = item["layout"]
+        if item.get("sort") is not None:
+            widget.sort = int(item["sort"])
+        else:
+            widget.sort = idx
+    board.updated_at = now_utc()
+    db.flush()
+    return {"ok": True, "updated": len(widgets or [])}
+
+
+def create_widget(
+    db: Session,
+    user: CurrentUser,
+    board_id: int,
+    *,
+    widget_type: str,
+    title: str | None = None,
+    config: dict[str, Any] | None = None,
+    layout: dict[str, Any] | None = None,
+    sort: int | None = None,
+    auto_refresh: int | None = None,
+) -> BoardWidget:
+    board = _get_board(db, board_id, user, need_edit=True)
+    meta = get_widget_type(widget_type)
+    if meta is None:
+        raise validation_error(f"未知的组件类型：{widget_type}")
+    count = int(db.execute(select(func.count()).select_from(BoardWidget).where(BoardWidget.board_id == board.id)).scalar() or 0)
+    widget = BoardWidget(
+        board_id=board.id,
+        widget_type=widget_type,
+        title=(title or meta.get("default_title") or widget_type)[:128],
+        config_json={**default_config(widget_type), **(config or {})},
+        layout_json=layout or default_layout(widget_type, count),
+        sort=int(sort if sort is not None else count),
+        auto_refresh=int(auto_refresh or 0),
+        created_at=now_utc(),
+    )
+    db.add(widget)
+    board.updated_at = now_utc()
+    db.flush()
+    return widget
+
+
+def _get_widget(db: Session, board_id: int, widget_id: int) -> BoardWidget:
+    widget = db.get(BoardWidget, widget_id)
+    if widget is None or widget.board_id != board_id:
+        raise not_found("组件")
+    return widget
+
+
+def update_widget(
+    db: Session,
+    user: CurrentUser,
+    board_id: int,
+    widget_id: int,
+    *,
+    title: str | None = None,
+    config: dict[str, Any] | None = None,
+    layout: dict[str, Any] | None = None,
+    sort: int | None = None,
+    auto_refresh: int | None = None,
+) -> BoardWidget:
+    _get_board(db, board_id, user, need_edit=True)
+    widget = _get_widget(db, board_id, widget_id)
+    if title is not None:
+        widget.title = title[:128]
+    if config is not None:
+        existing = widget.config_json or {}
+        widget.config_json = {**(existing if isinstance(existing, dict) else {}), **config}
+    if layout is not None:
+        existing_layout = widget.layout_json or {}
+        widget.layout_json = {**(existing_layout if isinstance(existing_layout, dict) else {}), **layout}
+    if sort is not None:
+        widget.sort = int(sort)
+    if auto_refresh is not None:
+        widget.auto_refresh = int(auto_refresh)
+    db.flush()
+    return widget
+
+
+def delete_widget(db: Session, user: CurrentUser, board_id: int, widget_id: int) -> dict[str, Any]:
+    _get_board(db, board_id, user, need_edit=True)
+    widget = _get_widget(db, board_id, widget_id)
+    db.delete(widget)
+    db.flush()
+    return {"ok": True, "id": widget_id}
+
+
+def list_templates(db: Session, user: CurrentUser) -> list[dict[str, Any]]:
+    """系统看板模板：库里的 board_type=template 记录 + 内置定义（种子未跑时兜底）。"""
+    rows = db.execute(select(Board).where(Board.board_type == BOARD_TEMPLATE)).scalars().all()
+    out: list[dict[str, Any]] = []
+    if rows:
+        ids = [r.id for r in rows]
+        widgets = db.execute(select(BoardWidget).where(BoardWidget.board_id.in_(ids)).order_by(BoardWidget.sort.asc())).scalars().all()
+        by_board: dict[int, list[BoardWidget]] = {}
+        for w in widgets:
+            by_board.setdefault(w.board_id, []).append(w)
+        for r in rows:
+            item = serialize_board(r, widgets=by_board.get(r.id, []), user=user)
+            item["key"] = r.name
+            out.append(item)
+        return out
+    for tpl in BOARD_TEMPLATES:
+        out.append(
+            {
+                "id": None,
+                "key": tpl["key"],
+                "name": tpl["name"],
+                "board_type": BOARD_TEMPLATE,
+                "description": tpl.get("description"),
+                "widget_count": len(tpl.get("widgets") or []),
+                "widgets": _widgets_from_template(tpl),
+                "editable": user.is_admin,
+            }
+        )
+    return out
+
+
+def ensure_default_board(db: Session, user: CurrentUser) -> Board:
+    """个人默认看板：不存在时从"个人默认"模板创建。"""
+    board = db.execute(
+        select(Board)
+        .where(Board.board_type == BOARD_PERSONAL, Board.owner_id == user.id)
+        .order_by(Board.is_default.desc(), Board.id.asc())
+    ).scalars().first()
+    if board is not None:
+        return board
+    return create_board(db, user, name="我的看板", board_type=BOARD_PERSONAL, template_key="personal_default", is_default=True, visibility="private")
+
+
+# ====================================================================== 首页概览 / 趋势
+def home_overview(db: Session, user: CurrentUser) -> dict[str, Any]:
+    """首页 KPI（一次请求）：与看板 kpi/dist.state 口径一致。"""
+    kpi = datasets.query_widget(db, user, widget_type="kpi", config={}, use_cache=False)
+    dist = datasets.query_widget(db, user, widget_type="dist.state", config={}, use_cache=False)
+    items = {i["key"]: i.get("value") for i in kpi.get("items") or []}
+    return {
+        "resource_total": items.get("resource_total") or 0,
+        "important_total": items.get("important_total") or 0,
+        "today_alert": items.get("today_alert") or 0,
+        "open_alert": items.get("open_alert") or 0,
+        "today_new_alert": items.get("today_alert_new") or 0,
+        "check_success_rate": items.get("check_success_rate"),
+        "my_open_tasks": items.get("todo_tasks") or 0,
+        "my_overdue_tasks": items.get("overdue_tasks") or 0,
+        "state_dist": dist.get("data") or [],
+        "updated_at": as_iso(now_utc()),
+    }
+
+
+def home_trend(db: Session, user: CurrentUser, days: int = 30) -> dict[str, Any]:
+    """首页趋势：`{dates, series:[{name,data}]}`（日增量 + 预警数）。"""
+    days = max(7, min(int(days or 30), 180))
+    end = today_local()
+    start = end - timedelta(days=days - 1)
+    delta = datasets.query_widget(
+        db, user, widget_type="trend.delta", config={"granularity": "day", "show_baseline": False}, time_range={"from": start.isoformat(), "to": end.isoformat()}, use_cache=False
+    )
+    alert = datasets._ds_trend_alert(db, user, {"granularity": "day", "dimension": "total"}, start, end)  # noqa: SLF001
+    dates = delta.get("x_axis") or datasets._date_list(start, end)  # noqa: SLF001
+    series = list(delta.get("series") or [])
+    if alert.get("series"):
+        alert_data = alert["series"][0]["data"]
+        series.append({"name": "新增预警", "data": alert_data})
+    return {"dates": dates, "series": series}
+
+
+__all__ = [
+    "create_board",
+    "create_widget",
+    "delete_board",
+    "delete_widget",
+    "ensure_default_board",
+    "get_board",
+    "home_overview",
+    "home_trend",
+    "list_boards",
+    "list_templates",
+    "save_layout",
+    "serialize_board",
+    "serialize_widget",
+    "update_board",
+    "update_widget",
+]
