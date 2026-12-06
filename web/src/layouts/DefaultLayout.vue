@@ -24,13 +24,13 @@
               </template>
               <el-menu-item v-for="child in node.children" :key="child.path" :index="child.path">
                 <span class="menu-text">{{ child.title }}</span>
-                <!-- 请假待审角标：组长/管理员左侧菜单直接可见待办数 -->
-                <el-badge
+                <!-- 请假待审角标：与菜单文字**同一基线**右对齐（不用 el-badge 的悬浮红点，
+                     那个是绝对定位的，和文字永远对不齐） -->
+                <span
                   v-if="child.path === '/ops/leaves' && leaveToApprove > 0"
-                  :value="leaveToApprove"
-                  :max="99"
-                  class="menu-badge"
-                />
+                  class="menu-count"
+                  :title="`${leaveToApprove} 条待你审核`"
+                >{{ leaveToApprove > 99 ? '99+' : leaveToApprove }}</span>
               </el-menu-item>
             </el-sub-menu>
             <el-menu-item v-else :index="node.path">
@@ -559,7 +559,23 @@ void keepAliveNames
   .tb-text { flex: 1; min-width: 0; }
   .tb-since { color: #b45309; white-space: nowrap; }
 }
-.menu-badge { margin-left: auto; }
+/* 菜单待审角标：与菜单文字同基线、右对齐；不用 el-badge 的绝对定位红点（对不齐） */
+.menu-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  align-self: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--dsj-danger, #dc2626);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 :deep(.el-menu-item) { display: flex; align-items: center; }
 .menu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .leave-badge :deep(.el-badge__content) { top: 6px; }

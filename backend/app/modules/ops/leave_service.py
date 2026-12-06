@@ -789,10 +789,12 @@ def create_leave(db: Session, data: dict[str, Any], user: Any) -> models.OpsLeav
             from app.modules.user.models import SysUser
 
             org_id = db.execute(select(SysUser.org_id).where(SysUser.id == applicant_id)).scalar()
-        # 组长请假免审（docs/17 §4.3）：组长本身就是审批人，自审会违反"不能审核自己"，
-        # 交给管理员又容易长期挂着无人处理。因此组长提交即生效，`approver_id` 记录为本人，
-        # 审计里可明确区分"免审生效"与"组长审批通过"。
-        self_approved = user_is_leader_of(db, applicant_id, org_id)
+        # 免审直接生效（docs/17 §4.3）：
+        # - **组长**：组长本身就是本组审批人，没有人能审他 → 提交即生效；
+        # - **系统管理员**：具备全部审批权，同样没人能审他；
+        # 二者 `approver_id` 记录为本人，审计里可区分"免审生效"与"他人审批通过"。
+        # 普通组员仍需本组组长审核。
+        self_approved = user_is_leader_of(db, applicant_id, org_id) or bool(getattr(user, "is_admin", False))
         row = models.OpsLeaveRequest(
             user_id=applicant_id,
             org_id=org_id,
@@ -840,7 +842,7 @@ def _notify_new_leave(db: Session, leave: models.OpsLeaveRequest, user: Any) -> 
             targets,
             title="有新的休假申请待审核",
             content=f"{getattr(user, 'display_name', '') or '同事'} 提交了休假申请：{_span_text(leave)}，请及时审核。",
-            link=f"/ops/leaves/{leave.id}",
+            link=f"/ops/leaves?leave_id={leave.id}",
             level="info",
             biz_type=NOTIFY_BIZ_TYPE,
             biz_id=int(leave.id),
@@ -868,7 +870,7 @@ def _notify_result(db: Session, leave: models.OpsLeaveRequest, *, approved: bool
             [leave.user_id],
             title=title,
             content=content,
-            link=f"/ops/leaves/{leave.id}",
+            link=f"/ops/leaves?leave_id={leave.id}",
             level=level,
             biz_type=NOTIFY_BIZ_TYPE,
             biz_id=int(leave.id),
@@ -895,7 +897,11 @@ def approve(db: Session, leave_id: int, operator: Any, *, comment: str | None = 
     leave = get_leave(db, leave_id)
     if leave.status != models.LEAVE_PENDING:
         raise AppError("LEAVE_STATE_INVALID", f"当前状态（{leave.status}）不可审核", 409)
-    if int(leave.user_id) == int(getattr(operator, "id", -1)):
+    # 允许自审的例外（docs/17 §4.3）：本人是**组长**（本组审批人）或**系统管理员**时，
+    # 可以审核自己的申请 —— 否则这类人的单会永久挂着没人能批。
+    # 普通组员仍然不能自审。
+    self_review_allowed = _may_self_review(db, leave, operator)
+    if int(leave.user_id) == int(getattr(operator, "id", -1)) and not self_review_allowed:
         raise forbidden("不能审核自己提交的请假")
     _check_approver(db, leave, operator)
     leave.status = models.LEAVE_APPROVED
@@ -908,11 +914,20 @@ def approve(db: Session, leave_id: int, operator: Any, *, comment: str | None = 
     return leave
 
 
+def _may_self_review(db: Session, leave: models.OpsLeaveRequest, operator: Any) -> bool:
+    """本人能否审核自己的请假：系统管理员，或申请人所属组的组长。"""
+    operator_id = int(getattr(operator, "id", 0))
+    if bool(getattr(operator, "is_admin", False)):
+        return True
+    return user_is_leader_of(db, operator_id, getattr(leave, "org_id", None))
+
+
 def reject(db: Session, leave_id: int, operator: Any, *, reason: str | None) -> models.OpsLeaveRequest:
     leave = get_leave(db, leave_id)
     if leave.status != models.LEAVE_PENDING:
         raise AppError("LEAVE_STATE_INVALID", f"当前状态（{leave.status}）不可驳回", 409)
-    if int(leave.user_id) == int(getattr(operator, "id", -1)):
+    self_review_allowed = _may_self_review(db, leave, operator)
+    if int(leave.user_id) == int(getattr(operator, "id", -1)) and not self_review_allowed:
         raise forbidden("不能驳回自己提交的请假")
     _check_approver(db, leave, operator)
     text = (reason or "").strip()

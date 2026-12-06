@@ -228,6 +228,7 @@
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 
 import { get, post } from '@/api/http'
 import {
@@ -251,6 +252,7 @@ import { dateRangeText } from '@/views/ops/dateUtils'
 import LeaveApplyDialog from '@/views/ops/LeaveApplyDialog.vue'
 
 const auth = useAuthStore()
+const route = useRoute()
 const canApply = computed(() => auth.has('leave:apply'))
 const canApprove = computed(() => auth.has('leave:approve'))
 /** 组长身份：拥有 leave:approve 或角色含 leader。组长请假免审直接生效（docs/17 §4.3）。 */
@@ -387,7 +389,22 @@ onMounted(async () => {
   // 有审核权限的人默认落在「待我审核」（组长的第一诉求是处理待办）
   tab.value = canApprove.value ? 'todo' : 'mine'
   await loadAll()
+  // 从通知链接进入（/ops/leaves?leave_id=123）：自动切到对应 tab 并打开详情
+  await openFromQuery()
 })
+
+/** 通知/站外链接带 leave_id 时，自动定位到该请假单并打开详情抽屉 */
+async function openFromQuery() {
+  const raw = route.query.leave_id
+  const id = Number(Array.isArray(raw) ? raw[0] : raw)
+  if (!Number.isFinite(id) || id <= 0) return
+  const row = [...mineRows.value, ...todoRows.value, ...allRows.value].find((r: LeaveItem) => Number(r.id) === id)
+  if (row) {
+    openDetail(row)
+  } else {
+    ElMessage.warning('未找到该请假单，可能已被撤回或无权查看')
+  }
+}
 </script>
 
 <style scoped lang="scss">

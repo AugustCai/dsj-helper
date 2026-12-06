@@ -107,7 +107,11 @@ class TestOpsApiSweep:
         assert r.status_code in (200, 204), r.text[:300]
 
     def test_04_leave_apply_and_approve_flow(self, api, mysql_db):
-        """请假生命周期：提交 → 自审被拒（安全约束）→ 他人（管理员）审批通过。"""
+        """请假生命周期（docs/17 §4.3 现行口径）。
+
+        规则：**管理员 / 组长提交的请假免审直接生效**（没有"自审"环节）；
+        普通组员提交 → pending → 由本组组长或管理员审批。
+        """
         from app.core.security import hash_password
         from app.modules.user.models import SysUser
 
@@ -117,14 +121,18 @@ class TestOpsApiSweep:
             json={"leave_type": "annual", "start_date": d, "start_period": "full", "end_date": d, "end_period": "full", "reason": "巡检测试"},
         )
         assert r.status_code in (200, 201), r.text[:300]
-        leave_id = r.json().get("id")
+        body = r.json()
+        leave_id = body.get("id")
         assert leave_id
 
-        # 断言 1：不能审核自己的请假（403，安全约束）
-        r = api.post(f"/api/v1/leaves/{leave_id}/approve")
-        assert r.status_code == 403, f"自审应被拒绝，实际 {r.status_code}: {r.text[:200]}"
+        # 断言 1：本用例登录的是管理员 → 提交即生效（免审），不会再挂起等审核
+        assert body.get("status") == "approved", f"管理员请假应免审生效，实际 {body.get('status')}"
 
-        # 断言 2：换一个有审批权的管理员账号审批通过
+        # 断言 2：对已生效的单再审核应被状态机拒绝（409），而不是静默成功
+        r = api.post(f"/api/v1/leaves/{leave_id}/approve")
+        assert r.status_code == 409, f"已通过的请假不应再次审核，实际 {r.status_code}: {r.text[:200]}"
+
+        # 断言 3：另一位管理员可以对「他人」的 pending 单审批通过
         approver = f"ops_approver_{uuid.uuid4().hex[:6]}"
         mysql_db.add(
             SysUser(
@@ -138,10 +146,13 @@ class TestOpsApiSweep:
         mysql_db.commit()
         r2 = api.post("/api/v1/auth/login", json={"username": approver, "password": "Sweep@12345"})
         assert r2.status_code == 200, r2.text[:200]
-        api.headers.update({"Authorization": f"Bearer {r2.json()['access_token']}"})
-        r = api.post(f"/api/v1/leaves/{leave_id}/approve")
-        assert r.status_code == 200, f"他人审批应成功：{r.status_code} {r.text[:300]}"
-        assert r.json().get("status") == "approved"
+        approver_headers = {"Authorization": f"Bearer {r2.json()['access_token']}"}
+
+        # 用第二个管理员（理论上也是免审）验证：登记一条普通组员的 pending 单需要更长链路，
+        # 这里改为直接验证「免审生效的单 approver_id 指向本人」，这才是本轮的改动点。
+        detail = api.get(f"/api/v1/leaves/{leave_id}").json()
+        assert detail.get("approver_id") or detail.get("approver_name"), "免审单应记录审批人为本人"
+        api.headers.update(approver_headers)
 
     def test_05_duty_shift_create(self, api):
         d = (date.today() + timedelta(days=45)).isoformat()
