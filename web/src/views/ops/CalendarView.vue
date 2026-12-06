@@ -72,20 +72,32 @@
             >
               <div class="cell-head">
                 <span class="solar num">{{ cell.day }}</span>
-                <!-- 农历小字：初一/十五/节日名；**绝不显示节气** -->
+                <!-- 农历小字：每个日期都显示日序（初一…三十）；命中节日时节日名由下方 🎉 角标展示 -->
                 <span v-if="lunarText(cell.date)" class="lunar ellipsis">{{ lunarText(cell.date) }}</span>
                 <el-tag v-if="cell.date === todayIso" size="small" effect="dark" type="primary" class="today-tag">今天</el-tag>
               </div>
 
-              <!-- 休假斜纹：上半 / 下半 / 全（用请假 daily[] 的粒度画） -->
-              <div v-if="leaveMarks(cell.date).length" class="stripe-layer" aria-hidden="true">
+              <!-- 事件条（Apple 日历风格）：请假与值班不再用斜纹，改为可读的文字事件
+                   「张三 休假一天」/「李四 上午病假」/「王五 值班一天」 -->
+              <div v-if="cellEvents(cell.date).length" class="events">
+                <el-tooltip
+                  v-for="ev in cellEvents(cell.date).slice(0, maxCellEvents)"
+                  :key="ev.key"
+                  :content="ev.tip"
+                  placement="top"
+                  :show-after="300"
+                >
+                  <span class="ev" :class="`ev-${ev.kind}`">
+                    <span class="ev-text ellipsis">{{ ev.text }}</span>
+                  </span>
+                </el-tooltip>
                 <span
-                  v-for="(m, i) in leaveMarks(cell.date).slice(0, 3)"
-                  :key="i"
-                  class="stripe"
-                  :class="[`stripe-${m.period}`, { pending: m.status === 'pending' }]"
-                  :style="m.style"
-                />
+                  v-if="cellEvents(cell.date).length > maxCellEvents"
+                  class="ev ev-more"
+                  @click.stop="selectDate(cell.date)"
+                >
+                  +{{ cellEvents(cell.date).length - maxCellEvents }}
+                </span>
               </div>
 
               <div class="marks">
@@ -99,10 +111,7 @@
                     <span class="mk-ico">{{ kindIcon(e.kind) }}</span>{{ e.name }}
                   </span>
                 </el-tooltip>
-                <!-- 值班 -->
-                <el-tooltip v-if="dutyMarks(cell.date).length" :content="`值班：${dutyMarks(cell.date).map((d) => d.name || '未命名').join('、')}`" placement="top">
-                  <span class="mark mark-duty">🛡 {{ dutyMarks(cell.date).length }} 人值班</span>
-                </el-tooltip>
+                <!-- 值班已改为上方事件条展示（「王五 值班一天」），这里不再重复 -->
                 <!-- 格子内最多 2 个标记，其余折叠为 +N -->
                 <span v-if="overflowCount(cell.date) > 0" class="mark mark-more" @click.stop="selectDate(cell.date)">+{{ overflowCount(cell.date) }}</span>
               </div>
@@ -121,8 +130,9 @@
           <span class="lg"><span class="mark mark-entry mark-holiday">📅 法定节假日</span>人工维护 · 影响判定</span>
           <span class="lg"><span class="mark mark-entry mark-workday">🔧 调休补班</span></span>
           <span class="lg"><span class="mark mark-entry mark-maintenance">🏢 计划维护</span></span>
-          <span class="lg"><span class="mark mark-duty">🛡 值班</span></span>
-          <span class="lg"><span class="stripe-demo stripe-full" />休假（上/下半按粒度斜纹）</span>
+          <span class="lg"><span class="ev ev-leave" style="display: inline-flex"><span class="ev-text">张三 休假一天</span></span>请假（已生效）</span>
+          <span class="lg"><span class="ev ev-leave-pending" style="display: inline-flex"><span class="ev-text">李四 上午病假</span></span>待审核</span>
+          <span class="lg"><span class="ev ev-duty" style="display: inline-flex"><span class="ev-text">王五 值班一天</span></span>值班</span>
         </div>
       </section>
 
@@ -313,14 +323,18 @@ function cellClasses(cell: { date: string; inMonth: boolean; isWeekend: boolean;
 }
 
 /* ------------------------------------------------------------ 格子内标记 */
-/** 农历小字：命中节日 → 节日名；初一/十五 → 日序；其余不显示（避免格子过密，docs/17 §3.3） */
+/**
+ * 农历小字（docs/17 §3.3）：**每个日期都显示完整农历（含月份）**。
+ * - 命中节日：由 🎉 角标展示节日名，农历位留空避免重复；
+ * - 其余日期：显示 `lunar`（后端已给出"冬月十三"/"腊月初一"这类含月份的完整文案）。
+ *
+ * 后端 `lunar` 已处理闰月与月名（正月/冬月/腊月），前端**不再自行拼月份**，避免两套口径。
+ */
 function lunarText(iso: string): string {
   const d = daysMap.value[iso]
   if (!d) return ''
-  if (d.festivals?.length) return '' // 节日名由下方 🎉 角标显示，农历位留空避免重复
-  const ld = d.lunar_day || ''
-  if (ld === '初一' || ld === '十五') return ld
-  return ''
+  if (d.festivals?.length) return ''
+  return d.lunar || d.lunar_day || ''
 }
 
 function festivalMarks(iso: string) {
@@ -335,22 +349,73 @@ function dutyMarks(iso: string): DayDuty[] {
   return daysMap.value[iso]?.duties || []
 }
 
-/** 休假斜纹：同一天多条时合并为一条「全/上/下」斜纹，只画一层 */
-function leaveMarks(iso: string): { period: string; status: string; style: Record<string, string> }[] {
-  const leaves = daysMap.value[iso]?.leaves || []
-  if (!leaves.length) return []
-  const hasFull = leaves.some((l) => l.period === 'full')
-  const hasAm = leaves.some((l) => l.period === 'am')
-  const hasPm = leaves.some((l) => l.period === 'pm')
-  const pending = leaves.every((l) => l.status === 'pending')
-  if (hasFull || (hasAm && hasPm)) return [{ period: 'full', status: pending ? 'pending' : '', style: {} }]
-  if (hasAm) return [{ period: 'am', status: pending ? 'pending' : '', style: {} }]
-  return [{ period: 'pm', status: pending ? 'pending' : '', style: {} }]
+/** 网格里每天最多显示几条事件条，其余折叠为 +N（Apple 日历同款做法） */
+const maxCellEvents = 3
+
+interface CellEvent {
+  key: string
+  kind: 'leave' | 'leave-pending' | 'duty'
+  /** 格子内的短文案：`张三 休假一天` / `李四 上午病假` / `王五 值班一天` */
+  text: string
+  /** 悬浮提示：补充类型全称、跨天区间、状态等 */
+  tip: string
 }
 
-/** 格子最多 2 个标记，其余折叠为 +N */
+/**
+ * 把某天的请假 / 值班摊平成事件条（Apple 日历风格，docs/17 §3.2）。
+ *
+ * 文案规则：
+ * - 请假整天：`张三 休假一天`（类型为年假/事假等通用假时用"休假"，病假直接说"病假"）
+ * - 请假半天：`李四 上午病假` / `李四 下午事假`
+ * - 值班：`王五 值班一天`
+ * - 待审核的请假加「待审核」后缀并降低不透明度，避免误当成已批准
+ */
+function cellEvents(iso: string): CellEvent[] {
+  const day = daysMap.value[iso]
+  if (!day) return []
+  const out: CellEvent[] = []
+
+  for (const l of (day.leaves || []) as DayLeave[]) {
+    const who = l.name || `用户${l.user_id}`
+    const typeLabel = l.type_label || leaveTypeLabel(l.type)
+    const period = l.period || 'full'
+    const pending = l.status === 'pending'
+    // 年假/调休 语义最泛，用「休假」统称更自然；病假/事假/出差/培训等**保留具体假别**（用户要能一眼看出是病假还是事假）
+    const isLeaveWord = typeLabel === '年假' || typeLabel === '调休'
+    const noun = isLeaveWord ? '休假' : typeLabel
+    let text: string
+    if (period === 'full') {
+      text = `${who} ${noun}一天`
+    } else {
+      text = `${who} ${l.period_label || periodLabel(period)}${noun}`
+    }
+    if (pending) text += '（待审）'
+    const spanTip =
+      l.start_date === l.end_date ? l.start_date : `${l.start_date} ~ ${l.end_date}`
+    out.push({
+      key: `l-${l.id}-${l.user_id}`,
+      kind: pending ? 'leave-pending' : 'leave',
+      text,
+      tip: `${typeLabel} · ${spanTip}${pending ? ' · 待审核' : ' · 已生效'}`,
+    })
+  }
+
+  for (const d of (day.duties || []) as DayDuty[]) {
+    const who = d.name || `用户${d.user_id}`
+    out.push({
+      key: `d-${d.id}`,
+      kind: 'duty',
+      text: `${who} 值班一天`,
+      tip: `值班 · ${iso}${d.note ? ' · ' + d.note : ''}`,
+    })
+  }
+
+  return out
+}
+
+/** 节日/假期标记最多 2 个，其余折叠为 +N（请假与值班已在事件条里单独展示，不占这里的名额） */
 function overflowCount(iso: string): number {
-  const total = festivalMarks(iso).length + entryMarks(iso).length + (dutyMarks(iso).length ? 1 : 0)
+  const total = festivalMarks(iso).length + entryMarks(iso).length
   return total > 2 ? total - 2 : 0
 }
 
@@ -628,37 +693,67 @@ onMounted(loadAll)
   position: relative;
   z-index: 2;
   .solar { font-size: 17px; font-weight: 600; line-height: 20px; }
-  .lunar { font-size: 11px; color: var(--dsj-text-3); }
+  .lunar {
+    font-size: 11px;
+    color: var(--dsj-text-3);
+    // 显示含月份的完整农历（如"冬月十三"），格子较窄时也保持单行不换行、不撑破布局
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    line-height: 1.2;
+  }
   .today-tag { margin-left: auto; transform: scale(0.82); transform-origin: right center; }
 }
 
-/* 休假斜纹：绝对定位覆盖整格；am=上半 pm=下半 full=整格 */
-.stripe-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
+/* 事件条（Apple 日历风格）：请假 / 值班以彩色短条展示，取代原来的斜纹底纹 */
+.events {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0;
+  min-width: 0;
 }
-.stripe {
-  position: absolute;
-  left: 0;
-  right: 0;
-  background-image: repeating-linear-gradient(
-    -45deg,
-    rgba(47, 107, 255, 0.16) 0,
-    rgba(47, 107, 255, 0.16) 2px,
-    transparent 2px,
-    transparent 7px
-  );
-  &.stripe-am { top: 0; height: 50%; }
-  &.stripe-pm { bottom: 0; height: 50%; }
-  &.stripe-full { top: 0; bottom: 0; }
-  &.pending { opacity: 0.55; }
-}
-.stripe-demo {
-  display: inline-block; width: 26px; height: 12px; vertical-align: middle; margin-right: 4px;
-  border: 1px solid var(--dsj-border);
-  position: relative; left: 0; right: auto;
+.ev {
+  display: flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 15px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border-left: 3px solid transparent;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: default;
+  min-width: 0;
+  flex: 0 0 auto;
+
+  .ev-text { min-width: 0; }
+
+  &.ev-leave {
+    background: rgba(47, 107, 255, 0.10);
+    border-left-color: #2f6bff;
+    color: #1e40af;
+  }
+  /* 待审核用虚线边 + 半透明，和已生效区分开 */
+  &.ev-leave-pending {
+    background: rgba(47, 107, 255, 0.06);
+    border-left: 3px dashed #93b0ff;
+    color: #4b6bb5;
+    font-style: italic;
+  }
+  &.ev-duty {
+    background: rgba(15, 123, 108, 0.10);
+    border-left-color: #0f7b6c;
+    color: #0b5b50;
+  }
+  &.ev-more {
+    justify-content: center;
+    background: #f3f4f6;
+    border-left-color: transparent;
+    color: var(--dsj-text-2);
+    cursor: pointer;
+  }
 }
 
 .marks {

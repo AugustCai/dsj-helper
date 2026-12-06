@@ -24,6 +24,12 @@
 - 登录安全：新建用户 / 管理员重置密码后 `must_change_password=true`，前端登录后强制跳 `/profile?tab=pwd&redirect=<原目标>` 改密，**改密成功后自动跳回原目标**；**同一用户名在 `CAPTCHA_WINDOW_SECONDS`（默认 10 分钟）内登录失败累计 ≥ `CAPTCHA_TRIGGER_FAILS`（默认 3）次后登录必须带图形验证码**（`GET /auth/captcha` 发 SVG data URI，一次性消费、180s 过期、只存 sha256），失败 ≥ `LOGIN_MAX_FAIL`（5）次锁定 15 分钟。**验证码门禁窗口与锁定窗口解耦**（`login:gate:*`，短窗口），避免"输错一次就要验证码 15 分钟"
 - 前端 401 约定：`http.ts` 只在**请求带了 token** 且非 `/auth/login|refresh|logout` 时按"会话过期"处理（清 token + 跳 `#/login`）；登录接口的 401 正常弹 toast，否则用户看不到"用户名或密码错误"
 - 侧边栏约定：分组**手风琴**（任意时刻最多展开一个，`el-menu` 的 `unique-opened`），登录后默认全收起，路由变化时展开项跟随当前页面所在分组；`el-menu-item` **不支持 `#title` 插槽**（仅 `el-sub-menu` 支持），顶层菜单标题必须内联，否则只渲染图标没有文字
+- **权限码唯一口径（强制）**：菜单 `perm`、路由 `meta.perm`、页面 `v-has-perm` 用到的码**必须存在于 `backend/app/modules/user/permissions_def.py` 的 `PERMISSIONS`**，否则该菜单/按钮对非管理员**永远不显示**（`auth.has()` 恒为 false）。
+  - 前端**不要臆造** `xxx:read` / `xxx:manage` 这类"读权限"码——本系统按**动作**授权：`resource:read`、`inspect:plan`、`alert:ack`、`task:create|edit|share|close`、`board:personal`、`report:view:team|all`、`project:write`、`datasource:write`、`system:config`。
+  - 常用映射：巡检计划/采集记录→`inspect:plan`，预警列表→`alert:ack`，我的任务→`task:create`，全部任务→`task:edit`，我的/专项看板→`board:personal`，报告中心→`report:view:team`，专项管理→`project:write`，分类与标签→`system:config`。
+  - `tests/test_permission_catalog.py` 会校验"每个权限点都有分组"，**新增菜单/页面时必须同步** ①`PERMISSIONS` ②`ROLE_MATRIX` ③前端引用同一 code。
+- 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
+- 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
 - **系统名称统一为「运维支撑平台」**（旧称"数据资源巡检运维平台"已废弃）：页面标题取 `system_config.pref.brand_name`（默认值见 `settings.APP_NAME`、`audit/schemas.PreferencesOut.brand_name`），登录页/分享页/侧栏兜底文案均为「运维支撑平台」
 - 详细设计：`docs/`（18 篇，从需求到部署）｜开发约定：`DEVDOC.md`、`docs/dev/`
 - **单部门单租户**：只服务一个运维部门，**只有一张部门级运维日历**（管理员与组长维护同一张表，不存在多组口径冲突）
@@ -261,6 +267,7 @@ dsj-helper/
 11. **告警合并（防刷屏）**：`alert_event_batch`（数据源 + 类别 + 时间窗）→ `alert`（单资源）。**同一批次窗口内只通知一次**，后到的预警只挂批次不再通知；`CHECK_FAILED` 默认不合并。列表默认按事件折叠（docs/06 §4.0）。
 12. **通知接收人 = 动态四层链**：资源级负责人(primary→secondary) → 分类 A 角 → 分类 B 角 → 当天值班人 → 组长/管理员；每层跳过**休假中**与**禁用**账号；解析结果快照到 `alert.notify_targets`，详情页必须显示"通知谁 + 命中哪层 + 为什么"（docs/06 §5.2）。
 13. **日历是判定输入，不只是展示**：节假日按条目 `effect`（skip/degrade/none）处理；**未更新判定用"有效时长"**（扣除假期与维护窗口，`effective_hours()`）；月结日按 `threshold_factor` 放宽波动阈值；假期后生成「假期异常汇总」（docs/06 §6 / docs/17）。
+17. **请假审批口径**：**不能代他人请假**（`user_id` 必须等于本人，否则 403）；**组长请假免审**——组长提交即 `approved`、`approver_id` 记本人、不进任何人的「待我审核」；普通组员请假仍需本组组长审核；**不能审核自己提交的请假**（403）。组长身份判定用 `leave_service.user_is_leader_of(db, user_id, org_id)`（org.leader_id == user_id），**不要用角色码判断**（角色可改、组织归属才是审批链依据）。
 14. **采集频率分档，且与期望更新间隔分离**：档位 `high/standard/normal/daily` 映射 cron（`system_config: collect.tiers`），三层优先级 = 资源级 cron > 资源档位 > 分类默认档；**采集频率 ≠ 期望更新间隔**，两者独立配置（docs/05 §5.1/§5.2）。
 15. **大文件上传必须流式**：图片/截图 ≤20MB、台账导入 ≤500MB；**禁止整体读进内存**（`put(data: bytes)` 与 `list(ws.iter_rows())` 都要改），导入走**异步任务**（`import_job` + 轮询进度），**全局并发 1**；Nginx `client_max_body_size` 必须 ≥510m（docs/10 §14、docs/13 §4.1）。
 16. **试运行模式**：全局"只记录不通知"开关，开启期间预警照常记录但**全渠道静默**，顶栏常驻黄色横幅；只能手动关闭，关闭不补发（docs/06 §9）。
