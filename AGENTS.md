@@ -133,7 +133,7 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_ops_leave_duty.py`（52）跨天时长、半天精度重叠、`is_on_leave`、排班冲突、A/B 角校验、通讯录
 - `test_alert_batch.py`（23）批次合并只通知一次、P1 单独升级、四层通知链下探、试运行静默
 - `test_importer_async.py`（32）异步导入生命周期、413/429、逐行解析回归
-- **`test_ops_api_sweep.py`（8）新模块接口巡检**：日历/请假/值班/通讯录/导入/告警事件/试运行，含静态路由不被 `{id}` 抢占、**自审请假被拒（403）**、排班生效
+- **`test_ops_api_sweep.py`（8）新模块接口巡检**：日历/请假/值班/通讯录/导入/告警事件/试运行，含静态路由不被 `{id}` 抢占、**管理员请假免审生效 + 已通过单再审核返回 409**、排班生效
 
 > 前后端联调前先跑 `TEST_DB_NAME=dsj_t_it python3 -m pytest tests/test_api_sweep.py tests/test_ops_api_sweep.py -q`，能覆盖"前端调用了但后端没有 / 后端 500 / 表漏建"这类问题。
 新增测试请按模块前缀命名，禁止改他人已有断言。
@@ -267,10 +267,16 @@ dsj-helper/
 11. **告警合并（防刷屏）**：`alert_event_batch`（数据源 + 类别 + 时间窗）→ `alert`（单资源）。**同一批次窗口内只通知一次**，后到的预警只挂批次不再通知；`CHECK_FAILED` 默认不合并。列表默认按事件折叠（docs/06 §4.0）。
 12. **通知接收人 = 动态四层链**：资源级负责人(primary→secondary) → 分类 A 角 → 分类 B 角 → 当天值班人 → 组长/管理员；每层跳过**休假中**与**禁用**账号；解析结果快照到 `alert.notify_targets`，详情页必须显示"通知谁 + 命中哪层 + 为什么"（docs/06 §5.2）。
 13. **日历是判定输入，不只是展示**：节假日按条目 `effect`（skip/degrade/none）处理；**未更新判定用"有效时长"**（扣除假期与维护窗口，`effective_hours()`）；月结日按 `threshold_factor` 放宽波动阈值；假期后生成「假期异常汇总」（docs/06 §6 / docs/17）。
-17. **请假审批口径**：**不能代他人请假**（`user_id` 必须等于本人，否则 403）；**组长请假免审**——组长提交即 `approved`、`approver_id` 记本人、不进任何人的「待我审核」；普通组员请假仍需本组组长审核；**不能审核自己提交的请假**（403）。组长身份判定用 `leave_service.user_is_leader_of(db, user_id, org_id)`（org.leader_id == user_id），**不要用角色码判断**（角色可改、组织归属才是审批链依据）。
 14. **采集频率分档，且与期望更新间隔分离**：档位 `high/standard/normal/daily` 映射 cron（`system_config: collect.tiers`），三层优先级 = 资源级 cron > 资源档位 > 分类默认档；**采集频率 ≠ 期望更新间隔**，两者独立配置（docs/05 §5.1/§5.2）。
 15. **大文件上传必须流式**：图片/截图 ≤20MB、台账导入 ≤500MB；**禁止整体读进内存**（`put(data: bytes)` 与 `list(ws.iter_rows())` 都要改），导入走**异步任务**（`import_job` + 轮询进度），**全局并发 1**；Nginx `client_max_body_size` 必须 ≥510m（docs/10 §14、docs/13 §4.1）。
 16. **试运行模式**：全局"只记录不通知"开关，开启期间预警照常记录但**全渠道静默**，顶栏常驻黄色横幅；只能手动关闭，关闭不补发（docs/06 §9）。
+17. **请假审批口径**（docs/17 §4.3）：**不能代他人请假**（`user_id` 必须等于本人，否则 403）。
+    - **免审直接生效**：**组长**与**系统管理员**提交即 `approved`、`approver_id` 记本人、不进任何人的「待我审核」——否则会出现无人可审的挂起单。
+    - **普通组员**提交 → `pending` → 本组组长（或管理员）审批。
+    - **自审**：管理员 / 本组组长**可以**审自己的单（`_may_self_review()`，防挂起）；**普通组员不能自审**（403，防越权）。
+    - 组长身份用 `leave_service.user_is_leader_of(db, user_id, org_id)`（org.leader_id 判定），**不要用角色码判断**（角色可改、组织归属才是审批链依据）。
+    - 非 `pending` 状态再审核 → **409**，不会静默成功。
+    - 审批通知链接必须是 `/ops/leaves?leave_id={id}`（列表页 + 自动定位）；**写成 `/ops/leaves/{id}` 会 404**（前端无该详情路由）。
 
 ---
 
