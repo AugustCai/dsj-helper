@@ -210,7 +210,7 @@ import { useAuthStore } from '@/stores/auth'
 import { DS_TYPES, labelOf } from '@/utils/constants'
 
 const auth = useAuthStore()
-const canManage = computed(() => auth.has('datasource:manage') || auth.isAdmin)
+const canManage = computed(() => auth.has('datasource:write') || auth.isAdmin)
 
 const loading = ref(false)
 const saving = ref(false)

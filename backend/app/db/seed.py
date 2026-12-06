@@ -112,6 +112,7 @@ def seed_roles(db: Session, *, reset_role_perms: bool = False) -> dict[str, int]
                 updated += 1
     db.flush()
 
+    granted = 0
     for code, perm_codes in ROLE_MATRIX.items():
         role = existing.get(code)
         if role is None:  # pragma: no cover - 上面的循环已建
@@ -119,21 +120,25 @@ def seed_roles(db: Session, *, reset_role_perms: bool = False) -> dict[str, int]
         current = set(
             db.execute(select(SysRolePermission.permission_id).where(SysRolePermission.role_id == role.id)).scalars().all()
         )
-        if current and not reset_role_perms:
-            # 已存在且非空：保留管理员在页面上的调整，仅补齐新增的权限点由管理员手动勾选
-            continue
         want = {perm_id_by_code[c] for c in perm_codes if c in perm_id_by_code}
-        drop = current - want
-        if drop:
-            db.execute(
-                delete(SysRolePermission).where(
-                    SysRolePermission.role_id == role.id, SysRolePermission.permission_id.in_(list(drop))
+        if reset_role_perms:
+            # 显式重置：以 ROLE_MATRIX 为准，多退少补
+            drop = current - want
+            if drop:
+                db.execute(
+                    delete(SysRolePermission).where(
+                        SysRolePermission.role_id == role.id, SysRolePermission.permission_id.in_(list(drop))
+                    )
                 )
-            )
-        for pid in want - current:
+        # 增量补齐（含 reset 场景）：新增权限点必须能自动下发，否则「新增页面/权限」后
+        # 非管理员角色永远拿不到，管理员要到权限矩阵里逐个手勾（AGENTS.md §4.0 F3）。
+        # 注意：默认模式**只增不删**，保留管理员在页面上的调整。
+        add = want - current
+        for pid in add:
             db.add(SysRolePermission(role_id=role.id, permission_id=pid))
+        granted += len(add)
     db.flush()
-    return {"created": created, "updated": updated}
+    return {"created": created, "updated": updated, "granted": granted}
 
 
 def seed_admin(db: Session) -> dict[str, Any]:

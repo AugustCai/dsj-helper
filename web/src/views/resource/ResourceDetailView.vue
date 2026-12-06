@@ -24,7 +24,7 @@
       <div class="sb-right">
         <el-button :icon="Refresh" size="small" :loading="checking" v-has-perm="'inspect:run_now'" @click="checkNow">立即巡检</el-button>
         <el-button :icon="Edit" size="small" v-has-perm="'resource:write'" @click="editVisible = true">编辑</el-button>
-        <el-button :icon="DocumentAdd" size="small" v-has-perm="'task:write'" @click="toTask">转任务</el-button>
+        <el-button :icon="DocumentAdd" size="small" v-has-perm="'task:edit'" @click="toTask">转任务</el-button>
         <el-dropdown trigger="click" @command="onCommand">
           <el-button size="small" :icon="MoreFilled" />
           <template #dropdown>
@@ -318,7 +318,7 @@
               <h3 class="card-title">计划列表</h3>
               <div class="flex gap-8">
                 <el-button size="small" :icon="Refresh" :loading="planLoading" @click="loadPlans">刷新</el-button>
-                <el-button size="small" type="primary" v-has-perm="'inspect:write'" @click="$router.push('/resource/plans?resource_id=' + id)">计划管理</el-button>
+                <el-button size="small" type="primary" v-has-perm="'inspect:plan'" @click="$router.push('/resource/plans?resource_id=' + id)">计划管理</el-button>
               </div>
             </div>
             <el-table :data="plans" size="small" empty-text="暂无巡检计划">
@@ -349,7 +349,7 @@
               </el-table-column>
               <el-table-column label="启用" width="80" align="center">
                 <template #default="{ row }">
-                  <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:write'" @change="(v: boolean) => togglePlan(row, v)" />
+                  <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:plan'" @change="(v: boolean) => togglePlan(row, v)" />
                 </template>
               </el-table-column>
               <el-table-column label="操作" width="110" fixed="right">

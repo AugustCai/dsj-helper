@@ -2,7 +2,7 @@
   <PageContainer title="巡检计划" :sub="`共 ${total} 个计划 · 支持 cron 周期巡检与手动触发`">
     <template #actions>
       <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-      <el-button type="primary" :icon="Plus" v-has-perm="'inspect:write'" @click="openEditor()">新建计划</el-button>
+      <el-button type="primary" :icon="Plus" v-has-perm="'inspect:plan'" @click="openEditor()">新建计划</el-button>
     </template>
 
     <div class="toolbar">
@@ -64,14 +64,14 @@
         </el-table-column>
         <el-table-column label="启用" width="80" align="center">
           <template #default="{ row }">
-            <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:write'" @change="(v: boolean) => toggle(row, v)" />
+            <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:plan'" @change="(v: boolean) => toggle(row, v)" />
           </template>
         </el-table-column>
         <el-table-column label="操作" width="150" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <el-link type="primary" :underline="false" v-has-perm="'inspect:run_now'" @click="runNow(row)">立即执行</el-link>
-              <el-link :underline="false" v-has-perm="'inspect:write'" @click="openEditor(row)">编辑</el-link>
+              <el-link :underline="false" v-has-perm="'inspect:plan'" @click="openEditor(row)">编辑</el-link>
               <el-link :underline="false" @click="$router.push(`/resource/jobs?plan_id=${row.id}`)">记录</el-link>
             </div>
           </template>

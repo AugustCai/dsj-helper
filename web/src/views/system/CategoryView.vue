@@ -7,7 +7,7 @@
           <h3 class="card-title">资源分类</h3>
           <div class="head-extra">
             <el-input v-model="catFilter" placeholder="搜索分类" clearable size="small" :prefix-icon="Search" style="width: 140px" />
-            <el-button size="small" type="primary" :icon="Plus" v-has-perm="'category:manage'" @click="openCatEdit()">新建</el-button>
+            <el-button size="small" type="primary" :icon="Plus" v-has-perm="'system:config'" @click="openCatEdit()">新建</el-button>
           </div>
         </div>
         <el-tree
@@ -30,7 +30,7 @@
                 {{ data.name }}
                 <span v-if="data.code" class="text-3 text-12 mono">{{ data.code }}</span>
               </span>
-              <span class="node-actions" v-has-perm="'category:manage'">
+              <span class="node-actions" v-has-perm="'system:config'">
                 <el-tooltip content="添加子分类" placement="top">
                   <el-icon @click.stop="openCatEdit(undefined, data)"><Plus /></el-icon>
                 </el-tooltip>
@@ -45,7 +45,7 @@
           </template>
         </el-tree>
         <EmptyState v-if="!catTree.length && !catLoading" description="暂无分类，创建一个（例如 交易/交易DWS）">
-          <el-button size="small" type="primary" v-has-perm="'category:manage'" @click="openCatEdit()">创建分类</el-button>
+          <el-button size="small" type="primary" v-has-perm="'system:config'" @click="openCatEdit()">创建分类</el-button>
         </EmptyState>
         <div v-if="currentCat" class="cat-detail">
           <el-descriptions :column="1" size="small" border>
@@ -78,7 +78,7 @@
             @keyup.enter="createTag"
           >
             <template #append>
-              <el-button v-has-perm="'category:manage'" :loading="tagSaving" @click="createTag">添加</el-button>
+              <el-button v-has-perm="'system:config'" :loading="tagSaving" @click="createTag">添加</el-button>
             </template>
           </el-input>
         </div>
@@ -103,7 +103,7 @@
             <span class="text-3 text-12">{{ t.resource_count ?? 0 }} 个资源</span>
             <div class="spacer" />
             <el-link :underline="false" type="primary" @click="$router.push(`/resource/list?keyword=${encodeURIComponent(t.name)}`)">查看</el-link>
-            <el-link :underline="false" v-has-perm="'category:manage'" @click="openTagRename(t)">重命名</el-link>
+            <el-link :underline="false" v-has-perm="'system:config'" @click="openTagRename(t)">重命名</el-link>
           </div>
           <EmptyState v-if="!filteredTags.length && !tagLoading" description="还没有标签" :image-size="60" />
         </div>

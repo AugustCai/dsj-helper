@@ -2,7 +2,7 @@
   <PageContainer title="资源台账" :sub="subText">
     <template #actions>
       <el-button :icon="Upload" v-has-perm="'resource:import'" @click="importVisible = true">导入</el-button>
-      <el-button :icon="Download" :loading="exporting" v-has-perm="'resource:export'" @click="exportExcel">导出</el-button>
+      <el-button :icon="Download" :loading="exporting" v-has-perm="'resource:import'" @click="exportExcel">导出</el-button>
       <el-button type="primary" :icon="Plus" v-has-perm="'resource:write'" @click="openCreate()">新建资源</el-button>
     </template>
 
@@ -69,8 +69,8 @@
       <el-button size="small" v-has-perm="'resource:write'" @click="batch('enable')">批量启用</el-button>
       <el-button size="small" v-has-perm="'resource:write'" @click="batch('disable')">批量停用</el-button>
       <el-button size="small" v-has-perm="'resource:write'" @click="batchSetOwner">改负责人</el-button>
-      <el-button size="small" v-has-perm="'inspect:write'" @click="batchCreatePlan">批量建巡检计划</el-button>
-      <el-dropdown v-has-perm="'resource:export'" @command="batchExport">
+      <el-button size="small" v-has-perm="'inspect:plan'" @click="batchCreatePlan">批量建巡检计划</el-button>
+      <el-dropdown v-has-perm="'resource:import'" @command="batchExport">
         <el-button size="small">导出选中 <el-icon><ArrowDown /></el-icon></el-button>
         <template #dropdown>
           <el-dropdown-menu>
@@ -179,7 +179,7 @@
                   <el-dropdown-menu>
                     <el-dropdown-item command="detail">查看详情</el-dropdown-item>
                     <el-dropdown-item command="edit" v-has-perm="'resource:write'">编辑配置</el-dropdown-item>
-                    <el-dropdown-item command="plan" v-has-perm="'inspect:write'">修改巡检周期</el-dropdown-item>
+                    <el-dropdown-item command="plan" v-has-perm="'inspect:plan'">修改巡检周期</el-dropdown-item>
                     <el-dropdown-item command="toggle" v-has-perm="'resource:write'">
                       {{ row.enabled === false ? '启用' : '停用' }}
                     </el-dropdown-item>
