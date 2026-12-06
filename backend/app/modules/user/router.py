@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.errors import unauthorized
+from app.core.config import settings
 from app.core.security import hash_password
 from app.core.pagination import make_page, parse_page
 from app.core.timeutil import now_utc
@@ -14,6 +15,7 @@ from app.modules.audit.service import record
 from app.modules.user import service
 from app.modules.user.models import SysUser
 from app.modules.user.schemas import (
+    CaptchaOut,
     PermissionCodesIn,
     ResetPasswordIn,
     ChangePasswordIn,
@@ -56,6 +58,23 @@ async def _read_json(request: Request) -> dict:
 
 
 # ====================================================================== auth
+@router.get("/auth/captcha", response_model=CaptchaOut, tags=["auth"])
+def auth_captcha() -> dict:
+    """发放图形验证码（登录页拉取）。
+
+    免鉴权：登录前没有 token。返回 SVG data URI，前端直接作为 <img src> 渲染，
+    无需再发一次图片请求。验证码 3 分钟过期，且校验一次即失效。
+    """
+    from app.core import captcha as captcha_core
+
+    issued = captcha_core.issue()
+    return {
+        "captcha_id": issued.captcha_id,
+        "image": captcha_core.to_data_uri(issued.svg),
+        "expires_in": settings.CAPTCHA_TTL_SECONDS,
+    }
+
+
 @router.post("/auth/login", response_model=TokenOut, tags=["auth"])
 def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
     result = service.login(
@@ -64,6 +83,8 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
         payload.password,
         user_agent=request.headers.get("user-agent"),
         ip=_client_ip(request),
+        captcha_id=payload.captcha_id,
+        captcha=payload.captcha,
     )
     record(
         db,

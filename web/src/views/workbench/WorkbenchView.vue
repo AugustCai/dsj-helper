@@ -436,7 +436,19 @@ onMounted(() => {
   .tip-item:hover { text-decoration: underline; }
   .go { font-size: 11px; }
 }
-.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+/* KPI 卡片：4 列等宽，**强制等高 + 内部纵向对齐**（内容行数不同也不塌）
+   对齐三要素：① grid 单元格 stretch（默认）② 卡片 display:flex ③ 数值区定高 */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; align-items: stretch; }
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 104px;   // 统一最小高度，四张卡即使内容不同也齐平
+  height: 100%;        // 撑满 grid 单元格
+}
+.kpi-label { display: flex; align-items: center; gap: 6px; min-height: 20px; line-height: 20px; }
+.kpi-value { line-height: 1.2; margin-top: 4px; }
+.kpi-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; margin-top: 6px; }
 .kpi-badge { margin-left: 6px; }
 .main-grid { margin-bottom: 0; }
 .block { display: flex; flex-direction: column; }

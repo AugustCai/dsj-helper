@@ -206,6 +206,22 @@ def seed_templates_bridge(db: Session) -> None:
         get_logger(__name__).exception("模板种子失败")
 
 
+def seed_calendar_bridge(db: Session) -> None:
+    """调用运维日历种子（docs/17 §3.4：预置 2026–2027 法定节假日与调休，来源=国务院通知）。
+
+    幂等且**不覆盖**管理员手工改过的条目；模块未就绪时静默跳过。
+    """
+    try:
+        from app.modules.ops.seed_holidays import seed_calendar
+    except ImportError:  # pragma: no cover - 模块未就绪
+        return
+    try:
+        seed_calendar(db)
+        db.flush()
+    except Exception:  # pragma: no cover - 日历种子失败不影响主流程
+        get_logger(__name__).exception("运维日历种子失败")
+
+
 def seed_all(db: Session, *, reset_role_perms: bool = False, with_admin: bool = True) -> dict[str, Any]:
     """执行全部内置种子（幂等）。root 可在此基础上追加任务/规则/看板模板。"""
     result: dict[str, Any] = {}
@@ -215,6 +231,7 @@ def seed_all(db: Session, *, reset_role_perms: bool = False, with_admin: bool = 
         result["admin"] = seed_admin(db)
     db.flush()
     seed_templates_bridge(db)
+    seed_calendar_bridge(db)
     db.commit()
     return result
 

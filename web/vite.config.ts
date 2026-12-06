@@ -31,6 +31,11 @@ export default defineConfig({
     proxy: {
       '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
     },
+    watch: {
+      // Windows + 新版 Node 下，编辑器原子写入产生的 `.xxx.tmpdir/` 临时目录
+      // 会被 chokidar 尝试监听并抛 EBUSY，直接让 Vite 进程崩溃。忽略它们。
+      ignored: ['**/*.tmpdir/**', '**/.*.tmp', '**/*.tmp'],
+    },
   },
   build: {
     outDir: 'dist',

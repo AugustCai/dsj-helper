@@ -35,10 +35,16 @@
 
       <el-divider content-position="left">更新模式</el-divider>
       <el-form-item label="模式" prop="update_mode">
-        <el-radio-group v-model="form.update_mode">
-          <el-radio-button v-for="m in UPDATE_MODES" :key="m.value" :value="m.value">{{ m.value }}</el-radio-button>
+        <!-- 注意：只在按钮上标 A/B/C 会让新用户困惑，必须同时显示中文含义 + 完整说明 -->
+        <el-radio-group v-model="form.update_mode" class="mode-group">
+          <el-radio-button v-for="m in UPDATE_MODES" :key="m.value" :value="m.value">
+            {{ m.value }} · {{ m.label.replace(/^[A-C] · /, '') }}
+          </el-radio-button>
         </el-radio-group>
-        <div class="form-hint">{{ UPDATE_MODES.find((m) => m.value === form.update_mode)?.desc }}</div>
+        <div class="form-hint mode-hint">
+          <el-icon><InfoFilled /></el-icon>
+          <span>{{ UPDATE_MODES.find((m) => m.value === form.update_mode)?.detail }}</span>
+        </div>
       </el-form-item>
       <el-form-item label="更新判定列">
         <el-input v-model="form.time_column" placeholder="如 updated_at / id（留空则按行数变化判定）" class="mono" />
@@ -46,7 +52,12 @@
       </el-form-item>
       <el-form-item label="计数策略">
         <el-select v-model="form.count_strategy" style="width: 100%">
-          <el-option v-for="c in COUNT_STRATEGIES" :key="c.value" :label="c.label" :value="c.value" />
+          <el-option v-for="c in COUNT_STRATEGIES" :key="c.value" :label="c.label" :value="c.value">
+            <div class="opt-row">
+              <span>{{ c.label }}</span>
+              <span class="opt-help">{{ c.help }}</span>
+            </div>
+          </el-option>
         </el-select>
       </el-form-item>
       <el-form-item label="统计列" v-if="form.update_mode === 'C'">
@@ -110,6 +121,7 @@
 
 <script setup lang="ts">
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
+import { InfoFilled } from '@element-plus/icons-vue'
 import { computed, reactive, ref, watch } from 'vue'
 
 import { post, put, safeGet } from '@/api/http'
@@ -223,6 +235,10 @@ async function save() {
 
 <style scoped>
 .opt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.opt-help { color: var(--dsj-text-3); font-size: 12px; margin-left: 12px; flex-shrink: 0; }
 .unit { margin-left: 8px; }
+.mode-group :deep(.el-radio-button__inner) { padding: 8px 14px; }
+.mode-hint { display: flex; align-items: flex-start; gap: 6px; line-height: 1.6; margin-top: 8px; }
+.mode-hint .el-icon { margin-top: 3px; flex-shrink: 0; }
 :deep(.el-divider__text) { font-size: 13px; font-weight: 600; color: var(--dsj-text-2); background: #fff; }
 </style>

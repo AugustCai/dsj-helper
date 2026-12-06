@@ -34,6 +34,12 @@ BIZ_TYPES = [BIZ_ALERT, BIZ_TASK, BIZ_REPORT, BIZ_NOTICE, BIZ_SYSTEM]
 
 LEVELS = ["info", "warning", "danger"]
 
+# 试运行模式（docs/06 §9、AGENTS.md §5.16）：存 system_config 的两个键
+TRIAL_ENABLED_KEY = "trial.enabled"
+TRIAL_SCOPE_KEY = "trial.scope"
+TRIAL_STARTED_KEY = "trial.started_at"
+TRIAL_SCOPE_DEFAULTS: dict[str, Any] = {"all": True, "ds_ids": [], "category_ids": []}
+
 
 # ------------------------------------------------------------------ 序列化
 def _user_name_map(db: Session, ids: Iterable[int | None]) -> dict[int, str]:
@@ -156,8 +162,12 @@ def send_inapp(
     """给若干用户发站内信（直接写 notify_log，不经过渠道配置）。
 
     与 `channels.send()` 的区别：这里**不受"渠道启用/接收人策略"影响**，用于服务端内部的通知
-    （如"规则已重置学习期"）。返回写入条数。
+    （如"规则已重置学习期"）。**但试运行模式（docs/06 §9）下同样静默**：
+    只写 `status='skipped' / error='trial_mode'`，`status='sent'` 数为 0。返回"真正送达"条数。
     """
+    from app.modules.notify.channels import TRIAL_MODE_ERROR
+
+    silenced = trial_active(db)
     sent = 0
     for uid in {int(u) for u in user_ids if u}:
         try:
@@ -167,14 +177,15 @@ def send_inapp(
                     biz_id=int(biz_id or 0),
                     channel=ch.CH_INAPP,
                     recipient_id=uid,
-                    status="sent",
+                    status="skipped" if silenced else "sent",
+                    error=TRIAL_MODE_ERROR if silenced else None,
                     title=(title or "")[:255],
                     content=content,
                     link=link,
                     level=level if level in LEVELS else "info",
                 )
             )
-            sent += 1
+            sent += 0 if silenced else 1
         except Exception as exc:  # noqa: BLE001
             logger.warning("站内信写入失败（user=%s）：%s", uid, type(exc).__name__)
     db.flush()
@@ -263,6 +274,161 @@ def test_config(db: Session, *, channel: str = "inapp", target: str | None = Non
 def config_snapshot(db: Session) -> dict[str, Any]:
     """告警详情页"通知配置"快照（脱敏，永不抛异常）。"""
     return ch.snapshot(db)
+
+
+# ------------------------------------------------------------------ 试运行模式（docs/06 §9）
+def trial_scope(db: Session) -> dict[str, Any]:
+    """读取试运行生效范围 `{all:true}` 或 `{all:false, ds_ids:[], category_ids:[]}`。"""
+    raw = _config_get(db, TRIAL_SCOPE_KEY, None)
+    if not isinstance(raw, dict) or not raw:
+        return dict(TRIAL_SCOPE_DEFAULTS)
+    scope = dict(TRIAL_SCOPE_DEFAULTS)
+    scope["all"] = bool(raw.get("all", not (raw.get("ds_ids") or raw.get("category_ids"))))
+    scope["ds_ids"] = [int(i) for i in (raw.get("ds_ids") or []) if _is_int(i)]
+    scope["category_ids"] = [int(i) for i in (raw.get("category_ids") or []) if _is_int(i)]
+    return scope
+
+
+def trial_mode(db: Session) -> dict[str, Any]:
+    """试运行模式当前状态（`GET /system/trial-mode` 用）。**永不抛异常**。"""
+    enabled = bool(_config_get(db, TRIAL_ENABLED_KEY, False))
+    return {
+        "enabled": enabled,
+        "scope": trial_scope(db),
+        "started_at": _config_get(db, TRIAL_STARTED_KEY, None) if enabled else None,
+        "scope_labels": {"all": "全平台", "ds_ids": "指定数据源", "category_ids": "指定资源分类"},
+    }
+
+
+def set_trial_mode(
+    db: Session,
+    *,
+    enabled: bool,
+    scope: dict[str, Any] | None = None,
+    user_id: int | None = None,
+) -> dict[str, Any]:
+    """开启/关闭试运行模式（**只能手动关闭**，不做自动过期；关闭不补发通知）。
+
+    - `scope = {"all": true}` → 全平台生效；
+    - `scope = {"all": false, "ds_ids": [...], "category_ids": [...]}` → 仅这些数据源/分类生效。
+    """
+    before = trial_mode(db)
+    scope = _normalize_scope(scope)
+    _config_set(db, TRIAL_ENABLED_KEY, bool(enabled), user_id=user_id, description="试运行模式：只记录不通知")
+    _config_set(db, TRIAL_SCOPE_KEY, scope, user_id=user_id, description="试运行模式生效范围")
+    if enabled:
+        _config_set(
+            db,
+            TRIAL_STARTED_KEY,
+            before.get("started_at") if before.get("enabled") and before.get("started_at") else as_iso(now_utc()),
+            user_id=user_id,
+            description="试运行模式开启时间",
+        )
+    else:
+        _config_set(db, TRIAL_STARTED_KEY, None, user_id=user_id, description="试运行模式开启时间")
+    db.flush()
+    after = trial_mode(db)
+    # 关闭与开启都写审计（docs/06 §9：关闭动作写审计）
+    try:
+        from app.modules.audit import service as audit_service
+
+        audit_service.record(
+            db,
+            user={"id": user_id} if user_id else None,
+            action="system.trial_mode.update",
+            target_type="system_config",
+            target_id="trial-mode",
+            before=before,
+            after=after,
+        )
+    except Exception:  # noqa: BLE001 - 审计失败不影响开关
+        pass
+    return after
+
+
+def _normalize_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
+    scope = dict(scope or {})
+    ds_ids = [int(i) for i in (scope.get("ds_ids") or []) if _is_int(i)]
+    category_ids = [int(i) for i in (scope.get("category_ids") or []) if _is_int(i)]
+    all_ = scope.get("all")
+    if all_ is None:
+        all_ = not (ds_ids or category_ids)
+    return {"all": bool(all_), "ds_ids": ds_ids, "category_ids": category_ids}
+
+
+def _is_int(value: Any) -> bool:
+    try:
+        int(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _config_get(db: Session | None, key: str, default: Any = None) -> Any:
+    if db is None:
+        return default
+    try:
+        from app.modules.audit.router import get_config
+
+        return get_config(db, key, default)
+    except Exception:  # noqa: BLE001 - 配置表不可用时用默认值
+        return default
+
+
+def _config_set(db: Session, key: str, value: Any, *, user_id: int | None = None, description: str | None = None) -> None:
+    try:
+        from app.modules.audit.router import set_config
+
+        set_config(db, key, value, description=description, user_id=user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("system_config 写入失败（%s）：%s", key, type(exc).__name__)
+
+
+def trial_active(
+    db: Session | None,
+    *,
+    ds_id: int | None = None,
+    category_id: int | None = None,
+    resource_id: int | None = None,
+) -> bool:
+    """当前是否处于试运行静默范围。
+
+    **这是所有渠道的唯一切断点**：`ch.send()` / `send_inapp()` 都先问它。
+    - `scope.all == true` → 全平台静默；
+    - 否则命中 `ds_ids`（数据源）或 `category_ids`（资源分类）才静默；
+    - 只给了 `resource_id` 时会反查资源的 `ds_id` / `category_id`；什么都判定不了 → 不静默。
+    """
+    if db is None:
+        return False
+    try:
+        if not bool(_config_get(db, TRIAL_ENABLED_KEY, False)):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    scope = trial_scope(db)
+    if scope.get("all", True):
+        return True
+    if resource_id and not ds_id and not category_id:
+        try:
+            from app.modules.resource.models import Resource
+
+            row = db.get(Resource, int(resource_id))
+            if row is not None:
+                ds_id = getattr(row, "ds_id", None)
+                category_id = getattr(row, "category_id", None)
+        except Exception:  # noqa: BLE001
+            pass
+    if ds_id and int(ds_id) in scope.get("ds_ids", []):
+        return True
+    if category_id and int(category_id) in scope.get("category_ids", []):
+        return True
+    return False
+
+
+def trial_active_for_resource(db: Session | None, resource_id: int | None) -> bool:
+    """按资源判定试运行是否生效（等价于 `trial_active(db, resource_id=...)`）。"""
+    return trial_active(db, resource_id=resource_id)
+
 
 
 # ------------------------------------------------------------------ 预警通知（供 evaluator 调用）

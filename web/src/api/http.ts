@@ -53,16 +53,33 @@ export function errorMessage(error: unknown): string {
 export const isSilent = (error: unknown) =>
   !!(error as { config?: AxiosRequestConfig & { silent?: boolean } })?.config?.silent
 
+/**
+ * 该 401 是否属于"会话过期"。
+ *
+ * 登录接口用户名/密码错误同样返回 401，若一律按会话过期处理：既清 token、又跳登录页，
+ * 还会提前 return 绕过下方 toast，导致用户完全看不到"用户名或密码错误"。
+ * 因此只有携带了 token 的请求 401 才视为会话过期。
+ */
+function isSessionExpired(error: AxiosError<ApiError>, status?: number): boolean {
+  if (status !== 401) return false
+  const code = error.response?.data?.code
+  if (code === 'USERNAME_OR_PASSWORD_INCORRECT') return false
+  const url = error.config?.url || ''
+  if (/\/auth\/(login|refresh|logout)$/.test(url)) return false
+  return !!error.config?.headers?.Authorization
+}
+
 http.interceptors.response.use(
   (resp) => resp,
   async (error: AxiosError<ApiError>) => {
     const status = error.response?.status
     const msg = errorMessage(error)
-    if (status === 401 && !redirecting) {
+    if (isSessionExpired(error, status) && !redirecting) {
       redirecting = true
       localStorage.removeItem(TOKEN_KEY)
       const back = encodeURIComponent(location.pathname + location.search)
-      if (!location.pathname.startsWith('/login')) location.href = `/login?redirect=${back}`
+      // 使用 hash 路由（createWebHashHistory）：形如 /#/login，否则登录页无法被正确解析
+      if (!location.hash.startsWith('#/login')) location.hash = `#/login?redirect=${back}`
       setTimeout(() => (redirecting = false), 1500)
       return Promise.reject(error)
     }

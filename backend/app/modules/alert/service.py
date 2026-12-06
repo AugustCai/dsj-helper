@@ -26,7 +26,7 @@ from app.core.ids import next_no
 from app.core.logging import get_logger
 from app.core.pagination import PageParams, apply_sort, make_page
 from app.core.permissions import CurrentUser, apply_resource_scope
-from app.core.timeutil import as_iso, local_day_start_utc, now_utc, today_local
+from app.core.timeutil import as_iso, local_date_of, local_day_start_utc, now_utc, to_local, today_local
 from app.modules.alert import engine, rulespec
 from app.modules.alert.models import (
     ACTION_ACK,
@@ -64,6 +64,7 @@ from app.modules.alert.models import (
     TEMPLATE_SCOPES,
     Alert,
     AlertEvent,
+    AlertEventBatch,
     AlertRule,
     AlertRuleTemplate,
     NotifyLog,
@@ -219,26 +220,502 @@ def _owners_of(db: Session, resource_id: int) -> list[dict[str, Any]]:
     return out
 
 
-def _notify_recipients(db: Session, alert: Alert, spec: dict[str, Any] | None = None) -> list[int]:
-    """按规则 `notify.recepients` 解析通知接收人；默认同资源负责人。"""
-    rec = ((spec or {}).get("notify") or {}).get("recepients") or ["owner_primary"]
+LAYER_RESOURCE_OWNER = "resource_owner"
+LAYER_CATEGORY_A = "category_a"
+LAYER_CATEGORY_B = "category_b"
+LAYER_ON_DUTY = "on_duty"
+LAYER_LEADER_ADMIN = "leader_admin"
+
+
+def _notify_recipients(
+    db: Session,
+    alert: Alert,
+    spec: dict[str, Any] | None = None,
+    *,
+    at: datetime | None = None,
+) -> list[int]:
+    """**四层通知链**（docs/06 §5.2、docs/17 §5.2、AGENTS.md §5.12）→ 接收人 id 列表。
+
+    1) 资源级负责人 `resource_owner` primary→secondary
+    2) 资源所属分类 A 角 `category_owner.role='A'`
+    3) 该分类 B 角 `category_owner.role='B'`
+    4) 当天值班人 `ops_duty_shift`（整天值班，匹配当日）
+    5) 组长/管理员（**必达，永远兜底**）
+
+    - 每层跳过：休假中（`ops_leave_request.status='approved'` 且 `at` 在区间内，**半天精度**）+ 账号禁用；
+    - 命中某层即**停止下钻**（资源级优先：资源单独指定负责人后不再下钻分类）；
+    - 解析过程写快照到 `alert.notify_targets`：`[{user_id, name, layer, reason, phone}]`；
+    - 规则 `notify.recepients` 可覆盖：含 `auto` 或为空时走动态链；只写了 `admin`/`team_leader`
+      时按显式策略（但兜底层级永远追加，保证"必达"）。
+    """
+    at = at or now_utc()
+    spec = spec or {}
+    chain, targets = resolve_notify_targets(db, alert, spec=spec, at=at)
+    return [t["user_id"] for t in targets]
+
+
+def resolve_notify_targets(
+    db: Session,
+    alert: Alert,
+    spec: dict[str, Any] | None = None,
+    *,
+    at: datetime | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """解析四层链，返回 `(逐人命中说明, 接收人快照)`；同时把快照写入 `alert.notify_targets`。
+
+    快照元素：`{user_id, name, layer, reason, phone}`，
+    `layer ∈ resource_owner / category_a / category_b / on_duty / leader_admin`。
+
+    实现分工：
+    - **`ops.directory_service.owner_chain(resource_id, db=..)`** 是四层链的权威实现
+      （含 primary→secondary、分类 A/B、值班、组长/管理员，以及每层跳过"休假中/禁用"）；
+      本函数在其结果上做三件事：① 按"命中哪一层就只发给哪一层"裁剪；② 兜底层**必达**补齐；
+      ③ 生成可解释的 `reason` / `chain`，并把快照写回 `alert.notify_targets`；
+    - `ops` 模块不可用时退化为本模块直查（`_layer_candidates` + `_fallback_ids`），保证预警链路不中断。
+    """
+    at = at or now_utc()
+    spec = spec or {}
+    ntf = spec.get("notify") or {}
+    rec = [str(r) for r in (ntf.get("recepients") or ntf.get("recipients") or ["auto"])]
+    explicit = [r for r in rec if r != "auto"]
+    explicit_layers = {_LAYER_OF_RECIPIENT.get(r) for r in explicit if _LAYER_OF_RECIPIENT.get(r)}
+
+    logical_layers = _layer_candidates(db, alert, _resource_or_404(db, alert.resource_id), at=at)
+    layers = _group_layers(logical_layers)
+    fallback = _fallback_ids(db, alert)
+
+    # 一次性取齐名字/电话（避免 N 次查询）
+    all_ids: list[int] = [i for _l, rows, _w in layers for i in [r.get("user_id") for r in rows] if i] + list(fallback)
+    names = _name_map(db, all_ids)
+    phones = _phone_map(db, all_ids)
+
+    chain_log: list[str] = [f"解析来源：alert 四层链 + ops 候选（时刻口径：{_at_label(at)}）"]
+    picked: list[dict[str, Any]] = []
+
+    def _mskip(uid: int) -> str | None:
+        """该时刻该用户为什么被跳过（`None` = 可通知）。"""
+        return _skip_reason(db, uid, at=at)
+
+    def _take(user_ids: Iterable[int], layer: str, why: str) -> bool:
+        ok: list[int] = []
+        for uid in user_ids:
+            uid = int(uid)
+            if uid in {p["user_id"] for p in picked}:
+                continue
+            reason = _mskip(uid)
+            if reason is None:
+                ok.append(uid)
+            else:
+                chain_log.append(f"{names.get(uid) or ('#' + str(uid))} → 跳过（{reason}）")
+        if not ok:
+            return False
+        for uid in ok:
+            chain_log.append(f"{names.get(uid) or ('#' + str(uid))} → 命中 {layer}")
+            picked.append(
+                {
+                    "user_id": uid,
+                    "name": names.get(uid) or f"#{uid}",
+                    "layer": layer,
+                    "reason": why,
+                    "phone": phones.get(uid),
+                }
+            )
+        return True
+
+    # 1)~4) 逐层下探：**命中某层即停止**（资源级优先：规则显式指定层时只看那几层）
+    for layer, ids, why in logical_layers:
+        if explicit_layers and layer not in explicit_layers:
+            continue
+        if _take(ids, layer, why):
+            break
+
+    # 5) 兜底：组长/管理员 —— **必达**（只有账号禁用不通知；休假也照发，docs/06 §5.2 / docs/17 §5.2）
+    want_fallback = not picked or not explicit_layers or bool(explicit_layers & {LAYER_LEADER_ADMIN})
+    if want_fallback:
+        leaders = [i for i in fallback if _user_status(db, i) != 0]
+        chain_log.append(f"兜底层 leader_admin：候选 {len(fallback)} 人，可用 {len(leaders)} 人")
+        for uid in leaders:
+            if uid in {p["user_id"] for p in picked}:
+                continue
+            picked.append(
+                {
+                    "user_id": int(uid),
+                    "name": names.get(uid) or f"#{uid}",
+                    "layer": LAYER_LEADER_ADMIN,
+                    "reason": "全链兜底：组长/管理员必达",
+                    "phone": phones.get(uid),
+                }
+            )
+
+    # 已认领的预警：处理人置顶（其余接收人保留，避免漏通知）
+    if alert.assignee_id:
+        aid = int(alert.assignee_id)
+        picked = [p for p in picked if p["user_id"] != aid]
+        picked.insert(
+            0,
+            {
+                "user_id": aid,
+                "name": names.get(aid) or f"#{aid}",
+                "layer": LAYER_RESOURCE_OWNER,
+                "reason": "预警处理人（认领人）优先",
+                "phone": phones.get(aid),
+            },
+        )
+
+    if not picked:
+        chain_log.append("未解析到任何接收人（候选全部休假/禁用或未配置）")
+    alert.notify_targets = picked
+    return chain_log, picked
+
+
+def _at_label(at: datetime) -> str:
+    try:
+        return to_local(at).strftime("%Y-%m-%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return str(at)
+
+
+def _ops_owner_chain(db: Session, alert: Alert, *, at: datetime | None = None) -> list[dict[str, Any]] | None:
+    """调 ops 模块的四层链（权威实现）。**不可用或空结果返回 None**。
+
+    ⚠️ 仅供"当前时刻"场景参考：`ops.owner_chain(resource_id, day=...)` 的休假判定只认
+    "`day` 当天 09:00"或真实 now，**表达不了任意事件时刻**（docs/17 半天精度要求按事件发生时刻判）。
+    因此本模块的通知接收人解析**不依赖它的结果**做裁剪，只用 `_ops_candidates()` 取候选集合。
+    """
+    try:
+        from app.modules.ops.directory_service import owner_chain  # type: ignore
+
+        rows = owner_chain(int(alert.resource_id), db=db, day=(local_date_of(at) if at else None))
+        return list(rows) if rows else None
+    except Exception as exc:  # noqa: BLE001 - ops 未就绪 / 签名不符：降级
+        logger.debug("ops.owner_chain 不可用，改用内置四层链：%s", type(exc).__name__)
+        return None
+
+
+def _ops_candidates(db: Session, alert: Alert, layer: str) -> list[int]:
+    """从 ops 的四层链里取**某一层的候选 id**（不信任它的休假判定，只取"谁是这一层的人"）。"""
+    chain = _ops_owner_chain(db, alert, at=None)
+    if not chain:
+        return []
+    out: list[int] = []
+    for item in chain:
+        if _LAYER_ALIASES.get(str(item.get("layer") or ""), str(item.get("layer") or "")) != layer:
+            continue
+        uid = item.get("user_id")
+        if uid and int(uid) not in out:
+            out.append(int(uid))
+    return out
+
+
+_LAYER_ORDER = [
+    "resource_owner",
+    "category_a",
+    "category_b",
+    "on_duty",
+    "leader_admin",
+]
+
+_LAYER_LABELS = {
+    "resource_owner": "资源级负责人（primary→secondary）",
+    "category_a": "资源所属分类 A 角",
+    "category_b": "资源所属分类 B 角",
+    "on_duty": "当天的值班人",
+    "leader_admin": "组长/管理员（兜底）",
+}
+
+# ops 层名 → 本项目对外层名（两者一致，保留映射以防 ops 侧改名）
+_LAYER_ALIASES = {
+    "resource_owner": LAYER_RESOURCE_OWNER,
+    "category_a": LAYER_CATEGORY_A,
+    "category_b": LAYER_CATEGORY_B,
+    "on_duty": LAYER_ON_DUTY,
+    "leader_admin": LAYER_LEADER_ADMIN,
+}
+
+
+_LAYER_ORDER = [
+    "resource_owner",
+    "category_a",
+    "category_b",
+    "on_duty",
+    "leader_admin",
+]
+
+_LAYER_LABELS = {
+    "resource_owner": "资源级负责人（primary→secondary）",
+    "category_a": "资源所属分类 A 角",
+    "category_b": "资源所属分类 B 角",
+    "on_duty": "当天的值班人",
+    "leader_admin": "组长/管理员（兜底）",
+}
+
+# ops 层名 → 本项目对外层名（两者一致，保留映射以防 ops 侧改名）
+_LAYER_ALIASES = {
+    "resource_owner": LAYER_RESOURCE_OWNER,
+    "category_a": LAYER_CATEGORY_A,
+    "category_b": LAYER_CATEGORY_B,
+    "on_duty": LAYER_ON_DUTY,
+    "leader_admin": LAYER_LEADER_ADMIN,
+}
+
+
+def _layer_why(layer: str) -> str:
+    return _LAYER_LABELS.get(layer, layer)
+
+
+def _group_chain(chain: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]], str]]:
+    """ops 返回的扁平 list → `[(layer, rows, why)]`（按四层固定顺序）。"""
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for item in chain:
+        raw = str(item.get("layer") or "")
+        layer = _LAYER_ALIASES.get(raw, raw)
+        buckets.setdefault(layer, []).append(item)
+    return [(layer, buckets.get(layer, []), _layer_why(layer)) for layer in _LAYER_ORDER]
+
+
+def _group_layers(layers: list[tuple[str, list[int], str]]) -> list[tuple[str, list[dict[str, Any]], str]]:
+    """内置链 `[(layer, ids, why)]` → 与 ops 同构的 `[(layer, rows, why)]`。"""
+    return [
+        (layer, [{"user_id": int(uid), "reason": why} for uid in ids], why)
+        for layer, ids, why in layers
+    ]
+
+
+_LAYER_OF_RECIPIENT = {
+    "owner_primary": LAYER_RESOURCE_OWNER,
+    "owner_secondary": LAYER_RESOURCE_OWNER,
+    "category_a": LAYER_CATEGORY_A,
+    "category_b": LAYER_CATEGORY_B,
+    "on_duty": LAYER_ON_DUTY,
+    "team_leader": LAYER_LEADER_ADMIN,
+    "admin": LAYER_LEADER_ADMIN,
+}
+
+
+def _layer_candidates(
+    db: Session,
+    alert: Alert,
+    resource: Any,
+    *,
+    at: datetime,
+) -> list[tuple[str, list[int], str]]:
+    """按四层顺序返回 `[(layer, 候选 user_ids, 命中原因)]`（不含第 5 层兜底）。
+
+    候选来源：本模块直查（`resource_owner` / `category_owner` / `ops_duty_shift`）；
+    若本模块查到某层为空，再向 ops 的四层链取该层候选（兼容 ops 侧可能更丰富的口径）。
+    """
     owners = _owners_of(db, alert.resource_id)
     primary = [o["user_id"] for o in owners if o["role"] == "primary"]
     secondary = [o["user_id"] for o in owners if o["role"] != "primary"]
+    category_a, category_b = _category_owner_ids(db, getattr(resource, "category_id", None))
+    on_duty = _on_duty_ids(db, at)
+
+    def _merge(own: list[int], layer: str) -> list[int]:
+        out = [int(i) for i in own if i]
+        if not out:
+            out = _ops_candidates(db, alert, layer)
+        return out
+
+    return [
+        (LAYER_RESOURCE_OWNER, _merge(primary + secondary, LAYER_RESOURCE_OWNER), "资源级负责人（primary→secondary）"),
+        (LAYER_CATEGORY_A, _merge(category_a, LAYER_CATEGORY_A), "资源所属分类 A 角"),
+        (LAYER_CATEGORY_B, _merge(category_b, LAYER_CATEGORY_B), "资源所属分类 B 角"),
+        (LAYER_ON_DUTY, _merge(on_duty, LAYER_ON_DUTY), "当天的值班人"),
+    ]
+
+
+def _category_owner_ids(db: Session, category_id: int | None) -> tuple[list[int], list[int]]:
+    """分类 A/B 角。优先用 ops 模块的 `directory_service.owner_chain`，不可用时直查 `category_owner`。"""
+    if not category_id:
+        return [], []
+    try:
+        from app.modules.ops.directory_service import owner_chain  # type: ignore
+
+        rows = owner_chain(int(category_id))
+        a = [int(r["user_id"]) for r in rows if str(r.get("role") or "").upper() == "A" and r.get("user_id")]
+        b = [int(r["user_id"]) for r in rows if str(r.get("role") or "").upper() == "B" and r.get("user_id")]
+        if a or b:
+            return a, b
+    except Exception:  # noqa: BLE001 - ops 模块未就绪：走下面的直查
+        pass
+    try:
+        from app.modules.ops.models import CategoryOwner  # type: ignore
+
+        rows = db.execute(
+            select(CategoryOwner.user_id, CategoryOwner.role).where(CategoryOwner.category_id == int(category_id))
+        ).all()
+    except Exception:  # noqa: BLE001
+        return [], []
+    a = [int(uid) for uid, role in rows if str(role or "").upper() == "A" and uid]
+    b = [int(uid) for uid, role in rows if str(role or "").upper() == "B" and uid]
+    return a, b
+
+
+def _on_duty_ids(db: Session, at: datetime) -> list[int]:
+    """当天值班人（整天值班，匹配当日）。优先 ops.duty_service，不可用时直查 `ops_duty_shift`。"""
+    duty_date = local_date_of(at) or today_local()
+    try:
+        from app.modules.ops.duty_service import on_duty_user_ids  # type: ignore
+
+        ids = [int(i) for i in (on_duty_user_ids(duty_date) or []) if i]
+        if ids:
+            return ids
+    except Exception:  # noqa: BLE001 - ops 模块未就绪
+        pass
+    try:
+        from app.modules.ops.models import OpsDutyShift  # type: ignore
+
+        return [int(i) for i in db.execute(select(OpsDutyShift.user_id).where(OpsDutyShift.duty_date == duty_date)).scalars().all() if i]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _fallback_ids(db: Session, alert: Alert) -> list[int]:
+    """第 5 层兜底：资源所属专项组长 → 资源所在组织的组长 → 管理员。"""
     ids: list[int] = []
-    for item in rec:
-        if item == "owner_primary":
-            ids += primary or secondary
-        elif item == "owner_secondary":
-            ids += secondary
-        elif item == "team_leader":
-            ids += _team_leader_ids(db, alert.resource_id)
-        elif item == "admin":
-            ids += _admin_ids(db)
-    if alert.assignee_id:
-        ids.insert(0, int(alert.assignee_id))
+    ids += _team_leader_ids(db, alert.resource_id)
+    ids += _org_leader_ids(db, alert.resource_id)
+    ids += _admin_ids(db)
     seen: set[int] = set()
-    return [i for i in ids if i and not (i in seen or seen.add(i))]
+    return [i for i in ids if i and not (i in seen or seen.add(int(i)))]
+
+
+def _org_leader_ids(db: Session, resource_id: int) -> list[int]:
+    """资源使用者/负责人的组织组长（`sys_organization.leader_id`）。"""
+    model = user_model()
+    org_model = _model("app.modules.user.models", "SysOrganization")
+    if model is None or org_model is None:
+        return []
+    try:
+        uids = [o["user_id"] for o in _owners_of(db, resource_id)]
+        if not uids:
+            return []
+        org_ids = [int(i) for i in db.execute(select(model.org_id).where(model.id.in_(uids), model.org_id.is_not(None))).scalars().all() if i]
+        if not org_ids:
+            return []
+        return [int(i) for i in db.execute(select(org_model.leader_id).where(org_model.id.in_(org_ids))).scalars().all() if i]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _skip_reason(db: Session, user_id: int, *, at: datetime, exclude_leave: bool = True) -> str | None:
+    """该用户在当前时刻为什么被跳过：`None`=可用，`'休假中'`，`'禁用'`，`'不存在'`。"""
+    status = _user_status(db, user_id)
+    if status is None:
+        return "不存在"
+    if int(status) != 1:
+        return "禁用"
+    if exclude_leave and is_on_leave(db, user_id, at):
+        return "休假中"
+    return None
+
+
+def _user_status(db: Session, user_id: int) -> int | None:
+    model = user_model()
+    if model is None:
+        return 1  # user 模块未就绪：不阻断
+    try:
+        return db.execute(select(model.status).where(model.id == int(user_id))).scalar()
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def _phone_map(db: Session, user_ids: Iterable[int | None]) -> dict[int, str | None]:
+    wanted = {int(i) for i in user_ids if i}
+    model = user_model()
+    if not wanted or model is None:
+        return {}
+    try:
+        rows = db.execute(select(model.id, model.phone).where(model.id.in_(wanted))).all()
+        return {int(uid): phone for uid, phone in rows}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ---------------------------------------------------------------- 休假（半天精度，docs/17 §4.4）
+def leave_slice_on(leave: Any, at: datetime) -> bool:
+    """判断 `at`（naive UTC）是否落在请假单 `leave` 的**在岗外**区间内（**半天精度**）。
+
+    规则（docs/17 §4.2.1 / §4.4）：
+    - 单日：`start_period=am` → 只有 12:00 前算休假；`pm` → 只有 12:00（含）后算休假；`full` → 整天；
+    - 跨天：**中间日期一律按整天**，首日看 `start_period`、末日看 `end_period`。
+    """
+    local = to_local(at) if at is not None else None
+    if local is None:
+        return False
+    day = local.date()
+    start = getattr(leave, "start_date", None)
+    end = getattr(leave, "end_date", None) or start
+    if start is None:
+        return False
+    if day < start or day > end:
+        return False
+    noon = _noon_hour()
+    if start == end:
+        period = getattr(leave, "start_period", None) or getattr(leave, "end_period", None) or "full"
+        if period == "am":
+            return local.hour < noon
+        if period == "pm":
+            return local.hour >= noon
+        return True
+    if day == start:
+        return (getattr(leave, "start_period", None) or "full") != "pm" or local.hour >= noon
+    if day == end:
+        return (getattr(leave, "end_period", None) or "full") != "am" or local.hour < noon
+    return True
+
+
+def _noon_hour() -> int:
+    try:
+        from app.modules.ops.models import NOON_HOUR  # type: ignore
+
+        return int(NOON_HOUR)
+    except Exception:  # noqa: BLE001
+        return 12
+
+
+def is_on_leave(db: Session, user_id: int, at: datetime | None = None) -> bool:
+    """该用户 `at` 时刻是否**休假中**（含半天精度）。**永不抛异常**（ops 缺失 → 视为不休假）。
+
+    优先用 ops 模块 `leave_service.is_on_leave(user_id, at, db=db)`（**必须显式传 db**：
+    ops 侧的缓存按"分钟"粒度存，`at` 的历史/构造时刻必须用当次事务的数据来算）；
+    不可用时直查 `ops_leave_request`（status=approved 且 at 落在区间内）+
+    `leave_service.period_on` 的半天精度推导。
+    """
+    at = at or now_utc()
+    uid = int(user_id)
+    try:
+        from app.modules.ops.leave_service import is_on_leave as ops_is_on_leave  # type: ignore
+
+        return bool(ops_is_on_leave(uid, at, db=db))
+    except TypeError:
+        try:
+            from app.modules.ops.leave_service import is_on_leave as ops_is_on_leave  # type: ignore
+
+            return bool(ops_is_on_leave(uid, at))
+        except Exception:  # noqa: BLE001 - ops 未就绪：走本模块直查
+            pass
+    except Exception:  # noqa: BLE001 - ops 未就绪：走本模块直查
+        pass
+    try:
+        from app.modules.ops.models import LEAVE_APPROVED, OpsLeaveRequest  # type: ignore
+
+        status_value = LEAVE_APPROVED
+    except Exception:  # noqa: BLE001
+        return False
+    day = (local_date_of(at) or today_local())
+    try:
+        rows = db.execute(
+            select(OpsLeaveRequest).where(
+                OpsLeaveRequest.user_id == uid,
+                OpsLeaveRequest.status == status_value,
+                OpsLeaveRequest.start_date <= day,
+                OpsLeaveRequest.end_date >= day,
+            )
+        ).scalars().all()
+    except Exception:  # noqa: BLE001
+        return False
+    return any(leave_slice_on(row, at) for row in rows)
 
 
 def _admin_ids(db: Session) -> list[int]:
@@ -710,6 +1187,7 @@ def ack_alert(db: Session, alert_id: int, user: CurrentUser | None, note: str | 
         alert.status = STATUS_ACKNOWLEDGED
         alert.silenced_until = None
         db.flush()
+    _refresh_batch_of(db, alert)
     return {"id": alert.id, "status": alert.status, "message": "已认领"}
 
 
@@ -739,7 +1217,31 @@ def resolve_alert(
         content=alert.resolution,
     )
     _refresh_resource_state(db, alert.resource_id)
+    _refresh_batch_of(db, alert)
     return {"id": alert.id, "status": alert.status, "resolution": alert.resolution, "message": "已关闭"}
+
+
+def _refresh_batch_of(db: Session, alert: Alert) -> dict[str, Any] | None:
+    """子预警状态变化后刷新所属批次；**批次内子预警全部关闭 → 批次 resolved + 恢复汇总通知一次**。"""
+    if not getattr(alert, "batch_id", None):
+        return None
+    try:
+        from app.modules.alert import batch as batch_mod
+
+        out = batch_mod.refresh_batch(db, alert.batch_id)
+        if out and out.get("resolved_now"):
+            notify_recovery_summary(db, out["batch"], total=out.get("total") or 0)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("批次刷新失败：%s", type(exc).__name__)
+        return None
+
+
+def notify_recovery_summary(db: Session, batch: Any, *, total: int = 0) -> dict[str, Any]:
+    """批次**恢复汇总通知**（docs/06 §4.0 第 5 条）：一个事件只推一条，标题前缀 `[已恢复]`。"""
+    if batch is None:
+        return {"skipped": "无批次"}
+    return notify_batch(db, batch, force=True, title_prefix="[已恢复] ")
 
 
 def silence_alert(db: Session, alert_id: int, user: CurrentUser | None, hours: float, reason: str | None = None) -> dict[str, Any]:
@@ -1364,7 +1866,12 @@ def notify_alert(
     *,
     force: bool = False,
 ) -> dict[str, Any]:
-    """发送预警通知（含冷却判断）。**永不抛异常**。"""
+    """发送预警通知（含冷却判断）。**永不抛异常**。
+
+    批次（docs/06 §4.0）：若 `alert.batch_id` 指向的批次在窗口内**已经通知过**，则不再发送；
+    需要"绕过窗口抑制"的一次性通知（P1 额外通知 / 恢复汇总）请直接用
+    `notify_batch()` + `batch.mark_notified()`。
+    """
     try:
         from app.modules.notify import service as notify_service
     except Exception:  # noqa: BLE001
@@ -1377,6 +1884,10 @@ def notify_alert(
         return {"skipped": "冷却中"}
     if alert.status == STATUS_SILENCED and not force:
         return {"skipped": "已静默"}
+    if not force and alert.batch_id:
+        batch_row = db.get(AlertEventBatch, int(alert.batch_id))
+        if batch_row is not None and batch_row.notified_at is not None:
+            return {"skipped": "批次窗口内已通知"}
     channels = [c for c in (ntf.get("channels") or ["inapp"]) if c in ("inapp", "wecom", "dingtalk", "email")]
     recipients = _notify_recipients(db, alert, spec)
     resource = _resource_or_404(db, alert.resource_id)
@@ -1396,6 +1907,132 @@ def notify_alert(
         alert.notify_state = state
     db.flush()
     return result
+
+
+def notify_batch(
+    db: Session,
+    batch: Any,
+    *,
+    channels: list[str] | None = None,
+    title_prefix: str = "",
+    force: bool = False,
+    p1: bool = False,
+    at: datetime | None = None,
+) -> dict[str, Any]:
+    """**批次级通知**（一个批次窗口内只发一次；P1 / 恢复汇总可绕过窗口）。
+
+    - 接收人按批次内**代表预警**解析四层链（取最近一条子预警；无子预警时取最严重的一条）；
+    - 接收人快照回写到该批次的**全部子预警**（详情页"通知谁 + 命中哪层 + 为什么"）；
+    - 发送成功后写 `batch.notified_at`（`p1=True` 时写 `p1_notified_at`）；
+    - 试运行模式由 `notify.channels.send()` 统一静默（只留痕 `notify_log`），这里照常记账。
+    **永不抛异常**。
+    """
+    at = at or now_utc()
+    try:
+        from app.modules.notify import service as notify_service
+    except Exception:  # noqa: BLE001
+        return {"skipped": "notify 模块未就绪"}
+    try:
+        if batch is None:
+            return {"skipped": "无批次"}
+        if batch.status == STATUS_SILENCED and not force:
+            return {"skipped": "事件已静默"}
+        if not force and not p1 and batch.notified_at is not None:
+            return {"skipped": "批次窗口内已通知"}
+        if p1 and batch.p1_notified_at is not None:
+            return {"skipped": "P1 已额外通知"}
+
+        children = list(db.execute(select(Alert).where(Alert.batch_id == int(batch.id))).scalars().all())
+        if not children:
+            return {"skipped": "批次无子预警"}
+        children.sort(key=lambda a: (0 if (a.severity or "") == "P1" else 1, -(a.id or 0)))
+        rep = children[0]
+        chain, targets = resolve_notify_targets(db, rep, {}, at=at)
+        for child in children:  # 快照回写全部子预警（详情页展示"通知谁 + 命中哪层 + 为什么"）
+            child.notify_targets = targets
+        ntf = (_rule_notify_spec(db, rep) or {}).get("notify") or {}
+        selected = [c for c in (channels or ntf.get("channels") or ["inapp"]) if c in ("inapp", "wecom", "dingtalk", "email")]
+        if "inapp" not in selected:
+            selected.insert(0, "inapp")
+        title = f"{title_prefix}[{batch.severity}] {batch.title}"
+        msg = _build_batch_message(db, batch, rep, title, _batch_message(batch, children), targets)
+        from app.modules.notify import channels as notify_channels
+
+        results = notify_channels.send(db, selected, msg)
+        sent_any = any(str(v.get("status")) == "sent" for v in results.values())
+        if sent_any or _all_skipped_trial(results):
+            from app.modules.alert import batch as batch_mod
+
+            batch_mod.mark_notified(db, batch, p1=p1, at=at)
+        summary = "；".join(f"{k}:{v.get('status')}" for k, v in results.items())[:2000]
+        for child in children[:50]:
+            try:
+                add_event(db, child.id, ACTION_NOTIFY, operator_id=None, content=(("P1 额外通知：" if p1 else "批次通知：") + summary))
+            except Exception:  # noqa: BLE001
+                pass
+        db.flush()
+        return {"results": results, "recipients": targets, "batch_id": batch.id, "chain": chain}
+    except Exception as exc:  # noqa: BLE001 - 通知失败绝不影响预警落库
+        logger.warning("批次通知失败（batch=%s）：%s", getattr(batch, "id", None), type(exc).__name__)
+        return {"skipped": f"批次通知异常：{type(exc).__name__}"}
+
+
+def _all_skipped_trial(results: dict[str, Any]) -> bool:
+    """试运行静默时仍要记"已通知"（否则关闭试运行后会把旧窗口全部补发，docs/06 §9）。"""
+    return bool(results) and all(str(v.get("status")) == "skipped" and v.get("error") == "trial_mode" for v in results.values())
+
+
+def _rule_notify_spec(db: Session, alert: Alert) -> dict[str, Any]:
+    try:
+        spec, _rule, _tpl = resolve_spec(db, alert.resource_id)
+        return spec
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _batch_message(batch: Any, children: list[Alert]) -> str:
+    """批次消息正文（docs/06 §4.0 形态：规模 / 首次与最近 / 单号 / 涉及资源）。"""
+    lines = [
+        f"{batch.title}",
+        f"子预警 {int(batch.alert_count or 0)} 条（未处理 {int(batch.open_count or 0)} 条）",
+        f"首次 {as_iso(batch.first_fired_at)}，最近 {as_iso(batch.last_fired_at)}",
+        f"事件单号：{batch.batch_no}",
+    ]
+    sample = children[:8]
+    if sample:
+        shown = "、".join(f"#{a.resource_id}" for a in sample)
+        lines.append("涉及资源：" + shown + ("…" if len(children) > 8 else ""))
+    return "\n".join(lines)
+
+
+def _build_batch_message(db: Session, batch: Any, rep: Alert, title: str, content: str, targets: list[dict[str, Any]]):
+    from app.modules.notify import channels as notify_channels
+
+    return notify_channels.NotifyMessage(
+        title=title[:250],
+        content=content,
+        level="danger" if (batch.severity or "") == "P1" else ("warning" if (batch.severity or "") == "P2" else "info"),
+        link=_batch_link(batch),
+        biz_type="alert",
+        biz_id=int(rep.id or 0),
+        recipients=notify_channels.recipients_of(db, [int(t["user_id"]) for t in targets]),
+        extra={
+            "batch_id": batch.id,
+            "batch_no": batch.batch_no,
+            "event_title": batch.title,
+            "count": int(batch.alert_count or 0),
+        },
+    )
+
+
+def _batch_link(batch: Any) -> str | None:
+    try:
+        from app.core.config import settings
+
+        return f"{settings.APP_BASE_URL.rstrip('/')}/alert/events/{batch.id}"
+    except Exception:  # noqa: BLE001
+        return None
+
 
 
 def _alert_link(alert: Alert) -> str | None:
@@ -1418,11 +2055,13 @@ def upsert_alert(
     notify: bool = True,
     resource_name: str | None = None,
 ) -> tuple[Alert, bool]:
-    """写预警（dedup）：返回 `(alert, created)`。
+    """写预警（dedup + **批次合并**）：返回 `(alert, created)`。
 
-    - 已有同 dedup_key 的**活跃**预警 → 只累加 `fire_count`/`last_fired_at`，记 `fire` 事件（不新建）；
+    - 已有同 dedup_key 的**活跃**预警 → 只累加 `fire_count`/`last_fired_at`，记 `fire` 事件（不新建、**不通知**）；
     - 静默期内 → 只累加，不通知；
-    - 新建时才分配 `alert_no` 并写首条 `fire` 事件。
+    - 新建时才分配 `alert_no` 并写首条 `fire` 事件；
+    - 新建后挂到批次（`batch_id`）：**窗口内只通知一次**；批次内首次出现 P1 → 额外再通知一次
+      （`p1_notified_at`，不受窗口抑制）；`CHECK_FAILED` 不合并（`batch_id = NULL`，按独立预警通知）。
     """
     now = now_utc()
     dedup_key = compute_dedup_key(resource_id, hit.category, hit.sub_type, hit.window)
@@ -1448,7 +2087,12 @@ def upsert_alert(
         db.flush()
         add_event(db, existing.id, ACTION_FIRE, operator_id=None, content=f"再次触发（累计 {existing.fire_count} 次）")
         if notify:
+            # 同一故障持续：批次由 §4.0 窗口控制（`notify_alert` 会在窗口内已通知时跳过）
             notify_alert(db, existing, spec)
+        if existing.batch_id:
+            from app.modules.alert import batch as batch_mod
+
+            batch_mod.refresh_batch(db, existing.batch_id, now=now)
         return existing, False
 
     alert = Alert(
@@ -1481,8 +2125,19 @@ def upsert_alert(
         db.flush()
         return dup, False
     add_event(db, alert.id, ACTION_FIRE, operator_id=None, content=(hit.message or hit.title)[:2000])
+
+    from app.modules.alert import batch as batch_mod
+
+    decision = batch_mod.attach_to_batch(db, alert, resource=resource, now=now)
+    batch_row = decision.get("batch")
     if notify:
-        notify_alert(db, alert, spec)
+        if batch_row is not None:
+            # 批次通知：窗口内只发一次；首次出现 P1 → 额外再通知一次（P1 不能被合并掩盖）
+            notify_batch(db, batch_row, at=now)
+            if decision.get("notify_p1"):
+                notify_batch(db, batch_row, at=now, p1=True, title_prefix="[P1] ")
+        else:
+            notify_alert(db, alert, spec)
     _refresh_resource_state(db, resource_id, severity=alert.severity)
     return alert, True
 
@@ -1531,7 +2186,12 @@ def resolve_expired_silence(db: Session) -> int:
 
 
 def recover_alert(db: Session, alert: Alert, *, reason: str, spec: dict[str, Any] | None = None) -> None:
-    """自动恢复：关闭预警 + 推送恢复通知（docs/06 §4）。"""
+    """自动恢复：关闭预警 + 推送恢复通知（docs/06 §4）。
+
+    - **合并类预警**（`batch_id` 非空）：恢复通知按**批次汇总**推送，且只有"批次内全部子预警恢复"
+      时才推一次（`notify_recovery_summary`），避免恢复时又刷屏；
+    - 独立预警（如 `CHECK_FAILED`）按原逻辑逐条推恢复通知。
+    """
     alert.status = STATUS_RESOLVED
     alert.resolved_at = now_utc()
     alert.resolution = reason[:255]
@@ -1541,21 +2201,25 @@ def recover_alert(db: Session, alert: Alert, *, reason: str, spec: dict[str, Any
     ntf = (spec or {}).get("notify") or {}
     if ntf.get("notify_on_recover", True):
         try:
-            from app.modules.notify import service as notify_service
+            if getattr(alert, "batch_id", None):
+                _refresh_batch_of(db, alert)  # 批次内全部恢复 → 推一次汇总
+            else:
+                from app.modules.notify import service as notify_service
 
-            resource = _resource_or_404(db, alert.resource_id)
-            notify_service.send_alert_notify(
-                db,
-                alert,
-                channels=["inapp"],
-                recipient_ids=_notify_recipients(db, alert, spec),
-                resource_name=resource_display_name(resource),
-                link=_alert_link(alert),
-                title_prefix="[已恢复]",
-            )
+                resource = _resource_or_404(db, alert.resource_id)
+                notify_service.send_alert_notify(
+                    db,
+                    alert,
+                    channels=["inapp"],
+                    recipient_ids=_notify_recipients(db, alert, spec),
+                    resource_name=resource_display_name(resource),
+                    link=_alert_link(alert),
+                    title_prefix="[已恢复]",
+                )
         except Exception as exc:  # noqa: BLE001
             logger.debug("恢复通知失败：%s", type(exc).__name__)
-    _refresh_resource_state(db, alert.resource_id)
+    if not getattr(alert, "batch_id", None):
+        _refresh_resource_state(db, alert.resource_id)
 
 
 def escalate(db: Session, user: CurrentUser | None = None) -> int:

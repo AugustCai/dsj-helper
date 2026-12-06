@@ -20,8 +20,13 @@
       <span class="text-3 text-12 unit-l">超过 {{ Math.round(model.no_update.expected_interval_minutes * model.no_update.tolerance_factor) }} 分钟未更新即告警</span>
     </el-form-item>
     <el-form-item label="级别">
-      <el-select v-model="model.no_update.severity" style="width: 120px">
-        <el-option v-for="s in SEVERITIES" :key="s" :label="s" :value="s" />
+      <el-select v-model="model.no_update.severity" style="width: 200px">
+        <el-option v-for="s in SEVERITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
+          <div class="opt-row">
+            <span>{{ s.label }}</span>
+            <span class="opt-help">{{ s.help }}</span>
+          </div>
+        </el-option>
       </el-select>
     </el-form-item>
     <el-form-item label="连续缺失次数">
@@ -80,8 +85,13 @@
       <span class="form-hint unit-l">含连接/认证/超时/SQL 错误</span>
     </el-form-item>
     <el-form-item label="级别">
-      <el-select v-model="model.check_failed.severity" style="width: 120px">
-        <el-option v-for="s in SEVERITIES" :key="s" :label="s" :value="s" />
+      <el-select v-model="model.check_failed.severity" style="width: 200px">
+        <el-option v-for="s in SEVERITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
+          <div class="opt-row">
+            <span>{{ s.label }}</span>
+            <span class="opt-help">{{ s.help }}</span>
+          </div>
+        </el-option>
       </el-select>
     </el-form-item>
 
@@ -126,7 +136,7 @@ import { ElMessage } from 'element-plus'
 import { computed, reactive, ref, watch } from 'vue'
 
 import { post, put } from '@/api/http'
-import { ALERT_CATEGORIES, SEVERITIES, labelOf } from '@/utils/constants'
+import { ALERT_CATEGORIES, SEVERITY_OPTIONS, labelOf } from '@/utils/constants'
 import { fmtMinutes, fmtNumber } from '@/utils/format'
 
 /**

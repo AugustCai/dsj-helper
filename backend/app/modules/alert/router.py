@@ -9,8 +9,11 @@
 - `POST /alerts/{id}/silence`            静默 `{hours, reason?}`
 - `POST /alerts/{id}/to-task`            转运维任务 → `{task_id,...}`（调用 task 模块；不可用 501）
 - `POST /alerts/{id}/comment`            备注（流转记录）
+- `GET  /alerts/{id}/notify-targets`      通知对象解析过程 `[{user_id,name,layer,reason,phone}]`（"为什么发给他"）
 - `GET/POST /alert-rules/templates`、`PUT/DELETE /alert-rules/templates/{id}`
 - `GET/PUT  /alert-rules/resource/{resource_id}`、`POST /alert-rules/resource/{resource_id}/simulate`
+
+事件（批次）与试运行模式接口在 `alert/event_router.py`（`/alert-events*`、`/system/trial-mode`）。
 
 数据范围：所有接口都经 `service` 层注入 `apply_resource_scope`（越权返回 404）。
 """
@@ -177,6 +180,31 @@ def comment_alert(
     result = service.add_comment(db, alert_id, user, content)
     db.commit()
     return AlertActionOut(id=result["id"], status=service.get_alert_or_404(db, alert_id, user).status, message=result["message"])
+
+
+@router.get("/alerts/{alert_id}/notify-targets", response_model=None)
+def alert_notify_targets(
+    alert_id: int,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(ALERT_READ),
+):
+    """**通知对象解析过程**（docs/10 §7、docs/06 §5.2、docs/17 §5.2）。
+
+    返回 `{alert_id, notify_targets:[{user_id,name,layer,reason,phone}], chain:[str], batched:bool}`：
+    - `notify_targets` 是详情页要展示的快照（通知谁 + 命中哪层 + 为什么）；
+    - `chain` 是本次**重新解析**的逐人判定说明（"张三 → 休假中"/"李四 → 可通知"），便于排查"为什么发给他"；
+    - `layer ∈ resource_owner / category_a / category_b / on_duty / leader_admin`。
+    """
+    alert = service.get_alert_or_404(db, alert_id, user)
+    chain, targets = service.resolve_notify_targets(db, alert, {}, at=None)
+    db.commit()
+    return {
+        "alert_id": alert.id,
+        "batch_id": alert.batch_id,
+        "batched": alert.batch_id is not None,
+        "notify_targets": targets,
+        "chain": chain,
+    }
 
 
 @router.post("/alerts/{alert_id}/to-task", response_model=ToTaskOut)

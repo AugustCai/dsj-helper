@@ -134,6 +134,54 @@ class AlertRule(PkMixin, TimestampMixin, Base):
     last_eval_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="最近评估(UTC)")
 
 
+# ---------------------------------------------------------------- 批次（docs/06 §4.0）
+BATCH_OPEN = "open"
+BATCH_ACKNOWLEDGED = "acknowledged"
+BATCH_RESOLVED = "resolved"
+BATCH_SILENCED = "silenced"
+BATCH_STATUSES = [BATCH_OPEN, BATCH_ACKNOWLEDGED, BATCH_RESOLVED, BATCH_SILENCED]
+BATCH_ACTIVE_STATUSES = [BATCH_OPEN, BATCH_ACKNOWLEDGED, BATCH_SILENCED]
+
+# 哪些类别参与合并（CHECK_FAILED 默认不合并：每张表失败原因可能不同）
+MERGE_EXCLUDED_CATEGORIES = [CATEGORY_CHECK_FAILED]
+
+
+class AlertEventBatch(PkMixin, TimestampMixin, Base):
+    """告警合并批次（事件层，docs/06 §4.0）。
+
+    **一条批次 = 一次事故**：按 数据源 + 类别 + 时间窗 聚合。
+    **同一批次窗口内只通知一次**（`notified_at` 非空即不再通知），后到的预警只挂批次不重复通知。
+    """
+
+    __tablename__ = "alert_event_batch"
+    __table_args__ = (
+        UniqueConstraint("dedup_key", name="uk_alert_batch_dedup"),
+        Index("idx_alert_batch_status_time", "status", "last_fired_at"),
+        Index("idx_alert_batch_ds", "ds_id", "category"),
+    )
+
+    batch_no: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, comment="展示单号 EVT-20261205-0001")
+    ds_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="合并维度：数据源（默认）")
+    category: Mapped[str] = mapped_column(String(24), nullable=False, comment="合并维度：预警类别")
+    window_key: Mapped[str] = mapped_column(String(32), nullable=False, comment="时间窗标识（如 2026120514）")
+    title: Mapped[str] = mapped_column(String(255), nullable=False, comment="批次标题，如 'Doris-数仓库 87 张表未更新'")
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, default="P2", server_default="P2", comment="批次内最高级别")
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=BATCH_OPEN, server_default=BATCH_OPEN, comment="open/acknowledged/resolved/silenced"
+    )
+    alert_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="子预警数量")
+    open_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="仍活跃的子预警数")
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="批次通知时间（非空=已通知过）")
+    p1_notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="P1 单独升级通知时间（不受窗口抑制）")
+    dedup_key: Mapped[str] = mapped_column(String(255), nullable=False, comment="ds+category+window")
+    first_fired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_default, comment="首次发生(UTC)")
+    last_fired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_default, comment="最近发生(UTC)")
+    assignee_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="事件处理人（认领批次=认领全部子预警）")
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="认领时间")
+    acknowledged_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="认领人")
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="关闭时间")
+
+
 class Alert(PkMixin, TimestampMixin, Base):
     __tablename__ = "alert"
     __table_args__ = (
@@ -142,9 +190,11 @@ class Alert(PkMixin, TimestampMixin, Base):
         Index("idx_alert_first_fired", "first_fired_at"),
         Index("idx_alert_status_sev", "status", "severity"),
         Index("idx_alert_category", "category", "sub_type"),
+        Index("idx_alert_batch", "batch_id", "status"),
     )
 
     alert_no: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, comment="展示单号 ALT-20261203-0001")
+    batch_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="所属合并批次（NULL=独立预警）")
     resource_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="资源 id")
     plan_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="关联巡检计划")
     rule_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="命中的规则实例")
@@ -171,6 +221,9 @@ class Alert(PkMixin, TimestampMixin, Base):
     escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="升级时间")
     notify_state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, comment="通知状态（冷却/已通知渠道）")
     last_notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="最近通知(UTC)")
+    # 通知对象快照（docs/17 §5.2）：[{user_id, name, layer, reason, phone}]
+    # 由 ops.resolve_owner_chain 算出，详情页展示"通知谁 + 命中哪层 + 为什么"
+    notify_targets: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True, comment="通知对象解析快照")
 
 
 class AlertEvent(PkMixin, Base):

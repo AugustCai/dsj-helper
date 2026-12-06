@@ -31,7 +31,24 @@
             />
           </el-form-item>
           <el-form-item v-if="needCaptcha" label="验证码" prop="captcha">
-            <el-input v-model="form.captcha" size="large" placeholder="输入计算结果" />
+            <div class="captcha-row">
+              <el-input
+                v-model="form.captcha"
+                size="large"
+                placeholder="请输入图中字符"
+                maxlength="6"
+                autocomplete="off"
+              />
+              <img
+                v-if="captchaImage"
+                :src="captchaImage"
+                class="captcha-img"
+                alt="验证码，点击刷新"
+                title="看不清？点击刷新"
+                @click="refreshCaptcha"
+              />
+              <div v-else class="captcha-img captcha-loading" @click="refreshCaptcha">点击加载</div>
+            </div>
           </el-form-item>
           <el-button type="primary" size="large" class="submit" :loading="loading" @click="onSubmit">登 录</el-button>
         </el-form>
@@ -47,6 +64,7 @@ import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import { getCaptcha } from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 
 const router = useRouter()
@@ -55,6 +73,8 @@ const auth = useAuthStore()
 const formRef = ref<FormInstance>()
 const loading = ref(false)
 const needCaptcha = ref(false)
+const captchaId = ref('')
+const captchaImage = ref('')
 const form = reactive({ username: '', password: '', captcha: '' })
 
 const rules: FormRules = {
@@ -62,22 +82,53 @@ const rules: FormRules = {
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
 }
 
+/** 拉取图形验证码（后端返回 SVG data URI，无需再发图片请求） */
+async function refreshCaptcha() {
+  captchaImage.value = ''
+  try {
+    const res = await getCaptcha()
+    captchaId.value = res.captcha_id
+    captchaImage.value = res.image
+    form.captcha = ''
+  } catch {
+    // 拉取失败时保留"点击加载"，由用户重试，避免登录被卡死
+  }
+}
+
+function enableCaptcha() {
+  if (!needCaptcha.value) needCaptcha.value = true
+  void refreshCaptcha()
+}
+
 async function onSubmit() {
   const ok = await formRef.value?.validate().catch(() => false)
   if (!ok) return
+  if (needCaptcha.value && !form.captcha.trim()) {
+    ElMessage.warning('请输入验证码')
+    return
+  }
   loading.value = true
   try {
-    const res = await auth.login(form.username, form.password)
+    const res = await auth.login(
+      form.username,
+      form.password,
+      needCaptcha.value ? { captcha_id: captchaId.value, captcha: form.captcha.trim() } : undefined,
+    )
     if (res.must_change_password) {
       ElMessage.warning('首次登录或密码已被重置，请先修改密码')
-      router.replace('/profile?tab=pwd')
+      // 带上原目标，改密完成后由 ProfileView 跳回去
+      const back = (route.query.redirect as string) || '/workbench'
+      router.replace({ path: '/profile', query: { tab: 'pwd', redirect: back } })
       return
     }
     ElMessage.success('登录成功')
     const redirect = (route.query.redirect as string) || '/workbench'
     router.replace(redirect)
   } catch (e) {
-    needCaptcha.value = true
+    // 错误文案已由 http.ts 拦截器统一 toast；这里只根据后端标记决定是否显示验证码
+    const data = (e as { response?: { data?: { code?: string; detail?: { need_captcha?: boolean } } } })?.response?.data
+    if (data?.code === 'CAPTCHA_INVALID' || data?.detail?.need_captcha) enableCaptcha()
+    else if (data?.code === 'USERNAME_OR_PASSWORD_INCORRECT') form.captcha && void refreshCaptcha()
   } finally {
     loading.value = false
   }
@@ -121,6 +172,25 @@ async function onSubmit() {
   h2 { margin: 8px 0 4px; font-size: 22px; }
   .tip { color: var(--dsj-text-3); font-size: 12px; margin: 0 0 20px; }
   .submit { width: 100%; margin-top: 8px; }
+  .captcha-row { display: flex; gap: 10px; width: 100%; align-items: center; }
+  .captcha-img {
+    flex: 0 0 auto;
+    width: 120px;
+    height: 40px;
+    border-radius: 6px;
+    border: 1px solid var(--dsj-border, #dcdfe6);
+    cursor: pointer;
+    user-select: none;
+    background: #f5f7fa;
+    object-fit: cover;
+  }
+  .captcha-loading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--dsj-text-3);
+  }
 }
 .footer { margin-top: 20px; color: var(--dsj-text-3); font-size: 12px; }
 @media (max-width: 900px) {

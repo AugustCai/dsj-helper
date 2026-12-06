@@ -19,6 +19,8 @@ _MODELS = [
     "app.modules.audit.models",
     "app.modules.file.models",
     "app.modules.notify.channels",   # sys_notify_config（通知渠道配置）
+    "app.modules.ops.models",        # ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner
+    "app.modules.importer.models",   # import_job（异步导入）
 ]
 
 

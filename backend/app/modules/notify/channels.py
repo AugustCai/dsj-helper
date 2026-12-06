@@ -47,6 +47,7 @@ CHANNEL_LABELS = {"inapp": "站内信", "wecom": "企业微信", "dingtalk": "�
 
 CONFIG_CACHE_KEY = "notify:config"
 CONFIG_TIMEOUT_SEC = 5
+TRIAL_MODE_ERROR = "trial_mode"
 
 
 # ------------------------------------------------------------------ 配置表
@@ -409,10 +410,14 @@ def send(
 ) -> dict[str, Any]:
     """向指定渠道发送通知。**永不抛异常**；返回各渠道结果摘要。
 
+    - **试运行模式（docs/06 §9）：全渠道静默**，每个渠道只写一条
+      `notify_log(status='skipped', error='trial_mode')`，不发任何外发（含站内信）；
     - 站内信必须配置了接收人（`msg.recipients`），每人一条 notify_log；
     - webhook/邮件失败只记 failed，不影响其它渠道。
     """
     configs = configs or (_defaults_from_settings() if db is None else load_configs(db))
+    if trial_silenced(db):
+        return _send_trial_silenced(db, channels, msg)
     results: dict[str, Any] = {}
     for ch in channels or [CH_INAPP]:
         if ch not in CHANNELS:
@@ -441,6 +446,8 @@ def send(
 def _send_inapp(db: Session | None, msg: NotifyMessage) -> dict[str, Any]:
     if db is None:
         return {"status": "skipped", "error": "无 DB 会话"}
+    if trial_silenced(db):
+        return _send_trial_silenced(db, [CH_INAPP], msg).get(CH_INAPP, {"status": "skipped", "error": "trial_mode"})
     if not msg.recipients:
         _log(db, msg, CH_INAPP, "skipped", error="无接收人")
         return {"status": "skipped", "error": "无接收人"}
@@ -452,6 +459,38 @@ def _send_inapp(db: Session | None, msg: NotifyMessage) -> dict[str, Any]:
         _log(db, msg, CH_INAPP, "sent", recipient_id=int(rid))
         sent += 1
     return {"status": "sent" if sent else "skipped", "count": sent}
+
+
+# ------------------------------------------------------------------ 试运行静默（docs/06 §9）
+def trial_silenced(db: Session | None) -> bool:
+    """试运行模式是否生效（延迟导入避免与 service 循环依赖；判定异常时不静默，保证不漏报）。"""
+    if db is None:
+        return False
+    try:
+        from app.modules.notify import service as notify_service
+
+        fn = getattr(notify_service, "trial_active", None)
+        return bool(fn(db)) if fn is not None else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _send_trial_silenced(db: Session | None, channels: list[str], msg: NotifyMessage) -> dict[str, Any]:
+    """试运行：所有渠道一律不发，只落 `notify_log(status='skipped', error='trial_mode')` 留痕。"""
+    results: dict[str, Any] = {}
+    for ch in channels or [CH_INAPP]:
+        results[ch] = {"status": "skipped", "error": TRIAL_MODE_ERROR}
+        try:
+            if ch == CH_INAPP and msg.recipients:
+                for r in msg.recipients:
+                    if r.get("id"):
+                        _log(db, msg, CH_INAPP, "skipped", recipient_id=int(r["id"]), error=TRIAL_MODE_ERROR)
+            else:
+                _log(db, msg, ch, "skipped", error=TRIAL_MODE_ERROR)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("试运行留痕失败：%s", type(exc).__name__)
+    return results
+
 
 
 def _format_markdown(msg: NotifyMessage) -> str:

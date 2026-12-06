@@ -1,10 +1,11 @@
 """worker 进程入口：python -m app.worker
 
-启动 4 个循环线程：
+启动 5 个循环线程：
 - scheduler：到期巡检计划 → 生成检查任务
 - runner   ：领取检查任务 → 采集 → 落库
 - evaluator：日指标 → 预警规则评估 → 通知
 - retention：数据清理（每小时）
+- importer ：消费 `import_job` 队列（异步大文件导入，**全局并发 1**，docs/10 §14）
 收到 SIGTERN/SIGINT 后停止领新任务并退出。
 """
 from __future__ import annotations
@@ -13,7 +14,7 @@ import signal
 import sys
 
 from app.core.logging import get_logger, setup_logging
-from app.worker import evaluator, retention, run_threads, runner, runtime, scheduler
+from app.worker import evaluator, importer, retention, run_threads, runner, runtime, scheduler
 
 logger = get_logger("worker")
 
@@ -29,6 +30,7 @@ def main() -> int:
             ("runner", runner.run_forever),
             ("evaluator", evaluator.run_forever),
             ("retention", retention.run_forever),
+            ("importer", importer.run_forever),
         ],
     )
 

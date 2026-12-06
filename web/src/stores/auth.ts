@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 
-import { fetchMe, login as apiLogin, logout as apiLogout, type MeInfo } from '@/api/auth'
+import { fetchMe, login as apiLogin, logout as apiLogout, type LoginCaptcha, type MeInfo } from '@/api/auth'
 
 const TOKEN_KEY = 'dsj_access_token'
 
@@ -20,8 +20,8 @@ export const useAuthStore = defineStore('auth', {
     dataScope: (s) => s.user?.data_scope || 'SELF',
   },
   actions: {
-    async login(username: string, password: string) {
-      const res = await apiLogin(username, password)
+    async login(username: string, password: string, captcha?: LoginCaptcha) {
+      const res = await apiLogin(username, password, captcha)
       this.token = res.access_token
       localStorage.setItem(TOKEN_KEY, res.access_token)
       this.user = res.user
@@ -31,6 +31,9 @@ export const useAuthStore = defineStore('auth', {
     async loadMe(force = false) {
       if (this.user && !force) return this.user
       this.user = await fetchMe()
+      // 刷新页面后 store 是新建的，login() 里设置的标志会丢；
+      // /auth/me 也返回该字段，这里同步回来，否则强制改密的守卫形同虚设。
+      this.mustChangePassword = !!this.user.must_change_password
       return this.user
     },
     has(perm: string | string[]) {

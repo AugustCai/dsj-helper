@@ -39,6 +39,12 @@ void props
   position: relative;
   flex: 1;
   min-width: 0;
+  /* 对齐：同排指标卡必须等高；无 hint 的卡用占位高度补齐，避免一排高低不齐 */
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+  min-height: 78px;
   padding: 12px 16px 12px 18px;
   background: var(--dsj-surface);
   border-radius: var(--dsj-radius);
@@ -64,11 +70,14 @@ void props
     color: var(--dsj-text-3);
     font-size: 12px;
     white-space: nowrap;
+    min-height: 16px;
   }
   .v-row { display: flex; align-items: baseline; gap: 3px; margin-top: 4px; }
   .v { font-size: 26px; font-weight: 600; line-height: 1.1; color: var(--dsj-text-1); }
   .unit { font-size: 12px; color: var(--dsj-text-3); }
-  .h { margin-top: 2px; font-size: 12px; color: var(--dsj-text-3); }
+  /* 始终保留这一行高度（即使没有 hint），保证一排卡片文字基线一致 */
+  .h { margin-top: 2px; font-size: 12px; color: var(--dsj-text-3); min-height: 16px; }
+  &:not(:has(.h))::after { content: ''; display: block; height: 16px; }
 
   &.tone-danger::before { background: var(--dsj-danger); }
   &.tone-danger .v { color: var(--dsj-danger); }

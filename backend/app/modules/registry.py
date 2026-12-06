@@ -17,4 +17,13 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     ("app.modules.report.router", "router", "/api/v1", "report"),
     ("app.modules.dashboard.router", "router", "/api/v1", "dashboard"),
     ("app.modules.system.router", "router", "/api/v1", "system"),
+    # ---- 运维日历与排班（docs/17）----
+    ("app.modules.ops.router_calendar", "router", "/api/v1", "ops-calendar"),
+    ("app.modules.ops.router_leave", "router", "/api/v1", "ops-leave"),
+    ("app.modules.ops.router_duty", "router", "/api/v1", "ops-duty"),
+    ("app.modules.ops.router_directory", "router", "/api/v1", "ops-directory"),
+    # ---- 异步导入（docs/10 §14）----
+    ("app.modules.importer.router", "router", "/api/v1", "importer"),
+    # ---- 告警事件（批次层，docs/06 §4.0）----
+    ("app.modules.alert.event_router", "router", "/api/v1", "alert-event"),
 ]

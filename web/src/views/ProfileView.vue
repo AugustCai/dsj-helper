@@ -32,11 +32,15 @@
 import { ElMessage } from 'element-plus'
 import { computed, reactive, ref } from 'vue'
 
+import { useRoute, useRouter } from 'vue-router'
+
 import { changePassword } from '@/api/auth'
 import PageContainer from '@/components/common/PageContainer.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
+const router = useRouter()
+const route = useRoute()
 const scopeText = computed(() => ({ SELF: '仅本人负责的资源', TEAM: '本组范围', ALL: '全部数据' })[auth.dataScope])
 const pwd = reactive({ old: '', new1: '', new2: '' })
 const saving = ref(false)
@@ -48,8 +52,14 @@ async function savePwd() {
   try {
     await changePassword(pwd.old, pwd.new1)
     auth.mustChangePassword = false
+    // 登出后 store 是新建的，但改密后要确保 me 里的标志也同步，避免下次刷新又被拦
+    if (auth.user) auth.user.must_change_password = false
     ElMessage.success('密码已修改')
     pwd.old = pwd.new1 = pwd.new2 = ''
+    // 首次登录被强制带到改密页时，改完要回到原本想去的页面（否则用户会觉得"卡住了"）
+    const redirect = (route.query.redirect as string) || '/workbench'
+    const target = redirect.startsWith('/') && !redirect.startsWith('/profile') ? redirect : '/workbench'
+    await router.replace(target)
   } finally {
     saving.value = false
   }

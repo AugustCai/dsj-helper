@@ -7,8 +7,10 @@
       </div>
       <el-scrollbar class="menu-scroll">
         <el-menu
+          ref="menuRef"
           :default-active="activeMenu"
           :default-openeds="openeds"
+          :unique-opened="true"
           :collapse="collapsed"
           :collapse-transition="false"
           router
@@ -21,12 +23,21 @@
                 <span>{{ node.title }}</span>
               </template>
               <el-menu-item v-for="child in node.children" :key="child.path" :index="child.path">
-                {{ child.title }}
+                <span class="menu-text">{{ child.title }}</span>
+                <!-- 请假待审角标：组长/管理员左侧菜单直接可见待办数 -->
+                <el-badge
+                  v-if="child.path === '/ops/leaves' && leaveToApprove > 0"
+                  :value="leaveToApprove"
+                  :max="99"
+                  class="menu-badge"
+                />
               </el-menu-item>
             </el-sub-menu>
             <el-menu-item v-else :index="node.path">
               <el-icon v-if="node.icon"><component :is="iconOf(node.icon)" /></el-icon>
-              <template #title>{{ node.title }}</template>
+              <!-- el-menu-item 不支持 #title 插槽（只有 el-sub-menu 支持），
+                   标题必须直接内联，否则该菜单项只渲染图标、没有文字 -->
+              <span>{{ node.title }}</span>
             </el-menu-item>
           </template>
         </el-menu>
@@ -35,8 +46,18 @@
     </aside>
 
     <div class="main">
-      <header class="header">
-        <div class="left">
+      <!-- 试运行模式：常驻黄色横幅（docs/06 §9：只记录不通知，只能手动关闭，关闭不补发） -->
+      <div v-if="trialMode?.enabled" class="trial-banner" role="status">
+        <el-icon class="tb-icon"><WarningFilled /></el-icon>
+        <span class="tb-text">
+          <b>试运行模式已开启</b>：预警照常记录，但<b>全渠道静默不通知</b>（{{ trialScopeText }}）。
+          在此期间不会有人收到预警消息，请确认这是预期状态。
+        </span>
+        <span v-if="trialMode.started_at" class="tb-since">自 {{ fmtTime(trialMode.started_at) }}</span>
+        <el-button v-if="canTrialConfig" size="small" type="warning" plain @click="disableTrial">关闭试运行</el-button>
+        <el-button v-else size="small" text @click="router.push('/workbench')">了解详情</el-button>
+      </div>
+      <header class="header">        <div class="left">
           <el-icon class="collapse-btn" @click="toggleCollapse">
             <Expand v-if="collapsed" />
             <Fold v-else />
@@ -79,6 +100,12 @@
           <el-badge :value="unread" :hidden="!unread" :max="99" class="bell">
             <el-button text :icon="Bell" @click="openNotify" />
           </el-badge>
+          <!-- 请假待审角标（点铃铛旁独立入口，避免与通知未读混淆） -->
+          <el-tooltip v-if="leaveToApprove > 0" :content="`有 ${leaveToApprove} 条请假待你审核`" placement="bottom">
+            <el-badge :value="leaveToApprove" :max="99" class="leave-badge">
+              <el-button text :icon="Document" @click="router.push('/ops/leaves')" />
+            </el-badge>
+          </el-tooltip>
           <el-dropdown trigger="click" @command="onUserCommand">
             <div class="user">
               <el-avatar :size="26" :style="{ background: avatarColor }">{{ (auth.displayName || 'U').slice(0, 1) }}</el-avatar>
@@ -132,17 +159,18 @@
 </template>
 
 <script setup lang="ts">
-import { Bell, CaretBottom, Expand, Fold, Grid, Search } from '@element-plus/icons-vue'
+import { Bell, CaretBottom, Document, Expand, Fold, Grid, Search, WarningFilled } from '@element-plus/icons-vue'
 import * as Icons from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
-import { computed, markRaw, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { post, safeGet } from '@/api/http'
+import { getLeavePendingCount, getTrialMode, setTrialMode, type TrialMode } from '@/api/ops'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { menuTree, type MenuNode } from '@/router'
 import { useAuthStore } from '@/stores/auth'
-import { fromNow } from '@/utils/format'
+import { fmtTime, fromNow } from '@/utils/format'
 import { useBreadcrumb } from '@/utils/useBreadcrumb'
 
 interface AppLink {
@@ -181,6 +209,50 @@ const avatarColor = computed(() => '#2f6bff')
 const roleText = computed(() => (auth.roles?.length ? auth.roles.join('、') : auth.isAdmin ? '管理员' : '普通用户'))
 const keepAliveNames = ref<string[]>([])
 
+/* ------------------------------------------------ 试运行模式 + 请假待审角标 */
+const trialMode = ref<TrialMode | null>(null)
+const leaveToApprove = ref(0)
+const canTrialConfig = computed(() => auth.has('system:config'))
+
+const trialScopeText = computed(() => {
+  const scope = trialMode.value?.scope
+  if (!scope) return '全平台'
+  if (scope.all) return '全平台'
+  const parts: string[] = []
+  if (scope.ds_ids?.length) parts.push(`${scope.ds_ids.length} 个数据源`)
+  if (scope.category_ids?.length) parts.push(`${scope.category_ids.length} 个资源分类`)
+  return parts.length ? parts.join(' + ') : '全平台'
+})
+
+async function loadTrialMode() {
+  // 静默：后端未启动时不要弹 toast，也不要让横幅误显示
+  trialMode.value = await safeGet<TrialMode | null>('/system/trial-mode', undefined, null)
+}
+
+async function loadLeaveBadge() {
+  if (!auth.has('leave:approve')) {
+    leaveToApprove.value = 0
+    return
+  }
+  const res = await getLeavePendingCount().catch(() => null)
+  leaveToApprove.value = res?.to_approve || 0
+}
+
+async function disableTrial() {
+  const ok = await ElMessageBox.confirm(
+    '关闭后预警将恢复全渠道通知；\n试运行期间积压的预警**不会补发**（只能手动关闭，关闭不补发）。确认关闭？',
+    '关闭试运行模式',
+    { type: 'warning', confirmButtonText: '确认关闭' },
+  ).catch(() => null)
+  if (!ok) return
+  try {
+    trialMode.value = await setTrialMode(false)
+    ElMessage.success('试运行模式已关闭，通知恢复正常')
+  } catch {
+    /* 拦截器已提示 */
+  }
+}
+
 function iconOf(name: string): Component {
   const c = (Icons as unknown as Record<string, Component>)[name]
   return markRaw(c || Icons.Menu)
@@ -203,7 +275,39 @@ function filterMenu(nodes: MenuNode[]): MenuNode[] {
 }
 
 const visibleMenu = computed(() => filterMenu(menuTree))
-const openeds = computed(() => visibleMenu.value.filter((n) => n.children?.length).map((n) => n.path))
+
+/**
+ * 侧边栏手风琴：任意时刻最多只展开一个分组（docs/11 §侧边栏）。
+ *
+ * - `unique-opened` 由 Element Plus 保证"展开新的自动收起旧的"；
+ * - `default-openeds` 只在组件初始化时生效，所以路由切换后需要主动调
+ *   el-menu 的 open/close 让展开项跟随当前页面所在分组。
+ */
+const menuRef = ref<any>()
+const openeds = ref<string[]>([])
+
+/** 当前路由所属的分组 path（用于首帧定位和路由变化后同步） */
+function parentOf(path: string): string | undefined {
+  return visibleMenu.value.find((n) => n.children?.some((c) => path.startsWith(c.path)))?.path
+}
+
+/** 只保留和当前路由相关的那个分组，其余一律收起 */
+async function syncOpened() {
+  const parent = parentOf(activeMenu.value)
+  openeds.value = parent ? [parent] : []
+  await nextTick()
+  const menu = menuRef.value
+  if (!menu) return
+  // 先关掉其它分组，再打开目标分组，保证任何时刻最多一个展开
+  for (const node of visibleMenu.value) {
+    if (node.children?.length && node.path !== parent) menu.close?.(node.path)
+  }
+  if (parent) menu.open?.(parent)
+}
+
+// 路由变化后把展开项切到新页面所属的分组（无分组即全部收起）
+watch(() => route.path, syncOpened, { immediate: true })
+
 const breadcrumb = useBreadcrumb(visibleMenu.value, route.path, route.meta?.title as string)
 
 function doSearch() {
@@ -290,6 +394,8 @@ async function loadShell() {
   const pref = await safeGet<{ system_name?: string; brand_name?: string }>('/system/preferences', undefined, {})
   brandName.value = pref?.system_name || pref?.brand_name || '运维支撑平台'
   document.title = brandName.value
+  // 顶栏常量：试运行横幅 + 请假待审角标（后端未启动时静默降级为不显示）
+  await Promise.all([loadTrialMode(), loadLeaveBadge()])
 }
 
 watch(collapsed, (v) => {
@@ -302,6 +408,14 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   loadShell()
 })
+
+// 路由切换时刷新待审角标（处理完一单回到列表就能看到数字下降）
+watch(
+  () => route.path,
+  (path) => {
+    if (path.startsWith('/ops')) loadLeaveBadge()
+  },
+)
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', responsive)
@@ -374,6 +488,27 @@ void keepAliveNames
   overflow: auto;
   background: var(--dsj-bg);
 }
+
+/* 试运行模式常驻黄色横幅（docs/06 §9） */
+.trial-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  background: #fef3c7;
+  border-bottom: 1px solid #fcd34d;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 18px;
+  flex-shrink: 0;
+  .tb-icon { font-size: 16px; color: var(--dsj-warning); flex-shrink: 0; }
+  .tb-text { flex: 1; min-width: 0; }
+  .tb-since { color: #b45309; white-space: nowrap; }
+}
+.menu-badge { margin-left: auto; }
+:deep(.el-menu-item) { display: flex; align-items: center; }
+.menu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.leave-badge :deep(.el-badge__content) { top: 6px; }
 .app-pop { .app-list { display: flex; flex-wrap: wrap; gap: 8px; } }
 .bell :deep(.el-badge__content) { top: 6px; }
 .notify-list { display: flex; flex-direction: column; gap: 10px; }

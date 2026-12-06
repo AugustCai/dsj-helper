@@ -1,7 +1,27 @@
+/**
+ * 资源更新模式（docs/05 §3）——**三种"记录粒度"**，决定巡检采集什么、能出什么图表。
+ * 选择依据：只想知道"有没有按时更新"选 A；关心"每天多少量"选 B；关心"每次的量和差异"选 C。
+ * `desc` 用于下拉项副标题/悬浮提示，`detail` 用于表单下方的说明条。
+ */
 export const UPDATE_MODES = [
-  { value: 'A', label: 'A · 只关注更新', desc: '只记录最近更新时间' },
-  { value: 'B', label: 'B · 持续更新', desc: '记录每天更新的量' },
-  { value: 'C', label: 'C · 存量更新', desc: '记录每次更新量、全表量、轨迹与差异' },
+  {
+    value: 'A',
+    label: 'A · 只关注更新',
+    desc: '只记录最近更新时间',
+    detail: '每次巡检只查「最后一次更新时间」。数据量小、开销最低，适合"只要知道有没有更新"的表。',
+  },
+  {
+    value: 'B',
+    label: 'B · 持续更新',
+    desc: '记录每天更新的量',
+    detail: '按自然日汇总「当天更新了多少行」，并参与同比波动判定。适合日更/小时更的常规数仓表。',
+  },
+  {
+    value: 'C',
+    label: 'C · 存量更新',
+    desc: '记录每次更新量、全表量、轨迹与差异',
+    detail: '每次巡检都记录全表行数、增量、分区变化与更新轨迹。信息最全但查询开销最大，适合重点存量表。',
+  },
 ]
 
 export const DS_TYPES = [
@@ -12,9 +32,9 @@ export const DS_TYPES = [
 ]
 
 export const RESOURCE_LEVELS = [
-  { value: 'important', label: '重点资源', type: 'danger' },
-  { value: 'normal', label: '普通资源', type: 'info' },
-  { value: 'project', label: '专项资源', type: 'warning' },
+  { value: 'important', label: '重点资源', type: 'danger', help: '核心业务表，告警优先处理，默认更高采集频率' },
+  { value: 'normal', label: '普通资源', type: 'info', help: '常规纳管资源' },
+  { value: 'project', label: '专项资源', type: 'warning', help: '属于某个专项监测的资源' },
 ]
 
 export const RESOURCE_STATES = [
@@ -25,12 +45,13 @@ export const RESOURCE_STATES = [
   { value: 'disabled', label: '停用', color: '#d1d5db' },
 ]
 
+/** 计数策略（docs/05 §2）——**多快好省的取舍**：精确最准但最慢，估算最快但可能偏差 */
 export const COUNT_STRATEGIES = [
-  { value: 'auto', label: '自动（按引擎能力）' },
-  { value: 'exact', label: '精确 COUNT(*)' },
-  { value: 'estimate', label: '估算（元数据）' },
-  { value: 'partition', label: '按分区汇总' },
-  { value: 'none', label: '不统计行数' },
+  { value: 'auto', label: '自动（按引擎能力）', help: '由系统根据数据源类型自动选择，推荐' },
+  { value: 'exact', label: '精确 COUNT(*)', help: '最准确，但大表会扫全表、拖慢源库' },
+  { value: 'estimate', label: '估算（元数据）', help: '读系统元数据显示的行数估算，几乎零开销，但有误差' },
+  { value: 'partition', label: '按分区汇总', help: '逐个分区求和，分区表上比全表 COUNT 快' },
+  { value: 'none', label: '不统计行数', help: '只判更新、不关心行数（最省资源）' },
 ]
 
 export const ALERT_CATEGORIES = [
@@ -77,7 +98,25 @@ export const JOB_ERROR_TYPES = [
   { value: 'unsupported', label: '不支持' },
 ]
 
+/**
+ * 优先级（预警级别 / 任务优先级共用）——**P1 最严重**。
+ * docs/11 §2.1：P1 红（需立即处理，会升级给值班人）、P2 橙（当天处理）、P3 蓝（可排期）。
+ */
 export const SEVERITIES = ['P1', 'P2', 'P3']
+
+/** 优先级说明（下拉/单选旁必须展示，避免用户只看到 P1P2P3 不知所云） */
+export const SEVERITY_HELP: Record<string, string> = {
+  P1: '紧急：影响业务，需立即处理（超过时限自动升级给值班人/组长）',
+  P2: '重要：当天内处理',
+  P3: '一般：可排期处理',
+}
+
+/** 优先级完整元数据（label 用于选项文本，help 用于提示） */
+export const SEVERITY_OPTIONS = [
+  { value: 'P1', label: 'P1 · 紧急', help: SEVERITY_HELP.P1 },
+  { value: 'P2', label: 'P2 · 重要', help: SEVERITY_HELP.P2 },
+  { value: 'P3', label: 'P3 · 一般', help: SEVERITY_HELP.P3 },
+]
 
 /** 预警级别色彩（P1=红 P2=橙 P3=蓝，docs/11 §2.1 语义固定） */
 export const SEVERITY_COLORS: Record<string, string> = { P1: '#DC2626', P2: '#F59E0B', P3: '#2F6BFF' }
@@ -140,82 +179,60 @@ export function typeOf(list: { value: string; type?: string }[], v?: string | nu
 }
 
 /**
- * 权限点目录：后端 `sys_permission` 未提供时，前端角色权限矩阵用它兜底渲染。
- * code 与后端 `require_perm(...)` 一致。
+ * 权限点目录（`PermGroup` 类型）。
+ *
+ * **重要（AGENTS.md §4.1 / §8）**：权限点的**唯一事实来源是后端**
+ * `backend/app/modules/user/permissions_def.py` 的 `PERMISSIONS`。
+ * 前端**不得**硬编码权限清单——历史上前端另写了一套 `PERMISSION_CATALOG`，
+ * 结果与后端大面积不一致（前端勾的码后端不认、后端校验的码界面没有），
+ * 新增权限点也永远不会出现在权限矩阵里。
+ *
+ * 现在统一改为：`GET /api/v1/roles/permissions` 拉取后按 `group` 分组渲染
+ * （见 `api/user.ts#fetchPermissionCatalog` 与 `components/common/PermMatrix.vue`）。
  */
 export interface PermGroup {
   group: string
-  items: { code: string; label: string }[]
+  items: { code: string; label: string; description?: string }[]
 }
 
-export const PERMISSION_CATALOG: PermGroup[] = [
-  {
-    group: '数据资源',
-    items: [
-      { code: 'resource:read', label: '资源查看' },
-      { code: 'resource:write', label: '资源新建/编辑' },
-      { code: 'resource:delete', label: '资源删除' },
-      { code: 'resource:import', label: '资源导入' },
-      { code: 'resource:export', label: '资源导出' },
-    ],
-  },
-  {
-    group: '巡检',
-    items: [
-      { code: 'inspect:read', label: '计划/记录查看' },
-      { code: 'inspect:write', label: '计划编辑' },
-      { code: 'inspect:run_now', label: '立即巡检' },
-    ],
-  },
-  {
-    group: '预警',
-    items: [
-      { code: 'alert:read', label: '预警查看' },
-      { code: 'alert:handle', label: '认领/关闭/静默' },
-      { code: 'alert_rule:write', label: '规则编辑' },
-    ],
-  },
-  {
-    group: '任务',
-    items: [
-      { code: 'task:read', label: '任务查看' },
-      { code: 'task:write', label: '任务编辑' },
-      { code: 'task:all:read', label: '全部任务查看' },
-      { code: 'task:share', label: '分享' },
-    ],
-  },
-  {
-    group: '看板 / 报告',
-    items: [
-      { code: 'board:read', label: '看板查看' },
-      { code: 'board:global:edit', label: '全体大板编辑' },
-      { code: 'report:read', label: '报告查看' },
-      { code: 'report:write', label: '报告生成' },
-    ],
-  },
-  {
-    group: '专项 / 应用导航',
-    items: [
-      { code: 'project:read', label: '专项查看' },
-      { code: 'project:manage', label: '专项管理' },
-      { code: 'applink:manage', label: '应用导航管理' },
-    ],
-  },
-  {
-    group: '系统',
-    items: [
-      { code: 'user:manage', label: '用户管理' },
-      { code: 'role:manage', label: '角色管理' },
-      { code: 'datasource:read', label: '数据源查看' },
-      { code: 'datasource:manage', label: '数据源管理' },
-      { code: 'category:manage', label: '分类与标签' },
-      { code: 'system:config', label: '系统配置' },
-      { code: 'audit:view', label: '审计日志' },
-    ],
-  },
-]
+/**
+ * 后端权限清单 → 前端分组结构。
+ *
+ * 入参形如 `[{ code, name, group, description }]`（来自 `GET /roles/permissions`）。
+ * 按 `group` 分组，组顺序沿用后端返回顺序（后端已按 `PERMISSION_GROUP_ORDER` 排好）。
+ */
+export function groupPermissions(
+  rows: Array<{ code: string; name?: string; label?: string; group?: string; description?: string | null }>,
+): PermGroup[] {
+  const order: string[] = []
+  const buckets = new Map<string, PermGroup['items']>()
+  for (const r of rows) {
+    if (!r?.code) continue
+    const g = r.group || '其他'
+    if (!buckets.has(g)) {
+      buckets.set(g, [])
+      order.push(g)
+    }
+    buckets.get(g)!.push({
+      code: r.code,
+      label: r.name || r.label || r.code,
+      description: r.description || undefined,
+    })
+  }
+  return order.map((g) => ({ group: g, items: buckets.get(g)! }))
+}
 
-export const ALL_PERM_CODES = PERMISSION_CATALOG.flatMap((g) => g.items.map((i) => i.code))
+/**
+ * @deprecated 前端不再维护权限目录（AGENTS.md §4.1）。
+ * 请用 `api/user.ts#fetchPermissionCatalog()` 从后端拉取，再用 `groupPermissions()` 分组。
+ * 保留空数组只为兼容旧引用，**不要在业务代码里读它**。
+ */
+export const PERMISSION_CATALOG: PermGroup[] = []
+
+/**
+ * @deprecated 同 `PERMISSION_CATALOG`。权限码集合必须来自后端。
+ */
+export const ALL_PERM_CODES: string[] = []
 
 export const DATA_SCOPES = [
   { value: 'SELF', label: '仅本人负责的资源' },

@@ -54,6 +54,17 @@ export const menuTree: MenuNode[] = [
     ],
   },
   { path: '/report', title: '报告中心', icon: 'Tickets', perm: 'report:read' },
+  {
+    path: '/ops',
+    title: '运维日历',
+    icon: 'Calendar',
+    children: [
+      { path: '/ops/calendar', title: '日历总览', perm: 'calendar:view' },
+      { path: '/ops/leaves', title: '请假与审核', perm: 'leave:apply' },
+      { path: '/ops/duty', title: '值班排班', perm: 'duty:manage' },
+      { path: '/ops/directory', title: '通讯录', perm: 'directory:view' },
+    ],
+  },
   { path: '/project', title: '专项管理', icon: 'Flag', perm: 'project:read' },
   { path: '/applink', title: '应用导航', icon: 'Grid' },
   {
@@ -95,6 +106,11 @@ const routes: RouteRecordRaw[] = [
       { path: 'board/projects', name: 'board-projects', component: () => import('@/views/board/ProjectBoardView.vue'), meta: { title: '专项看板', perm: 'board:read' } },
       { path: 'board/global', name: 'board-global', component: () => import('@/views/board/GlobalBoardView.vue'), meta: { title: '全体大板', perm: 'board:global:edit' } },
       { path: 'report', name: 'report', component: () => import('@/views/report/ReportView.vue'), meta: { title: '报告中心', perm: 'report:read' } },
+      // ---- 运维日历与排班（docs/17；权限码以后端 ops 模块为准，与 alert:read 那套互不混用）----
+      { path: 'ops/calendar', name: 'ops-calendar', component: () => import('@/views/ops/CalendarView.vue'), meta: { title: '日历总览', perm: 'calendar:view' } },
+      { path: 'ops/leaves', name: 'ops-leaves', component: () => import('@/views/ops/LeaveView.vue'), meta: { title: '请假与审核', perm: 'leave:apply' } },
+      { path: 'ops/duty', name: 'ops-duty', component: () => import('@/views/ops/DutyView.vue'), meta: { title: '值班排班', perm: 'duty:manage' } },
+      { path: 'ops/directory', name: 'ops-directory', component: () => import('@/views/ops/DirectoryView.vue'), meta: { title: '通讯录', perm: 'directory:view' } },
       { path: 'project', name: 'project', component: () => import('@/views/project/ProjectListView.vue'), meta: { title: '专项管理', perm: 'project:read' } },
       { path: 'applink', name: 'applink', component: () => import('@/views/applink/AppLinkView.vue'), meta: { title: '应用导航' } },
       { path: 'system/users', name: 'sys-users', component: () => import('@/views/system/UserView.vue'), meta: { title: '用户与角色', perm: 'user:manage' } },
@@ -133,9 +149,9 @@ router.beforeEach(async (to) => {
   } catch {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
-  // 首次登录 / 管理员重置密码后：强制先去个人中心改密
+  // 首次登录 / 管理员重置密码后：强制先去个人中心改密，并记住原目标，改完跳回
   if (auth.mustChangePassword && !to.path.startsWith('/profile')) {
-    return { path: '/profile', query: { tab: 'pwd' } }
+    return { path: '/profile', query: { tab: 'pwd', redirect: to.fullPath } }
   }
   // 页面级权限：无权限跳 403（菜单已过滤，此为直链兜底）
   const perm = to.meta.perm as string | undefined

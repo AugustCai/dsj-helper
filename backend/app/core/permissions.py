@@ -145,7 +145,7 @@ def team_user_ids(db: Session, user: CurrentUser) -> list[int]:
             reachable.add(oid)
             stack.extend(children.get(oid, []))
         ids.update(
-            db.execute(select(SysUser.id).where(SysUser.org_id.in_(list(reachable) | {user.org_id}))).scalars().all()
+            db.execute(select(SysUser.id).where(SysUser.org_id.in_(list(reachable | {user.org_id})))).scalars().all()
         )
     return list(ids)
 

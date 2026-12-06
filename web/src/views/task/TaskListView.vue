@@ -10,8 +10,13 @@
       <el-select v-model="statusList" multiple collapse-tags clearable placeholder="状态（可多选）" style="width: 220px" @change="reload">
         <el-option v-for="s in TASK_STATUS" :key="s.value" :label="s.label" :value="s.value" />
       </el-select>
-      <el-select v-model="query.priority" placeholder="优先级" clearable style="width: 110px" @change="reload">
-        <el-option v-for="p in SEVERITIES" :key="p" :label="p" :value="p" />
+      <el-select v-model="query.priority" placeholder="优先级" clearable style="width: 150px" @change="reload">
+        <el-option v-for="s in SEVERITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
+          <div class="opt-row">
+            <span>{{ s.label }}</span>
+            <span class="opt-help">{{ s.help }}</span>
+          </div>
+        </el-option>
       </el-select>
       <el-input
         v-model="query.keyword"
@@ -197,9 +202,14 @@
           </el-select>
         </el-form-item>
         <el-form-item label="优先级" prop="priority">
+          <!-- P1/P2/P3 对不熟悉的人毫无意义：按钮显示中文，下方常驻解释 -->
           <el-radio-group v-model="createForm.priority">
-            <el-radio-button v-for="p in SEVERITIES" :key="p" :value="p">{{ p }}</el-radio-button>
+            <el-radio-button v-for="p in SEVERITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
           </el-radio-group>
+          <div class="form-hint term-hint">
+            <el-icon><InfoFilled /></el-icon>
+            <span>{{ SEVERITY_HELP[createForm.priority] }}</span>
+          </div>
         </el-form-item>
         <el-form-item label="负责人">
           <el-select v-model="createForm.owner_id" clearable filterable placeholder="默认自己" style="width: 100%">
@@ -248,7 +258,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, List, MagicStick, Picture, Plus, Refresh, Search, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, InfoFilled, List, MagicStick, Picture, Plus, Refresh, Search, User } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -263,7 +273,7 @@ import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import ImageTaskDialog from '@/views/task/ImageTaskDialog.vue'
 
-import { SEVERITIES, TASK_STATUS } from '@/utils/constants'
+import { SEVERITY_HELP, SEVERITY_OPTIONS, TASK_STATUS } from '@/utils/constants'
 import { dueText, fmtTime, isOverdue } from '@/utils/format'
 
 interface TaskRow {

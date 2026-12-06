@@ -37,17 +37,22 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
-import { PERMISSION_CATALOG, type PermGroup } from '@/utils/constants'
+import type { PermGroup } from '@/utils/constants'
 
 /**
  * 角色 × 权限点矩阵（系统管理 > 用户与角色 > 权限矩阵）。
- * v-model:modelValue 形如 { [roleId]: string[] }，保存时由页面调用 PUT /roles/{id}。
+ *
+ * **权限清单必须由调用方从后端传入**（`GET /roles/permissions` + `groupPermissions()`），
+ * 本组件不再内置任何硬编码目录 —— AGENTS.md §4.1：
+ * 新增权限点只需改后端 `permissions_def.py`，前端自动出现，保证"可配置"。
  */
 const props = withDefaults(
   defineProps<{ roles: any[]; modelValue: Record<number, string[]>; editable?: boolean; groups?: PermGroup[] }>(),
-  { editable: true, groups: () => PERMISSION_CATALOG },
+  { editable: true, groups: () => [] },
 )
 const emit = defineEmits<{ 'update:modelValue': [Record<number, string[]>] }>()
+
+const groups = computed(() => props.groups || [])
 
 const state = ref<Record<number, string[]>>({})
 

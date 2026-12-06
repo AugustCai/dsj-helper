@@ -145,8 +145,21 @@
             <div class="matrix-tip text-3 text-12">
               勾选 = 该角色拥有该权限点；矩阵内可跨角色对比（一次保存全部变更）。管理员角色默认拥有全部权限。
             </div>
-            <PermMatrix v-if="roles.length" v-model="permMap" :roles="roles" :editable="canManageRole" class="mt-12" />
-            <EmptyState v-else description="暂无角色可配置" />
+            <PermMatrix
+              v-if="roles.length && permGroups.length"
+              v-model="permMap"
+              :roles="roles"
+              :groups="permGroups"
+              :editable="canManageRole"
+              class="mt-12"
+            />
+            <el-skeleton v-else-if="permCatalogLoading" :rows="4" animated class="mt-12" />
+            <EmptyState
+              v-else
+              :description="roles.length ? '权限目录加载失败，请刷新重试' : '暂无角色可配置'"
+              :image-size="60"
+              class="mt-12"
+            />
           </div>
         </div>
       </el-tab-pane>
@@ -288,7 +301,7 @@ import RelativeTime from '@/components/common/RelativeTime.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { queryToForm } from '@/utils/common'
-import { ALL_PERM_CODES, DATA_SCOPES, labelOf } from '@/utils/constants'
+import { DATA_SCOPES, groupPermissions, labelOf, type PermGroup } from '@/utils/constants'
 
 const route = useRoute()
 const auth = useAuthStore()
@@ -511,9 +524,29 @@ const currentRole = ref<any>(null)
 const permMap = ref<Record<number, string[]>>({})
 const permSavedSnapshot = ref('{}')
 const permSaving = ref(false)
-const permDirty = computed(() => JSON.stringify(permMap.value) !== permSavedSnapshot.value)
+// 权限目录：**从后端拉取**（唯一事实来源），不再前端硬编码（AGENTS.md §4.1）
+const permGroups = ref<PermGroup[]>([])
+const permCatalogLoading = ref(false)
+const permDirty = computed(() => JSON.stringify(permMap.value) !== JSON.stringify(JSON.parse(permSavedSnapshot.value || '{}')))
+
+async function loadPermissionCatalog() {
+  if (permGroups.value.length) return
+  permCatalogLoading.value = true
+  try {
+    const rows = await safeGet<any[]>('/roles/permissions', undefined, [])
+    permGroups.value = groupPermissions((rows || []).map((p: any) => ({
+      code: p.code,
+      name: p.name,
+      group: p.group,
+      description: p.description,
+    })))
+  } finally {
+    permCatalogLoading.value = false
+  }
+}
 
 async function loadRolePerms() {
+  await loadPermissionCatalog()
   const map: Record<number, string[]> = {}
   await Promise.all(
     roles.value.map(async (r) => {
@@ -531,8 +564,9 @@ async function loadRolePerms() {
     }),
   )
   // 管理员角色默认全选（只展示，保存时也会全给）
+  const allCodes = permGroups.value.flatMap((g) => g.items.map((i) => i.code))
   for (const r of roles.value) {
-    if (isAdminRole(r) && !map[r.id]?.length) map[r.id] = [...ALL_PERM_CODES]
+    if (isAdminRole(r) && !map[r.id]?.length) map[r.id] = [...allCodes]
   }
   permMap.value = map
   permSavedSnapshot.value = JSON.stringify(map)

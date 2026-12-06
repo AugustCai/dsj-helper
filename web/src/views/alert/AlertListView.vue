@@ -4,6 +4,21 @@
       <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
     </template>
 
+    <!-- 视图切换：按事件折叠（默认，防刷屏）/ 按预警平铺（docs/06 §4.0） -->
+    <div class="view-switch">
+      <el-radio-group v-model="viewMode" size="default">
+        <el-radio-button value="event">按事件折叠</el-radio-button>
+        <el-radio-button value="flat">按预警平铺</el-radio-button>
+      </el-radio-group>
+      <span class="text-3 text-12">
+        {{
+          viewMode === 'event'
+            ? '同一数据源 + 同类别的预警在一个时间窗内合并为「事件」，一次通知；点开事件看子预警。'
+            : '每条预警单独一行（旧视图），处理单资源问题更快。'
+        }}
+      </span>
+    </div>
+
     <!-- 顶部统计条 -->
     <div class="stats-row">
       <StatCard
@@ -43,7 +58,12 @@
         </el-option>
       </el-select>
       <el-select v-model="query.severity" placeholder="级别" clearable style="width: 110px" @change="reload">
-        <el-option v-for="s in SEVERITIES" :key="s" :label="s" :value="s" />
+        <el-option v-for="s in SEVERITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
+          <div class="opt-row">
+            <span>{{ s.label }}</span>
+            <span class="opt-help">{{ s.help }}</span>
+          </div>
+        </el-option>
       </el-select>
       <el-select
         v-model="query.resource_id"
@@ -76,9 +96,74 @@
       </el-dropdown>
     </div>
 
-    <!-- 表格 -->
+    <!-- 表格：按事件折叠（默认）/ 按预警平铺 -->
     <div class="card table-card">
       <el-skeleton v-if="firstLoading" :rows="10" animated style="padding: 16px" />
+
+      <!-- ---------- 按事件折叠 ---------- -->
+      <template v-else-if="viewMode === 'event'">
+        <el-table :data="eventRows" row-key="id" size="default" :row-class-name="eventRowClass" @row-click="openEventDrawer">
+          <el-table-column label="事件号" width="170">
+            <template #default="{ row }"><span class="mono text-2">{{ row.batch_no }}</span></template>
+          </el-table-column>
+          <el-table-column label="数据源" width="140" show-overflow-tooltip>
+            <template #default="{ row }"><span class="text-2">{{ row.ds_name || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="类别" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain" :type="typeOf(ALERT_CATEGORIES, row.category)">{{ row.category_label || labelOf(ALERT_CATEGORIES, row.category) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="级别" width="72" align="center">
+            <template #default="{ row }"><SeverityTag :value="row.severity" /></template>
+          </el-table-column>
+          <el-table-column label="标题" min-width="300" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.title }}</template>
+          </el-table-column>
+          <el-table-column label="子预警" width="110" align="center">
+            <template #default="{ row }">
+              <span class="num bold">{{ row.alert_count }}</span>
+              <span class="text-3"> 条</span>
+              <div v-if="row.open_count < row.alert_count" class="text-3 text-12">未处理 {{ row.open_count }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="首次 / 最近" width="150">
+            <template #default="{ row }">
+              <div><RelativeTime :value="row.first_fired_at" /></div>
+              <div class="text-3 text-12">最近 <RelativeTime :value="row.last_fired_at" /></div>
+            </template>
+          </el-table-column>
+          <el-table-column label="通知" width="90" align="center">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.notified ? 'success' : 'info'" effect="plain">{{ row.notified ? '已通知' : '未通知' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="100">
+            <template #default="{ row }">
+              <el-tag size="small" :type="eventStatusType(row.status)" effect="plain">{{ eventStatusLabel(row.status) }}</el-tag>
+            </template>
+          </el-table-column>
+          <template #empty>
+            <EmptyState description="暂无预警事件（后端可能未启动，或当前数据范围内无预警）">
+              <el-button v-if="hasEventFilter" @click="resetEventFilters">清除筛选</el-button>
+            </EmptyState>
+          </template>
+        </el-table>
+        <div class="pager">
+          <el-pagination
+            v-model:current-page="eventQuery.page"
+            v-model:page-size="eventQuery.page_size"
+            :total="eventTotal"
+            :page-sizes="[20, 50, 100]"
+            layout="total, sizes, prev, pager, next, jumper"
+            background
+            @current-change="loadEvents"
+            @size-change="reloadEvents"
+          />
+        </div>
+      </template>
+
+      <!-- ---------- 按预警平铺（旧视图） ---------- -->
       <template v-else>
         <el-table
           :data="rows"
@@ -287,6 +372,117 @@
     </el-drawer>
 
     <ToTaskDialog v-model="toTaskVisible" :alert="current" @created="onTaskCreated" />
+
+    <!-- 事件抽屉：批次信息 + 子预警 + 通知对象解析 -->
+    <el-drawer v-model="eventDrawer" :size="drawerSize" :with-header="false" class="event-drawer">
+      <div v-if="eventLoading" style="padding: 24px"><el-skeleton :rows="10" animated /></div>
+      <div v-else-if="currentEvent" class="drawer-inner">
+        <div class="drawer-head">
+          <div class="hl">
+            <div class="mono text-3">{{ currentEvent.batch_no }}<span v-if="currentEvent.window_key"> · 窗口 {{ currentEvent.window_key }}</span></div>
+            <h3 class="d-title">{{ currentEvent.title }}</h3>
+            <div class="d-tags">
+              <SeverityTag :value="currentEvent.severity" solid />
+              <el-tag size="small" effect="plain" :type="typeOf(ALERT_CATEGORIES, currentEvent.category)">
+                {{ currentEvent.category_label || labelOf(ALERT_CATEGORIES, currentEvent.category) }}
+              </el-tag>
+              <el-tag size="small" :type="eventStatusType(currentEvent.status)" effect="plain">{{ eventStatusLabel(currentEvent.status) }}</el-tag>
+              <el-tag size="small" :type="currentEvent.notified ? 'success' : 'info'" effect="plain">
+                {{ currentEvent.notified ? '窗口内已通知' : '尚未通知' }}
+              </el-tag>
+            </div>
+          </div>
+          <el-button text :icon="Close" @click="eventDrawer = false" />
+        </div>
+
+        <el-alert type="info" :closable="false" show-icon class="mb-12">
+          <template #title>
+            同一「数据源 + 类别」的预警在合并窗口内只通知一次；本事件共 {{ currentEvent.alert_count }} 条子预警，
+            其中未处理 {{ currentEvent.open_count }} 条。后到的预警只挂到本事件，<b>不会重复通知</b>。
+          </template>
+        </el-alert>
+
+        <el-descriptions :column="2" border size="small" class="d-desc">
+          <el-descriptions-item label="数据源">{{ currentEvent.ds_name || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="子预警">{{ currentEvent.alert_count }} 条</el-descriptions-item>
+          <el-descriptions-item label="首次发生">{{ fmtTime(currentEvent.first_fired_at) }}</el-descriptions-item>
+          <el-descriptions-item label="最近发生">{{ fmtTime(currentEvent.last_fired_at) }}</el-descriptions-item>
+          <el-descriptions-item label="首次通知">{{ fmtTime(currentEvent.notified_at) }}</el-descriptions-item>
+          <el-descriptions-item label="P1 加通知">{{ fmtTime(currentEvent.p1_notified_at) }}</el-descriptions-item>
+        </el-descriptions>
+
+        <section class="d-section">
+          <h4 class="d-h">
+            通知对象解析
+            <span class="text-3 count">四层链：资源负责人 → 分类 A 角 → 分类 B 角 → 当天值班人 → 组长/管理员</span>
+          </h4>
+          <div v-if="notifyTargets || notifyChain.length" class="notify-box">
+            <div class="nt-head">
+              <span class="bold">通知给谁</span>
+              <span v-if="notifyTargets?.batched" class="text-3 text-12">该预警属于事件 {{ notifyTargets?.batch_id }}，按事件整体通知</span>
+            </div>
+            <div v-if="notifyTargets?.notify_targets?.length" class="nt-list">
+              <div v-for="t in notifyTargets.notify_targets" :key="t.user_id" class="nt-row">
+                <UserAvatar :name="t.name" :size="22" />
+                <span class="bold">{{ t.name }}</span>
+                <el-tag size="small" effect="plain" type="primary">{{ t.layer_label || layerLabel(t.layer) }}</el-tag>
+                <span class="text-2 text-12">{{ t.reason }}</span>
+                <span v-if="t.phone" class="mono text-3 text-12">{{ t.phone }}</span>
+              </div>
+            </div>
+            <div v-else class="text-3 text-12">未解析到任何接收人（候选全部休假/禁用或未配置）。</div>
+            <div v-if="notifyChain.length" class="nt-chain">
+              <div class="bold mb-8">解析过程（为什么发给他）</div>
+              <div v-for="(line, i) in notifyChain" :key="i" class="chain-line mono">{{ line }}</div>
+            </div>
+          </div>
+          <EmptyState v-else description="选择一条子预警可查看其通知对象解析" :image-size="56" />
+        </section>
+
+        <section class="d-section">
+          <h4 class="d-h">
+            子预警（{{ currentEvent.total }}）
+            <span class="text-3 count">点选一行看该条的通知解析</span>
+          </h4>
+          <el-table
+            :data="currentEvent.alerts || []"
+            size="small"
+            border
+            highlight-current-row
+            max-height="340"
+            @row-click="(row: AlertChild) => selectChild(row)"
+          >
+            <el-table-column label="单号" width="150">
+              <template #default="{ row }"><span class="mono text-2">{{ row.alert_no }}</span></template>
+            </el-table-column>
+            <el-table-column label="资源" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }"><span class="mono">{{ row.resource_name || '-' }}</span></template>
+            </el-table-column>
+            <el-table-column label="级别" width="70" align="center">
+              <template #default="{ row }"><SeverityTag :value="row.severity" /></template>
+            </el-table-column>
+            <el-table-column label="状态" width="90">
+              <template #default="{ row }">
+                <el-tag size="small" :type="typeOf(ALERT_STATUS, row.status)" effect="plain">{{ labelOf(ALERT_STATUS, row.status) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="次数" width="64" align="right">
+              <template #default="{ row }"><span class="num">{{ row.fire_count ?? '-' }}</span></template>
+            </el-table-column>
+            <el-table-column label="最近发生" width="110">
+              <template #default="{ row }"><RelativeTime :value="row.last_fired_at" /></template>
+            </el-table-column>
+            <template #empty><EmptyState description="该事件下没有子预警" :image-size="56" /></template>
+          </el-table>
+        </section>
+
+        <div class="drawer-actions">
+          <el-button v-if="canAckEvent" :loading="eventAcking" @click="ackEvent">认领整个事件</el-button>
+          <el-button v-if="currentEvent.status !== 'resolved'" @click="resolveEvent">关闭整个事件</el-button>
+          <el-button type="primary" @click="eventToTask">事件转任务</el-button>
+        </div>
+      </div>
+    </el-drawer>
   </PageContainer>
 </template>
 
@@ -298,6 +494,19 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { get, post } from '@/api/http'
+import {
+  ackAlertEvent,
+  alertEventToTask,
+  getAlertEvent,
+  getAlertNotifyTargets,
+  layerLabel,
+  listAlertEvents,
+  resolveAlertEvent,
+  type AlertChild,
+  type AlertEventBatch,
+  type AlertEventDetail,
+  type NotifyTargetsResult,
+} from '@/api/ops'
 import EChart from '@/components/charts/EChart.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
@@ -306,7 +515,7 @@ import SeverityTag from '@/components/common/SeverityTag.vue'
 import StatCard from '@/components/common/StatCard.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
-import { ALERT_CATEGORIES, ALERT_STATUS, SEVERITIES, labelOf, typeOf } from '@/utils/constants'
+import { ALERT_CATEGORIES, ALERT_STATUS, SEVERITY_OPTIONS, labelOf, typeOf } from '@/utils/constants'
 import { fmtCompact, fmtTime, fmtTimeSec } from '@/utils/format'
 import ToTaskDialog from '@/views/task/ToTaskDialog.vue'
 
@@ -369,6 +578,134 @@ const query = reactive<any>({
 const hasFilter = computed(() => !!(query.status || query.category || query.severity || query.resource_id || query.mine))
 const drawerSize = computed(() => (window.innerWidth < 900 ? '100%' : '640px'))
 
+/* ================================================================ 事件折叠视图 */
+/** 默认「按事件折叠」（docs/06 §4.0）：批次是通知单位，列表按业务事件而非单资源刷屏 */
+const viewMode = ref<'event' | 'flat'>((localStorage.getItem('dsj_alert_view') as 'event' | 'flat') || 'event')
+const eventRows = ref<AlertEventBatch[]>([])
+const eventTotal = ref(0)
+const eventQuery = reactive<any>({
+  page: 1,
+  page_size: 20,
+  status: route.query.status === 'open' || !route.query.status ? 'open,acknowledged' : undefined,
+  category: (route.query.category as string) || undefined,
+  severity: (route.query.severity as string) || undefined,
+})
+const eventDrawer = ref(false)
+const eventLoading = ref(false)
+const currentEvent = ref<AlertEventDetail | null>(null)
+const notifyTargets = ref<NotifyTargetsResult | null>(null)
+const notifyChain = computed(() => notifyTargets.value?.chain || [])
+const eventAcking = ref(false)
+const canAckEvent = computed(() => auth.has('alert:ack') || auth.has('alert:resolve'))
+
+const hasEventFilter = computed(() => !!(eventQuery.status || eventQuery.category || eventQuery.severity))
+
+watch(viewMode, (v) => {
+  localStorage.setItem('dsj_alert_view', v)
+  if (v === 'event' && !eventRows.value.length) loadEvents()
+  if (v === 'flat' && !rows.value.length) load()
+})
+
+const EVENT_STATUS: Record<string, { label: string; type: 'success' | 'warning' | 'danger' | 'info' | 'primary' }> = {
+  open: { label: '未处理', type: 'danger' },
+  acknowledged: { label: '已认领', type: 'warning' },
+  resolved: { label: '已关闭', type: 'success' },
+  silenced: { label: '已静默', type: 'info' },
+}
+function eventStatusLabel(s?: string) {
+  return EVENT_STATUS[s || '']?.label || s || '-'
+}
+function eventStatusType(s?: string) {
+  return EVENT_STATUS[s || '']?.type || 'info'
+}
+function eventRowClass({ row }: { row: AlertEventBatch }) {
+  return row.status === 'open' && row.severity === 'P1' ? 'row-p1' : ''
+}
+
+async function loadEvents() {
+  loading.value = true
+  try {
+    const res = await listAlertEvents({
+      page: eventQuery.page,
+      page_size: eventQuery.page_size,
+      status: eventQuery.status || undefined,
+      category: eventQuery.category || undefined,
+      severity: eventQuery.severity || undefined,
+    }).catch(() => ({ items: [], total: 0 }))
+    eventRows.value = (res as { items: AlertEventBatch[] }).items || []
+    eventTotal.value = (res as { total: number }).total || 0
+  } finally {
+    loading.value = false
+    firstLoading.value = false
+  }
+}
+function reloadEvents() {
+  eventQuery.page = 1
+  return loadEvents()
+}
+function resetEventFilters() {
+  Object.assign(eventQuery, { status: undefined, category: undefined, severity: undefined, page: 1 })
+  return loadEvents()
+}
+
+async function openEventDrawer(row: AlertEventBatch) {
+  currentEvent.value = null
+  notifyTargets.value = null
+  eventDrawer.value = true
+  eventLoading.value = true
+  try {
+    const detail = await getAlertEvent(row.id).catch(() => null)
+    currentEvent.value = detail
+    if (detail?.alerts?.length) await selectChild(detail.alerts[0])
+  } finally {
+    eventLoading.value = false
+  }
+}
+
+/** 选中子预警 → 拉它的通知对象解析（"通知给谁 / 命中哪层 / 为什么"） */
+async function selectChild(row: AlertChild) {
+  notifyTargets.value = await getAlertNotifyTargets(row.id).catch(() => null)
+}
+
+async function ackEvent() {
+  if (!currentEvent.value) return
+  eventAcking.value = true
+  try {
+    const res = await ackAlertEvent(currentEvent.value.id)
+    ElMessage.success(res.message || '已认领事件')
+    currentEvent.value.status = res.status
+    await loadEvents()
+    await loadStats()
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    eventAcking.value = false
+  }
+}
+
+async function resolveEvent() {
+  if (!currentEvent.value) return
+  const { value } = await ElMessageBox.prompt('关闭原因（必填，会连带关闭该事件下全部子预警）', '关闭整个事件', {
+    inputValidator: (v: string) => (!!v && v.trim().length > 0) || '请填写关闭原因',
+  }).catch(() => ({ value: '' } as { value: string }))
+  if (!value) return
+  const res = await resolveAlertEvent(currentEvent.value.id, value.trim()).catch(() => null)
+  if (!res) return
+  ElMessage.success(res.message || '已关闭事件')
+  eventDrawer.value = false
+  await loadEvents()
+  await loadStats()
+}
+
+async function eventToTask() {
+  if (!currentEvent.value) return
+  const res = await alertEventToTask(currentEvent.value.id).catch(() => null)
+  if (!res) return
+  ElMessage.success('已生成任务，该事件的全部子预警已关联')
+  eventDrawer.value = false
+  router.push(`/task/${res.task_id}`)
+}
+
 /* ---------------------------------------------------------------- 统计 */
 function statValue(key: string, fallback?: number | null) {
   const v = stats.value[key] ?? fallback
@@ -409,7 +746,11 @@ async function loadStats() {
 }
 
 function loadAll() {
-  return Promise.all([load(), loadStats()])
+  // 当前视图优先加载：默认「按事件折叠」只拉事件列表（平铺列表懒加载）
+  const jobs: Promise<unknown>[] = [loadStats()]
+  if (viewMode.value === 'event') jobs.push(loadEvents())
+  else jobs.push(load())
+  return Promise.all(jobs)
 }
 
 function reload() {
@@ -706,6 +1047,29 @@ onMounted(loadAll)
 </script>
 
 <style scoped lang="scss">
+.view-switch {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.notify-box {
+  border: 1px solid var(--dsj-border);
+  border-radius: var(--dsj-radius);
+  padding: 10px 12px;
+  background: #fafbfc;
+}
+.nt-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.nt-list { display: flex; flex-direction: column; gap: 6px; }
+.nt-row { display: flex; align-items: center; gap: 8px; font-size: 12px; flex-wrap: wrap; }
+.nt-chain {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--dsj-border);
+  font-size: 12px;
+}
+.chain-line { color: var(--dsj-text-2); line-height: 18px; }
 .stats-row {
   display: flex;
   gap: 12px;

@@ -15,6 +15,7 @@ from typing import Any, Iterable
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.errors import AppError, conflict, forbidden, not_found, not_implemented, validation_error
 from app.core.logging import get_logger
 from app.core.pagination import apply_sort, parse_page
@@ -689,32 +690,42 @@ def _find_or_create_tag(db: Session, name: str, cache: dict[str, int]) -> int:
     return row.id
 
 
-def import_excel(db: Session, content: bytes, user: CurrentUser) -> dict[str, Any]:
-    """Excel 导入：逐行校验并返回 {success, failed, errors:[{row, error}]}。
+class ImportHeaderError(ValueError):
+    """表头不合法（缺少必需列 / 无工作表 / 空文件）——异步任务需要与"单行失败"区分。"""
 
-    - 单行失败不影响其他行；每行用 SAVEPOINT 隔离；
-    - 表头按 `IMPORT_COLUMNS` 的中文标签匹配（顺序无关）。
+
+class _ImportCtx:
+    """一次导入的只读上下文（表头映射 + 名称字典），单次加载、全程复用（避免每行查库）。"""
+
+    __slots__ = ("col_index", "ds_by_name", "user_by_name", "cat_cache", "tag_cache")
+
+    def __init__(self, db: Session, col_index: dict[str, int]) -> None:
+        from app.modules.datasource.models import Datasource
+        from app.modules.user.models import SysUser
+
+        self.col_index = col_index
+        self.ds_by_name = {d.name: d for d in db.execute(select(Datasource)).scalars().all()}
+        self.user_by_name = {u.username: u for u in db.execute(select(SysUser)).scalars().all()}
+        self.cat_cache: dict[str, int] = {}
+        self.tag_cache: dict[str, int] = {}
+
+    def cell(self, row: tuple, key: str) -> Any:
+        i = self.col_index.get(key)
+        if i is None or i >= len(row):
+            return None
+        return row[i]
+
+
+def build_col_index(header_row: tuple) -> dict[str, int]:
+    """表头 → `{字段key: 列下标}`。
+
+    兼容三种写法：中文标签（含结尾 `*` 的有无）、英文 key；顺序无关。
     """
-    if not user.has("resource:import"):
-        raise forbidden("缺少权限：resource:import")
-    from openpyxl import load_workbook
-
-    try:
-        wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-    except Exception as exc:  # noqa: BLE001
-        raise validation_error(f"无法解析 Excel 文件：{exc}") from exc
-    ws = wb.worksheets[0] if wb.worksheets else None
-    if ws is None:
-        raise validation_error("Excel 中没有工作表")
-    rows = list(ws.iter_rows(values_only=True))
-    if not rows:
-        raise validation_error("Excel 内容为空")
-    header = [_norm(c) for c in rows[0]]
+    header = [_norm(c) for c in header_row]
     label_to_key = {label: key for key, label in IMPORT_COLUMNS}
-    # 兼容英文 key 作为表头
     key_to_key = {key: key for key, _ in IMPORT_COLUMNS}
-    col_index: dict[str, int] = {}
     label_to_key_stripped = {label.rstrip("*"): key for key, label in IMPORT_COLUMNS}
+    col_index: dict[str, int] = {}
     for i, h in enumerate(header):
         if not h:
             continue
@@ -725,117 +736,181 @@ def import_excel(db: Session, content: bytes, user: CurrentUser) -> dict[str, An
         elif h.rstrip("*") in label_to_key_stripped:
             col_index[label_to_key_stripped[h.rstrip("*")]] = i
     if "object_name" not in col_index:
-        raise validation_error("表头缺少「表名/视图名*」列，请使用导入模板")
+        raise ImportHeaderError("表头缺少「表名/视图名*」列，请使用导入模板")
+    return col_index
 
-    from app.modules.datasource.models import Datasource
-    from app.modules.user.models import SysUser
 
-    ds_by_name = {d.name: d for d in db.execute(select(Datasource)).scalars().all()}
-    user_by_name = {u.username: u for u in db.execute(select(SysUser)).scalars().all()}
-    cat_cache: dict[str, int] = {}
-    tag_cache: dict[str, int] = {}
-    success = failed = 0
-    errors: list[dict[str, Any]] = []
+def open_import_rows(content: bytes | None = None, *, stream: Any = None) -> tuple[Any, dict[str, int], Any]:
+    """打开 Excel 并返回 `(worksheet, col_index, workbook)`，**不读取数据行**。
 
-    def cell(row: tuple, key: str) -> Any:
-        i = col_index.get(key)
-        if i is None or i >= len(row):
-            return None
-        return row[i]
+    - `content` 用于小文件（`/resources/import` 同步接口，≤20MB）；
+    - `stream`（文件对象 / BytesIO）用于大文件，配合 `openpyxl(read_only=True)` 逐行迭代，
+      **禁止 `list(ws.iter_rows())`**——500MB 台账会把整表读进内存直接 OOM（docs/10 §14 约束 2）。
+    """
+    from openpyxl import load_workbook
 
-    for row_no, row in enumerate(rows[1:], start=2):
+    src = stream if stream is not None else io.BytesIO(content or b"")
+    try:
+        wb = load_workbook(src, read_only=True, data_only=True)
+    except Exception as exc:  # noqa: BLE001
+        raise validation_error(f"无法解析 Excel 文件：{exc}") from exc
+    try:
+        ws = wb.worksheets[0] if wb.worksheets else None
+        if ws is None:
+            raise validation_error("Excel 中没有工作表")
+        it = ws.iter_rows(values_only=True)
+        try:
+            header_row = next(it)
+        except StopIteration:
+            raise validation_error("Excel 内容为空") from None
+        try:
+            col_index = build_col_index(header_row or ())
+        except ImportHeaderError as exc:
+            # 保持原有对外语义：表头不合法 → 422 VALIDATION_ERROR
+            raise validation_error(str(exc)) from None
+    except BaseException:
+        wb.close()
+        raise
+    return ws, col_index, wb
+
+
+def iter_import_rows(ws: Any, col_index: dict[str, int]) -> Any:
+    """逐行产出 `(行号, 行元组)`，跳过全空行（行号从 2 开始，与 Excel 行号一致）。"""
+    for row_no, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
         if row is None or all(_norm(c) == "" for c in row):
             continue
-        sp = db.begin_nested()
-        try:
-            object_name = _norm(cell(row, "object_name"))
-            if not object_name:
-                raise ValueError("表名/视图名不能为空")
-            ds_name = _norm(cell(row, "datasource"))
-            if not ds_name:
-                raise ValueError("数据源名称不能为空")
-            ds = ds_by_name.get(ds_name)
-            if ds is None:
-                raise ValueError(f"数据源「{ds_name}」不存在")
-            schema_name = _norm(cell(row, "schema_name")) or None
-            exists = db.execute(
-                select(Resource.id).where(
-                    Resource.ds_id == ds.id,
-                    Resource.object_name == object_name,
-                    Resource.schema_name.is_(None) if schema_name is None else Resource.schema_name == schema_name,
-                )
-            ).scalars().first()
-            if exists:
-                raise ValueError(f"资源已存在（id={exists}）")
-            update_mode = (_norm(cell(row, "update_mode")) or "A").upper()
-            if update_mode not in UPDATE_MODES:
-                raise ValueError("更新模式仅支持 A/B/C")
-            object_type = (_norm(cell(row, "object_type")) or "TABLE").upper()
-            if object_type not in OBJECT_TYPES:
-                raise ValueError("对象类型仅支持 TABLE/VIEW")
-            level = _norm(cell(row, "resource_level")) or "important"
-            if level not in RESOURCE_LEVELS:
-                raise ValueError("资源级别仅支持 important/normal/project")
-            kind = _norm(cell(row, "time_column_kind")) or None
-            if kind and kind not in TIME_COLUMN_KINDS:
-                raise ValueError("时间列类型仅支持 updated_at/id/biz_time")
-            strategy = _norm(cell(row, "count_strategy")) or "auto"
-            if strategy not in COUNT_STRATEGIES:
-                raise ValueError("计数策略不合法")
-            interval = _parse_int(cell(row, "inspect_interval_sec"), 3600, 60, 86400 * 7) or 3600
-            timeout = _parse_int(cell(row, "timeout_sec"), 10, 1, 300) or 10
-            category_id = _find_or_create_category(db, _norm(cell(row, "category")), cat_cache)
+        yield row_no, row
 
-            owners: list[dict[str, Any]] = []
-            primary_name = _norm(cell(row, "primary_owner"))
-            if primary_name:
-                pu = user_by_name.get(primary_name)
-                if pu is None:
-                    raise ValueError(f"用户「{primary_name}」不存在")
-                owners.append({"user_id": pu.id, "role": "primary"})
-            secondary_name = _norm(cell(row, "secondary_owner"))
-            if secondary_name:
-                su = user_by_name.get(secondary_name)
-                if su is None:
-                    raise ValueError(f"用户「{secondary_name}」不存在")
-                owners.append({"user_id": su.id, "role": "secondary"})
-            if not owners:
-                owners = [{"user_id": user.id, "role": "primary"}]
 
-            resource = Resource(
-                ds_id=ds.id,
-                schema_name=schema_name,
-                object_name=object_name,
-                display_name=_norm(cell(row, "display_name")) or None,
-                object_type=object_type,
-                update_mode=update_mode,
-                resource_level=level,
-                category_id=category_id,
-                time_column=_norm(cell(row, "time_column")) or None,
-                time_column_kind=kind,
-                count_strategy=strategy,
-                inspect_interval_sec=interval,
-                timeout_sec=timeout,
-                description=_norm(cell(row, "description")) or None,
-                enabled=True,
-                state="unknown",
-                version=0,
-                created_by=user.id,
-            )
-            db.add(resource)
-            db.flush()
-            _set_owners(db, resource.id, owners)
-            tag_names = [t.strip() for t in _norm(cell(row, "tags")).replace("，", ",").split(",") if t.strip()]
-            if tag_names:
-                _set_tags(db, resource.id, [_find_or_create_tag(db, t, tag_cache) for t in tag_names])
-            sp.commit()
-            success += 1
-        except Exception as exc:  # noqa: BLE001 - 单行失败继续
-            sp.rollback()
-            failed += 1
-            msg = exc.message if isinstance(exc, AppError) else str(exc)
-            errors.append({"row": row_no, "error": (msg or "未知错误")[:300]})
-    wb.close()
+def parse_row(db: Session, row: tuple, ctx: _ImportCtx, user: CurrentUser) -> Resource:
+    """把一行 Excel 落成资源（调用方负责 SAVEPOINT / 批提交）。
+
+    校验失败抛 `ValueError`（消息直接给用户看），落库失败抛原始异常。
+    """
+    object_name = _norm(ctx.cell(row, "object_name"))
+    if not object_name:
+        raise ValueError("表名/视图名不能为空")
+    ds_name = _norm(ctx.cell(row, "datasource"))
+    if not ds_name:
+        raise ValueError("数据源名称不能为空")
+    ds = ctx.ds_by_name.get(ds_name)
+    if ds is None:
+        raise ValueError(f"数据源「{ds_name}」不存在")
+    schema_name = _norm(ctx.cell(row, "schema_name")) or None
+    exists = db.execute(
+        select(Resource.id).where(
+            Resource.ds_id == ds.id,
+            Resource.object_name == object_name,
+            Resource.schema_name.is_(None) if schema_name is None else Resource.schema_name == schema_name,
+        )
+    ).scalars().first()
+    if exists:
+        raise ValueError(f"资源已存在（id={exists}）")
+    update_mode = (_norm(ctx.cell(row, "update_mode")) or "A").upper()
+    if update_mode not in UPDATE_MODES:
+        raise ValueError("更新模式仅支持 A/B/C")
+    object_type = (_norm(ctx.cell(row, "object_type")) or "TABLE").upper()
+    if object_type not in OBJECT_TYPES:
+        raise ValueError("对象类型仅支持 TABLE/VIEW")
+    level = _norm(ctx.cell(row, "resource_level")) or "important"
+    if level not in RESOURCE_LEVELS:
+        raise ValueError("资源级别仅支持 important/normal/project")
+    kind = _norm(ctx.cell(row, "time_column_kind")) or None
+    if kind and kind not in TIME_COLUMN_KINDS:
+        raise ValueError("时间列类型仅支持 updated_at/id/biz_time")
+    strategy = _norm(ctx.cell(row, "count_strategy")) or "auto"
+    if strategy not in COUNT_STRATEGIES:
+        raise ValueError("计数策略不合法")
+    interval = _parse_int(ctx.cell(row, "inspect_interval_sec"), 3600, 60, 86400 * 7) or 3600
+    timeout = _parse_int(ctx.cell(row, "timeout_sec"), 10, 1, 300) or 10
+    category_id = _find_or_create_category(db, _norm(ctx.cell(row, "category")), ctx.cat_cache)
+
+    owners: list[dict[str, Any]] = []
+    primary_name = _norm(ctx.cell(row, "primary_owner"))
+    if primary_name:
+        pu = ctx.user_by_name.get(primary_name)
+        if pu is None:
+            raise ValueError(f"用户「{primary_name}」不存在")
+        owners.append({"user_id": pu.id, "role": "primary"})
+    secondary_name = _norm(ctx.cell(row, "secondary_owner"))
+    if secondary_name:
+        su = ctx.user_by_name.get(secondary_name)
+        if su is None:
+            raise ValueError(f"用户「{secondary_name}」不存在")
+        owners.append({"user_id": su.id, "role": "secondary"})
+    if not owners:
+        owners = [{"user_id": user.id, "role": "primary"}]
+
+    resource = Resource(
+        ds_id=ds.id,
+        schema_name=schema_name,
+        object_name=object_name,
+        display_name=_norm(ctx.cell(row, "display_name")) or None,
+        object_type=object_type,
+        update_mode=update_mode,
+        resource_level=level,
+        category_id=category_id,
+        time_column=_norm(ctx.cell(row, "time_column")) or None,
+        time_column_kind=kind,
+        count_strategy=strategy,
+        inspect_interval_sec=interval,
+        timeout_sec=timeout,
+        description=_norm(ctx.cell(row, "description")) or None,
+        enabled=True,
+        state="unknown",
+        version=0,
+        created_by=user.id,
+    )
+    db.add(resource)
+    db.flush()
+    _set_owners(db, resource.id, owners)
+    tag_names = [t.strip() for t in _norm(ctx.cell(row, "tags")).replace("，", ",").split(",") if t.strip()]
+    if tag_names:
+        _set_tags(db, resource.id, [_find_or_create_tag(db, t, ctx.tag_cache) for t in tag_names])
+    return resource
+
+
+def parse_row_safe(db: Session, row: tuple, ctx: _ImportCtx, user: CurrentUser) -> dict[str, Any]:
+    """单行解析 + SAVEPOINT 隔离：成功返回 `{ok:True}`，失败回滚到保存点并返回错误信息。"""
+    sp = db.begin_nested()
+    try:
+        parse_row(db, row, ctx, user)
+        sp.commit()
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001 - 单行失败继续
+        sp.rollback()
+        msg = exc.message if isinstance(exc, AppError) else str(exc)
+        return {"ok": False, "error": (msg or "未知错误")[:300]}
+
+
+def import_excel(db: Session, content: bytes | None, user: CurrentUser, *, stream: Any = None) -> dict[str, Any]:
+    """Excel 导入：逐行校验并返回 `{success, failed, errors:[{row, error}]}`。
+
+    - **逐行迭代**（`openpyxl(read_only=True)`），绝不 `list(iter_rows())`——台账最大 500MB；
+    - 单行失败不影响其他行；每行用 SAVEPOINT 隔离；
+    - 每 `settings.IMPORT_BATCH_ROWS`（默认 500）行提交一次，控制事务体积与内存；
+    - 表头按 `IMPORT_COLUMNS` 的中文标签匹配（顺序无关，也接受英文 key）。
+    """
+    if not user.has("resource:import"):
+        raise forbidden("缺少权限：resource:import")
+    ws, col_index, wb = open_import_rows(content, stream=stream)
+    batch_rows = max(1, int(getattr(settings, "IMPORT_BATCH_ROWS", 500) or 500))
+    try:
+        ctx = _ImportCtx(db, col_index)
+        success = failed = 0
+        errors: list[dict[str, Any]] = []
+        for row_no, row in iter_import_rows(ws, col_index):
+            result = parse_row_safe(db, row, ctx, user)
+            if result["ok"]:
+                success += 1
+            else:
+                failed += 1
+                errors.append({"row": row_no, "error": result["error"]})
+            if (success + failed) % batch_rows == 0:
+                db.commit()  # 批提交：已成功的行落库，失败行已各自回滚
+        db.commit()
+    finally:
+        wb.close()
     return {"success": success, "failed": failed, "errors": errors}
 
 

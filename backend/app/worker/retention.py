@@ -6,6 +6,7 @@
 - notify_log：`RETENTION_NOTIFY_DAYS`
 - audit_log：`RETENTION_AUDIT_DAYS`
 - task_edit_log 的自动保存记录：保留 1 年后按天合并（V1 只做删除）
+- 异步导入：临时文件 30 天、失败明细 90 天（`importer.service.purge_old_jobs`）
 
 所有步骤独立 try/except：某张表不存在（分阶段开发）不影响其它清理。
 """
@@ -98,7 +99,18 @@ def purge_old_rows(db: Session, *, now=None) -> dict[str, int]:
     except Exception:
         db.rollback()
 
-    if any(result.get(k) for k in ("inspect_job", "inspect_snapshot", "notify_log", "audit_log")):
+    # 6) 异步导入：临时文件 30 天 / 失败明细 90 天（docs/10 §14 约束 5）
+    try:
+        from app.modules.importer.service import purge_old_jobs
+
+        purged = purge_old_jobs(db, now=now)
+        if purged.get("files") or purged.get("error_files"):
+            result["import_files"] = int(purged.get("files") or 0) + int(purged.get("error_files") or 0)
+    except Exception:
+        db.rollback()
+        logger.exception("清理导入临时文件失败")
+
+    if any(result.get(k) for k in ("inspect_job", "inspect_snapshot", "notify_log", "audit_log", "import_files")):
         logger.info("数据清理完成：%s", result)
     return result
 

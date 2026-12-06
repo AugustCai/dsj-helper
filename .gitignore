@@ -19,6 +19,13 @@ backend/.env
 .idea/
 .vscode/
 
+# 临时调试/探针文件（子智能体或手动排查时产生，不入库）
+.tmp-probe/
+.tmp-*
+_scratch*.py
+backend/tmp*
+.acl-recovery/
+
 # 离线交付产物（体积大，走构建脚本产出，不入库）
 deploy/images/
 dist/

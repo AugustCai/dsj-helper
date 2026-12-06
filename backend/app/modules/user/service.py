@@ -44,7 +44,12 @@ from app.modules.user.schemas import (
 logger = get_logger(__name__)
 
 LOGIN_FAIL_KEY = "login:fail:{username}"
+# 失败计数（int，用于 incr_window 滑窗）；与 LOGIN_FAIL_KEY 分开存，避免 int/JSON 两种格式混用
+LOGIN_FAIL_CNT_KEY = "login:cnt:{username}"
 LOGIN_LOCK_KEY = "login:lock:{username}"
+# 验证码门禁：记录"最近一次失败时间"，用短窗口（CAPTCHA_WINDOW_SECONDS）判定是否要验证码，
+# 与 15 分钟锁定窗口解耦——否则输错几次后会被要求验证码长达 15 分钟。
+LOGIN_CAPTCHA_GATE_KEY = "login:gate:{username}"
 
 ERR_BAD_CREDENTIAL = "USERNAME_OR_PASSWORD_INCORRECT"
 ERR_LOCKED = "ACCOUNT_LOCKED"
@@ -79,12 +84,22 @@ def _record_login_fail(username: str) -> int:
             {"remain_sec": settings.LOGIN_LOCK_MINUTES * 60, "locked_at": as_iso(now_utc())},
             settings.LOGIN_LOCK_MINUTES * 60,
         )
+    # 另存计数：incr_window 只返回本次结果，读侧需要能拿到"当前失败次数"判断是否要验证码
+    set_json(LOGIN_FAIL_CNT_KEY.format(username=username), {"count": count}, _fail_ttl())
+    # 门禁用短窗口：每次失败刷新"最近失败时间"与累计次数，窗口内累计够才要验证码
+    set_json(
+        LOGIN_CAPTCHA_GATE_KEY.format(username=username),
+        {"count": count, "at": as_iso(now_utc())},
+        settings.CAPTCHA_WINDOW_SECONDS,
+    )
     return count
 
 
 def _clear_login_fail(username: str) -> None:
     cache_delete(LOGIN_FAIL_KEY.format(username=username))
+    cache_delete(LOGIN_FAIL_CNT_KEY.format(username=username))
     cache_delete(LOGIN_LOCK_KEY.format(username=username))
+    cache_delete(LOGIN_CAPTCHA_GATE_KEY.format(username=username))
 
 
 def _load_roles(db: Session, user_id: int) -> list[SysRole]:
@@ -169,6 +184,20 @@ def _issue_tokens(
     return access, token
 
 
+def _login_fail_count(username: str) -> int:
+    """当前用户名在**验证码门禁窗口**内的失败次数（只读，不累加）。
+
+    窗口由 CAPTCHA_WINDOW_SECONDS 控制：距上次失败超过该时长即视为窗口过期，
+    重新给满尝试次数，避免"一次输错就一直要验证码"。
+    """
+    from app.core.cache import get_json
+
+    gate = get_json(LOGIN_CAPTCHA_GATE_KEY.format(username=username))
+    if isinstance(gate, dict):
+        return int(gate.get("count") or 0)
+    return 0
+
+
 def login(
     db: Session,
     username: str,
@@ -176,15 +205,32 @@ def login(
     *,
     user_agent: str | None = None,
     ip: str | None = None,
+    captcha_id: str | None = None,
+    captcha: str | None = None,
 ) -> dict[str, Any]:
-    """用户名密码登录。失败计数 + 锁定（LOGIN_MAX_FAIL / LOGIN_LOCK_MINUTES）。"""
+    """用户名密码登录。失败计数 + 锁定（LOGIN_MAX_FAIL / LOGIN_LOCK_MINUTES）。
+
+    同一用户名失败累计 >= CAPTCHA_TRIGGER_FAILS 次后，必须携带有效图形验证码。
+    """
+    from app.core import captcha as captcha_core
+
     username = (username or "").strip()
     _check_locked(username)
+    if _login_fail_count(username) >= settings.CAPTCHA_TRIGGER_FAILS:
+        # 需要验证码：先消费（无论成败都失效，防止同一张图重复试错）
+        if not captcha_core.consume(captcha_id, captcha):
+            raise AppError(
+                "CAPTCHA_INVALID",
+                "验证码错误或已过期，请重新输入",
+                400,
+                {"need_captcha": True},
+            )
     user = db.execute(select(SysUser).where(SysUser.username == username)).scalars().first()
     if user is None or not verify_password(password, user.password_hash):
         count = _record_login_fail(username)
         remain = max(settings.LOGIN_MAX_FAIL - count, 0)
-        detail = {"remain_attempts": remain}
+        need_captcha = count >= settings.CAPTCHA_TRIGGER_FAILS
+        detail = {"remain_attempts": remain, "need_captcha": need_captcha}
         if count >= settings.LOGIN_MAX_FAIL:
             raise AppError(
                 ERR_LOCKED,
@@ -608,18 +654,36 @@ def list_roles(db: Session) -> list[dict[str, Any]]:
 
 
 def list_permissions(db: Session) -> list[dict[str, Any]]:
-    rows = db.execute(select(SysPermission).order_by(SysPermission.module.asc(), SysPermission.id.asc())).scalars().all()
-    if rows:
-        return [
-            {"id": p.id, "code": p.code, "name": p.name, "module": p.module, "description": p.description}
-            for p in rows
-        ]
-    from app.modules.user.permissions_def import PERMISSIONS
+    """权限点清单（**唯一事实来源 = `permissions_def.PERMISSIONS`**）。
 
-    return [
-        {"id": None, "code": p.code, "name": p.name, "module": p.module, "description": p.description}
+    为什么以代码常量为准而不是直接读 `sys_permission`：
+    - 分组标题、描述、名称的权威定义都在代码里；数据库只是种子落库的结果；
+    - 新增权限点后若忘记跑 seed，读库会漏掉新点 → 前端权限矩阵配不了（曾出过这个问题）；
+    - 读库拿 id（用于展示/对齐），内容以代码为准；按 `PERMISSION_GROUP_ORDER` 排序。
+    """
+    from app.modules.user.permissions_def import PERMISSIONS, PERMISSION_GROUP_ORDER
+
+    id_by_code: dict[str, int] = {}
+    try:
+        rows = db.execute(select(SysPermission.id, SysPermission.code)).all()
+        id_by_code = {str(code): int(pid) for pid, code in rows}
+    except Exception:  # noqa: BLE001 - 表未建时降级为不含 id
+        db.rollback()
+
+    order = {g: i for i, g in enumerate(PERMISSION_GROUP_ORDER)}
+    items = [
+        {
+            "id": id_by_code.get(p.code),
+            "code": p.code,
+            "name": p.name,
+            "module": p.module,
+            "description": p.description or "",
+            "group": p.group,
+        }
         for p in PERMISSIONS
     ]
+    items.sort(key=lambda x: (order.get(x["group"], len(order)), x["code"]))
+    return items
 
 
 def update_role(

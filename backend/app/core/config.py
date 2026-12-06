@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     LOGIN_MAX_FAIL: int = 5
     LOGIN_LOCK_MINUTES: int = 15
+    # 同一用户名登录失败累计达到该次数后，登录必须带图形验证码（docs/09 §登录）
+    # 取 3 次：先给用户 2 次纠错机会，第 3 次失败起才上验证码；达到 LOGIN_MAX_FAIL 仍会锁定
+    CAPTCHA_TRIGGER_FAILS: int = 3
+    CAPTCHA_TTL_SECONDS: int = 180
+    # 验证码门禁窗口（秒）：超过该时长未再失败则重新给满尝试次数，避免"一次输错终身要码"
+    CAPTCHA_WINDOW_SECONDS: int = 600
 
     # ---- 采集 ----
     COLLECTOR_DATA_SOURCE_CONCURRENCY: int = 4
@@ -85,6 +91,14 @@ class Settings(BaseSettings):
     SHARE_DEFAULT_EXPIRE_HOURS: int = 168  # 7 天
     SHARE_DEFAULT_MASK_SENSITIVE: bool = True
     SHARE_DEFAULT_ALLOW_DOWNLOAD: bool = False
+
+    # ---- 上传与异步导入（docs/10 §14、docs/13 §4.1）----
+    # 图片/截图：20MB；台账 Excel 导入：500MB（必须异步 + 流式落盘，禁止整体读入内存）
+    MAX_IMAGE_BYTES: int = 20 * 1024 * 1024
+    MAX_FILE_BYTES: int = 20 * 1024 * 1024
+    MAX_IMPORT_BYTES: int = 500 * 1024 * 1024
+    IMPORT_CONCURRENCY: int = 1  # 导入任务全局并发（4C 机器必须为 1，否则 OOM）
+    IMPORT_BATCH_ROWS: int = 500  # 每处理多少行提交一次
 
     # ---- 初始化 ----
     INIT_ADMIN_USERNAME: str = "admin"

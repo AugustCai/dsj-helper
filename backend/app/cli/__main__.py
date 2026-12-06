@@ -63,13 +63,27 @@ def cmd_create_admin(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     from sqlalchemy import inspect as sqla_inspect, text
 
+    from app.core.config import settings
+    from app.core.dbguard import PROD_DB, TEST_DB_PREFIX, is_owned_database
     from app.db.base_import import metadata
     from app.db.session import engine
 
     with engine.connect() as conn:
         version = conn.execute(text("select version()")).scalar()
-    tables = sorted(t for t in sqla_inspect(engine).get_table_names())
+        current_db = conn.execute(text("select database()")).scalar()
     print(f"数据库：{version}")
+    print(f"当前库：{current_db}（配置 DB_NAME={settings.DB_NAME}）")
+
+    # 库名守卫（AGENTS.md §2.1）：连错库是最严重的一类事故，必须显式提示
+    if not is_owned_database(str(current_db or "")):
+        print(
+            f"❌ 当前连接的不是本系统的库！\n"
+            f"   本系统库：{PROD_DB}（生产/开发）或 {TEST_DB_PREFIX}*（测试）\n"
+            f"   请检查 backend/.env 的 DB_NAME，**不要连他系统的库**。"
+        )
+        return 2
+
+    tables = sorted(t for t in sqla_inspect(engine).get_table_names())
     print(f"已建表 {len(tables)} 张：{', '.join(tables)}")
     print(f"模型定义 {len(metadata().tables)} 张")
     missing = sorted(set(metadata().tables) - set(tables))

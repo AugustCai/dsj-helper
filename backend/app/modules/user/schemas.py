@@ -21,6 +21,15 @@ class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
     remember: bool = False
+    # 图形验证码：失败 >= CAPTCHA_TRIGGER_FAILS 次后必填（docs/09 §登录）
+    captcha_id: str | None = Field(default=None, max_length=64)
+    captcha: str | None = Field(default=None, max_length=16)
+
+
+class CaptchaOut(BaseModel):
+    captcha_id: str
+    image: str = Field(description="SVG data URI，可直接作为 <img src>")
+    expires_in: int = Field(description="有效期（秒）")
 
 
 class RefreshIn(BaseModel):
@@ -231,6 +240,8 @@ class PermissionOut(BaseModel):
     name: str
     module: str
     description: str | None = None
+    # 权限矩阵分组标题（前端按此分组渲染，AGENTS.md §4.1：前端不得硬编码权限目录）
+    group: str = "其他"
 
 
 # ------------------------------------------------------------------ org
