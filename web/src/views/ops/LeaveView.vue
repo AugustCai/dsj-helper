@@ -19,7 +19,8 @@
       <div class="kpi-card">
         <div class="kpi-label">我提交的待审核</div>
         <div class="kpi-value">{{ counts.my_pending }}</div>
-        <div class="kpi-sub">等待组长处理</div>
+        <!-- 组长请假免审直接生效，不会进待审；这里对组长说明，避免他等一个不会来的审核 -->
+        <div class="kpi-sub">{{ isLeader ? '组长请假免审核，提交即生效' : '等待组长处理' }}</div>
       </div>
     </div>
 
@@ -252,6 +253,8 @@ import LeaveApplyDialog from '@/views/ops/LeaveApplyDialog.vue'
 const auth = useAuthStore()
 const canApply = computed(() => auth.has('leave:apply'))
 const canApprove = computed(() => auth.has('leave:approve'))
+/** 组长身份：拥有 leave:approve 或角色含 leader。组长请假免审直接生效（docs/17 §4.3）。 */
+const isLeader = computed(() => canApprove.value || (auth.roles as string[]).includes('leader'))
 
 const tab = ref<'todo' | 'mine' | 'all'>('mine')
 const loading = ref(false)

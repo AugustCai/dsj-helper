@@ -366,19 +366,31 @@ class TestLeaveApproval:
             leave_service.approve(hr["db"], row.id, stranger)
         assert getattr(exc.value, "status_code", None) == 403
 
-    def test_leader_own_leave_needs_admin(self, hr):
-        """申请人本人是组长 → 由管理员审核（docs/17 §4.3）。"""
-        from app.core.errors import AppError
+    def test_leader_own_leave_auto_approved(self, hr):
+        """组长请假**免审直接生效**（docs/17 §4.3，2026-12-06 起）。
+
+        改口径原因：组长本身就是审批人，"不能审核自己"导致其请假单永远无人可审
+        （管理员虽可审，但页面显示"等待组长处理"，实际会长期挂着）。
+
+        新口径：组长提交即 `approved`，`approver_id` 记本人，可区分"免审生效"与"审批通过"；
+        `approver_of` 恒返回 None（不属于任何人的待审）。
+        """
         from app.modules.ops import leave_service
 
         row = _leave(hr, hr["leader"], THU, THU, sp="full")
-        assert leave_service.approver_of(hr["db"], row) is None
-        with pytest.raises(AppError) as exc:
-            leave_service.approve(hr["db"], row.id, hr["leader"])
-        assert exc.value.status_code == 403
-        leave_service.approve(hr["db"], row.id, hr["admin"])
-        hr["db"].commit()
         assert row.status == "approved"
+        assert row.approver_id == int(hr["leader"].id)
+        assert row.approved_at is not None
+        assert leave_service.approver_of(hr["db"], row) is None
+
+    def test_worker_own_leave_needs_leader(self, hr):
+        """普通组员请假仍需组长审核（不可免审）。"""
+        from app.modules.ops import leave_service
+
+        row = _leave(hr, hr["worker"], THU, THU, sp="full")
+        assert row.status == "pending"
+        assert row.approver_id is None
+        assert leave_service.approver_of(hr["db"], row) == int(hr["leader"].id)
 
     def test_reject_requires_reason(self, hr):
         from app.core.errors import AppError

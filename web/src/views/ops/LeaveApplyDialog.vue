@@ -234,8 +234,13 @@ async function submit() {
         }
   saving.value = true
   try {
-    await createLeave(payload)
-    ElMessage.success('已提交，等待组长审核')
+    const created = await createLeave(payload)
+    // 组长请假免审直接生效（docs/17 §4.3），提示要区分，否则用户会一直等一个不会来的审核
+    if (created?.status === 'approved') {
+      ElMessage.success('已提交并生效（组长请假免审核），日历斜纹与通知路由即时更新')
+    } else {
+      ElMessage.success('已提交，等待组长审核')
+    }
     emit('update:modelValue', false)
     emit('saved')
   } catch {

@@ -211,9 +211,13 @@ def user_is_leader_of(db: Session, user_id: int, org_id: int | None) -> bool:
 def approver_of(db: Session, leave: models.OpsLeaveRequest) -> int | None:
     """该请假单的审核人（docs/17 §4.3）。
 
-    - 申请人所属组组长；
+    - 组长提交的请假**免审直接生效**（状态已是 approved，`approver_id` 记本人），不参与待审；
+    - 一般申请人：所属组组长；
     - 申请人本人就是组长（或所在组没有组长）→ `None`，表示"由管理员审核"。
     """
+    # 免审单已 approved，不属于任何人的待审；返回 None 避免被计入"待管理员审核"统计
+    if leave.status != models.LEAVE_PENDING:
+        return None
     leader = org_leader_id(db, leave.org_id)
     if leader is not None and leader != int(leave.user_id):
         return int(leader)
@@ -677,6 +681,10 @@ def create_leave(db: Session, data: dict[str, Any], user: Any) -> models.OpsLeav
             from app.modules.user.models import SysUser
 
             org_id = db.execute(select(SysUser.org_id).where(SysUser.id == applicant_id)).scalar()
+        # 组长请假免审（docs/17 §4.3）：组长本身就是审批人，自审会违反"不能审核自己"，
+        # 交给管理员又容易长期挂着无人处理。因此组长提交即生效，`approver_id` 记录为本人，
+        # 审计里可明确区分"免审生效"与"组长审批通过"。
+        self_approved = user_is_leader_of(db, applicant_id, org_id)
         row = models.OpsLeaveRequest(
             user_id=applicant_id,
             org_id=org_id,
@@ -687,7 +695,9 @@ def create_leave(db: Session, data: dict[str, Any], user: Any) -> models.OpsLeav
             end_period=end_period,
             reason=reason,
             emergency_contact=contact,
-            status=models.LEAVE_PENDING,
+            status=models.LEAVE_APPROVED if self_approved else models.LEAVE_PENDING,
+            approver_id=applicant_id if self_approved else None,
+            approved_at=now_utc() if self_approved else None,
         )
         db.add(row)
         db.flush()
@@ -695,7 +705,9 @@ def create_leave(db: Session, data: dict[str, Any], user: Any) -> models.OpsLeav
         invalidate()
         raise
     invalidate()
-    _notify_new_leave(db, row, user)
+    # 免审生效的无需再发"待审核"站内信，改为告知本组已生效（由日历/通知链自行读取）
+    if not self_approved:
+        _notify_new_leave(db, row, user)
     return row
 
 
