@@ -97,9 +97,20 @@
               <el-link type="primary" :underline="false" @click="router.push('/applink')">进入应用导航 →</el-link>
             </div>
           </el-popover>
-          <el-badge :value="unread" :hidden="!unread" :max="99" class="bell">
-            <el-button text :icon="Bell" @click="openNotify" />
-          </el-badge>
+          <el-tooltip
+            :content="unreadFailed ? '通知未读数加载失败，点击查看详情' : '未读通知'"
+            placement="bottom"
+          >
+            <el-badge
+              :value="unreadFailed ? '!' : unread"
+              :hidden="!unread && !unreadFailed"
+              :max="99"
+              :type="unreadFailed ? 'danger' : 'primary'"
+              class="bell"
+            >
+              <el-button text :icon="Bell" @click="openNotify" />
+            </el-badge>
+          </el-tooltip>
           <!-- 请假待审角标（点铃铛旁独立入口，避免与通知未读混淆） -->
           <el-tooltip v-if="leaveToApprove > 0" :content="`有 ${leaveToApprove} 条请假待你审核`" placement="bottom">
             <el-badge :value="leaveToApprove" :max="99" class="leave-badge">
@@ -165,7 +176,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { post, safeGet } from '@/api/http'
+import { get, post, safeGet } from '@/api/http'
 import { getLeavePendingCount, getTrialMode, setTrialMode, type TrialMode } from '@/api/ops'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { menuTree, type MenuNode } from '@/router'
@@ -197,6 +208,8 @@ const mobile = ref(false)
 const keyword = ref('')
 const appLinks = ref<AppLink[]>([])
 const unread = ref(0)
+/** 未读数拉取失败（铃铛上显示 ! 而不是假装 0） */
+const unreadFailed = ref(false)
 const brandName = ref('运维支撑平台')
 const searchInput = ref<any>()
 
@@ -366,7 +379,8 @@ async function loadNotify() {
 
 async function openNotify() {
   notifyVisible.value = true
-  await loadNotify()
+  // 打开抽屉时同步刷新未读数：否则看完通知铃铛红点还是旧数字
+  await Promise.all([loadNotify(), refreshUnread()])
 }
 
 async function markAllRead() {
@@ -374,10 +388,48 @@ async function markAllRead() {
     await post('/notifications/read', { all: true })
     localRead.value = notifications.value.map((n) => n.id)
     notifications.value = notifications.value.map((n) => ({ ...n, is_read: true }))
-    unread.value = 0
+    // 重新查一次而不是硬置 0：期间可能有新通知到达
+    await refreshUnread()
   } catch {
     ElMessage.warning('标记失败，请稍后重试')
   }
+}
+
+/**
+ * 刷新顶栏未读数。
+ *
+ * - 失败时**不清零**：把 `unreadFailed` 置真并在铃铛上显示「!」，而不是看起来"没有新通知"。
+ *   接口挂掉却显示 0 是预警类系统最危险的误导。
+ * - 30 秒轮询（与 NotifyView 的界面文案一致），页面隐藏时暂停以省流量。
+ */
+async function refreshUnread() {
+  try {
+    const r = await get<{ count: number }>('/notifications/unread-count', undefined, true)
+    unread.value = r?.count || 0
+    unreadFailed.value = false
+  } catch {
+    unreadFailed.value = true
+  }
+}
+
+let unreadTimer: ReturnType<typeof setInterval> | null = null
+
+function startUnreadPolling() {
+  stopUnreadPolling()
+  unreadTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') void refreshUnread()
+  }, 30_000)
+}
+
+function stopUnreadPolling() {
+  if (unreadTimer) {
+    clearInterval(unreadTimer)
+    unreadTimer = null
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void refreshUnread()
 }
 
 async function loadShell() {
@@ -387,10 +439,7 @@ async function loadShell() {
   } catch {
     appLinks.value = []
   }
-  unread.value = await safeGet<{ count: number }>('/notifications/unread-count', undefined, { count: 0 }).then(
-    (r) => r?.count || 0,
-    () => 0,
-  )
+  await refreshUnread()
   const pref = await safeGet<{ system_name?: string; brand_name?: string }>('/system/preferences', undefined, {})
   brandName.value = pref?.system_name || pref?.brand_name || '运维支撑平台'
   document.title = brandName.value
@@ -406,6 +455,9 @@ onMounted(() => {
   responsive()
   window.addEventListener('resize', responsive)
   window.addEventListener('keydown', onKeydown)
+  // 未读数轮询：30s 拉一次，页面隐藏时暂停（看 NotifyView 的界面文案也是这么写的）
+  startUnreadPolling()
+  document.addEventListener('visibilitychange', onVisibilityChange)
   loadShell()
 })
 
@@ -420,6 +472,8 @@ watch(
 onBeforeUnmount(() => {
   window.removeEventListener('resize', responsive)
   window.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopUnreadPolling()
 })
 
 // 供 keep-alive 用（占位：后续可由路由 meta.keepAlive 控制）

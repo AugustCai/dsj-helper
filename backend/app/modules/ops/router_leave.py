@@ -15,7 +15,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
-from app.core.errors import not_found, validation_error
+from app.core import cache
+from app.core.errors import conflict, not_found, validation_error
 from app.core.pagination import parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_perm
 from app.db.session import get_db
@@ -140,11 +141,23 @@ def create_leave(
     `*_period ∈ {am, pm, full}`：**跨天时区间内部一律 full**，只有首日/末日可半天（docs/17 §4.2.1）；
     与本人已提交（pending/approved）的请假**按半天精度**重叠 → 409 `LEAVE_OVERLAP`
     （同一天上午 vs 下午不算重叠）。
+
+    **并发安全**：互斥锁必须包住到 `db.commit()` 之后——若锁在 service 内就释放，
+    下一个请求会在前一个事务尚未提交时进来，重叠检查依然查不到数据，
+    从而插入重复请假单（2026-12-06 实测可复现）。
     """
-    row = leave_service.create_leave(db, data or {}, user)
-    payload = leave_service.serialize(db, row)
-    _audit(db, request, user, "leave.create", row.id, after=payload)
-    db.commit()
+    lock_key = leave_service.submit_lock_key(user.id)
+    # timeout=0：抢不到立即失败，**不排队**。
+    # 若排队等待，前一个请求提交后本请求才拿到锁，但它的事务快照（MySQL 默认
+    # REPEATABLE READ）可能仍看不到刚提交的行，重叠检查照样查不到 → 仍会插重复。
+    # 让并发请求直接 409「正在提交中」最安全，用户稍后重试即可。
+    with cache.mutex(lock_key, ttl=15, timeout=0) as got:
+        if not got:
+            raise conflict("LEAVE_SUBMIT_BUSY", "请假正在提交中，请稍后重试")
+        row = leave_service.create_leave(db, data or {}, user)
+        payload = leave_service.serialize(db, row)
+        _audit(db, request, user, "leave.create", row.id, after=payload)
+        db.commit()
     payload["daily"] = leave_service.lay_out_periods(row)
     return payload
 

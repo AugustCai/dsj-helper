@@ -66,15 +66,32 @@
     <el-dialog v-model="editVisible" :title="`设置 A/B 角 · ${editing?.category_name || ''}`" width="460px" append-to-body>
       <el-form :model="editForm" label-width="70px">
         <el-form-item label="A 角">
-          <el-select v-model="editForm.a_user_id" filterable clearable placeholder="选择 A 角负责人" style="width: 100%">
+          <el-select
+            v-model="editForm.a_user_id"
+            filterable
+            clearable
+            :loading="usersLoading"
+            :no-data-text="usersLoadError || '暂无可选人员'"
+            placeholder="选择 A 角负责人"
+            style="width: 100%"
+          >
             <el-option v-for="u in users" :key="u.id" :label="u.label" :value="u.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="B 角">
-          <el-select v-model="editForm.b_user_id" filterable clearable placeholder="选择 B 角负责人" style="width: 100%">
+          <el-select
+            v-model="editForm.b_user_id"
+            filterable
+            clearable
+            :loading="usersLoading"
+            :no-data-text="usersLoadError || '暂无可选人员'"
+            placeholder="选择 B 角负责人"
+            style="width: 100%"
+          >
             <el-option v-for="u in users" :key="u.id" :label="u.label" :value="u.id" :disabled="u.id === editForm.a_user_id" />
           </el-select>
         </el-form-item>
+        <el-alert v-if="usersLoadError" type="error" :closable="false" show-icon :title="usersLoadError" class="mb-8" />
         <el-alert v-if="editError" type="error" :closable="false" show-icon :title="editError" />
         <div class="form-hint mt-8">A 角与 B 角不能是同一个人；账号已禁用的人不会出现在列表里。</div>
       </el-form>
@@ -111,6 +128,8 @@ const editError = ref('')
 const editForm = reactive<{ a_user_id: number | null; b_user_id: number | null }>({ a_user_id: null, b_user_id: null })
 
 const users = ref<{ id: number; label: string }[]>([])
+const usersLoading = ref(false)
+const usersLoadError = ref('')
 
 const filtered = computed(() => {
   const kw = keyword.value.trim()
@@ -132,9 +151,27 @@ async function load() {
   }
 }
 
+/**
+ * 加载可选人员（A/B 角下拉的候选）。
+ *
+ * 失败时**必须给出可见提示**：否则下拉是空的，用户会误以为是没权限或组织没配人，
+ * 而实际是接口挂了——A/B 角配不了会让预警通知链的第 2/3 层直接掉层（docs/06 §5.2）。
+ */
 async function loadUsers() {
-  const opts: UserOption[] = await fetchUserOptions()
-  users.value = opts.map((u) => ({ id: u.id, label: u.org_name ? `${u.display_name}（${u.org_name}）` : u.display_name }))
+  usersLoading.value = true
+  try {
+    const opts: UserOption[] = await fetchUserOptions()
+    users.value = opts.map((u) => ({
+      id: u.id,
+      label: u.org_name ? `${u.display_name}（${u.org_name}）` : u.display_name,
+    }))
+    usersLoadError.value = ''
+  } catch {
+    users.value = []
+    usersLoadError.value = '人员列表加载失败，请刷新页面重试'
+  } finally {
+    usersLoading.value = false
+  }
 }
 
 function openEdit(row: CategoryOwnerSnapshot) {

@@ -30,7 +30,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core import cache
-from app.core.errors import AppError, forbidden, not_found, validation_error
+from app.core.errors import AppError, conflict, forbidden, not_found, validation_error
 from app.core.logging import get_logger
 from app.core.pagination import PageParams, apply_sort, make_page
 from app.core.timeutil import as_iso, local_tz, now_utc, today_local
@@ -208,17 +208,72 @@ def user_is_leader_of(db: Session, user_id: int, org_id: int | None) -> bool:
     return org_leader_id(db, org_id) == int(user_id)
 
 
-def approver_of(db: Session, leave: models.OpsLeaveRequest) -> int | None:
+def org_leader_map(db: Session, org_ids: Iterable[int | None]) -> dict[int, int]:
+    """批量解析「组织 → 组长」，一次查询搞定，供列表/计数避免 N+1。
+
+    口径与 `org_leader_id` 完全一致（优先 `sys_organization.leader_id`，
+    缺失时回退到该组内拥有 leader 角色且启用的最早用户），只是把逐条查询改成批量。
+    返回 `{org_id: leader_user_id}`，无组长的组织不出现在结果里。
+    """
+    from app.modules.user.models import SysOrganization, SysRole, SysUser, SysUserRole
+
+    wanted = {int(o) for o in org_ids if o}
+    if not wanted:
+        return {}
+
+    out: dict[int, int] = {}
+    # 1) 组织表上显式设置的组长
+    rows = db.execute(
+        select(SysOrganization.id, SysOrganization.leader_id).where(
+            SysOrganization.id.in_(list(wanted)), SysOrganization.leader_id.is_not(None)
+        )
+    ).all()
+    for org_id, leader_id in rows:
+        if leader_id:
+            out[int(org_id)] = int(leader_id)
+
+    # 2) 未设置的：回退到组内 leader 角色的最早用户（每组织取 min(id)）
+    missing = wanted - set(out)
+    if missing:
+        fallback = db.execute(
+            select(SysUser.org_id, func.min(SysUser.id))
+            .join(SysUserRole, SysUserRole.user_id == SysUser.id)
+            .join(SysRole, SysRole.id == SysUserRole.role_id)
+            .where(
+                SysUser.org_id.in_(list(missing)),
+                SysRole.code.in_(ROLE_CODES_LEADER),
+                SysUser.status == 1,
+            )
+            .group_by(SysUser.org_id)
+        ).all()
+        for org_id, leader_id in fallback:
+            if org_id and leader_id:
+                out[int(org_id)] = int(leader_id)
+    return out
+
+
+def approver_of(
+    db: Session,
+    leave: models.OpsLeaveRequest,
+    *,
+    leader_map: dict[int, int] | None = None,
+) -> int | None:
     """该请假单的审核人（docs/17 §4.3）。
 
     - 组长提交的请假**免审直接生效**（状态已是 approved，`approver_id` 记本人），不参与待审；
     - 一般申请人：所属组组长；
     - 申请人本人就是组长（或所在组没有组长）→ `None`，表示"由管理员审核"。
+
+    :param leader_map: 可选的组织→组长映射（`org_leader_map()` 的结果）。
+        批量场景（列表、计数）务必传入，否则每条记录都会查库（N+1）。
     """
     # 免审单已 approved，不属于任何人的待审；返回 None 避免被计入"待管理员审核"统计
     if leave.status != models.LEAVE_PENDING:
         return None
-    leader = org_leader_id(db, leave.org_id)
+    if leader_map is not None:
+        leader = leader_map.get(int(leave.org_id)) if leave.org_id else None
+    else:
+        leader = org_leader_id(db, leave.org_id)
     if leader is not None and leader != int(leave.user_id):
         return int(leader)
     return None
@@ -245,11 +300,21 @@ def days_count(leave: models.OpsLeaveRequest) -> float:
     return total
 
 
-def serialize(db: Session, leave: models.OpsLeaveRequest, *, names: dict[int, UserBrief] | None = None) -> dict[str, Any]:
+def serialize(
+    db: Session,
+    leave: models.OpsLeaveRequest,
+    *,
+    names: dict[int, UserBrief] | None = None,
+    leader_map: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """序列化请假单。
+
+    :param leader_map: 批量场景传入 `org_leader_map()` 结果，避免每行查一次组长（N+1）。
+    """
     names = names if names is not None else users_map(db, [leave.user_id, leave.approver_id])
     applicant = names.get(int(leave.user_id))
     approver = names.get(int(leave.approver_id)) if leave.approver_id else None
-    approver_target = approver_of(db, leave)
+    approver_target = approver_of(db, leave, leader_map=leader_map)
     target = names.get(approver_target) if approver_target else None
     return {
         "id": leave.id,
@@ -310,8 +375,15 @@ def find_overlapping(
     end_period: str,
     exclude_id: int | None = None,
     statuses: Sequence[str] = BLOCKING_STATUSES,
+    for_update: bool = False,
 ) -> models.OpsLeaveRequest | None:
-    """查找与该请假区间**按半天精度**重叠的既有请假单（无则 None）。"""
+    """查找与该请假区间**按半天精度**重叠的既有请假单（无则 None）。
+
+    :param for_update: 加 `SELECT ... FOR UPDATE` 行级锁。**提交请假时必须传 True**——
+        否则并发两次提交会同时查不到重叠记录、双双插入成功，产生重复请假单
+        （2026-12-06 实测可复现：3 个并发请求全部 201、库里出现 3 条重复记录）。
+        注意：同一用户**首次**请假时没有可锁的行，因此调用方还需配合唯一兜底（见 create_leave）。
+    """
     stmt = (
         select(models.OpsLeaveRequest)
         .where(models.OpsLeaveRequest.user_id == int(user_id))
@@ -322,11 +394,27 @@ def find_overlapping(
     )
     if exclude_id is not None:
         stmt = stmt.where(models.OpsLeaveRequest.id != int(exclude_id))
+    if for_update:
+        stmt = stmt.with_for_update()
     new_probe = _ProbeRange(start_date, start_period, end_date, end_period)
     for row in db.execute(stmt).scalars().all():
         if _ranges_overlap(new_probe, row):
             return row
     return None
+
+
+# 同一用户请假提交的串行化锁：由 **router 层**持有，必须包住到 commit 之后。
+# 原因：若锁在 service 内释放，下一个请求会在前一事务提交前进来，
+# 重叠检查查不到刚插入的行，从而产生重复请假单（2026-12-06 实测可复现）。
+_LEAVE_SUBMIT_LOCK = "ops:leave:submit:{user_id}"
+
+# 兼容旧引用
+_LEAVE_SUBMIT_LOCK_TTL = 15
+
+
+def submit_lock_key(user_id: int) -> str:
+    """请假提交的互斥锁 key（router 层用 `cache.mutex(submit_lock_key(uid))` 包裹 create+commit）。"""
+    return _LEAVE_SUBMIT_LOCK.format(user_id=int(user_id))
 
 
 @dataclass(frozen=True)
@@ -513,17 +601,20 @@ def list_leaves(
     start: date | None = None,
     end: date | None = None,
     pending_for_me: bool = False,
-    scope: str = "auto",
 ) -> dict[str, Any]:
     """请假列表（按数据范围过滤，docs/10 §13.2）。
 
-    `scope=auto` 时按登录人身份裁剪；`pending_for_me=True` 只返回"该我审核"的单子。
+    `pending_for_me=True` 只返回"该我审核"的单子。
+
+    **数据范围强制**：不再接受 `scope` 入参。历史实现有 `scope=all` 开关，
+    任何有 `leave:apply` 的人传 `?scope=all` 即可列出全员请假单（含手机号、
+    事由、紧急联系人），属数据范围越权（AGENTS.md §5.1）。
+    `_scope_condition` 已对管理员 / data_scope=ALL 放行，无需外部开关。
     """
     stmt = select(models.OpsLeaveRequest)
-    if scope != "all":
-        condition = _scope_condition(db, user)
-        if condition is not None and condition is not True:
-            stmt = stmt.where(condition)
+    condition = _scope_condition(db, user)
+    if condition is not None and condition is not True:
+        stmt = stmt.where(condition)
     if status:
         stmt = stmt.where(models.OpsLeaveRequest.status == status)
     if user_id is not None:
@@ -535,12 +626,29 @@ def list_leaves(
     if pending_for_me:
         stmt = stmt.where(models.OpsLeaveRequest.status == models.LEAVE_PENDING)
         if not getattr(user, "is_admin", False):
-            rows = list(db.execute(stmt).scalars().all())
-            rows = [r for r in rows if approver_of(db, r) == int(getattr(user, "id", 0))]
-            total = len(rows)
-            rows = rows[params.offset : params.offset + params.limit]
+            # 把「该我审核」下推到 SQL，避免全量取回后逐条 approver_of() 查库（N+1）。
+            # 口径：申请人属于某个组，且该组组长正是当前用户，且申请人不是本人
+            # （组长自己的单是免审直接 approved 的，本就不会出现在 pending 里）。
+            from app.modules.user.models import SysOrganization
+
+            my_id = int(getattr(user, "id", 0))
+            stmt = stmt.join(SysOrganization, SysOrganization.id == models.OpsLeaveRequest.org_id).where(
+                SysOrganization.leader_id == my_id,
+                models.OpsLeaveRequest.user_id != my_id,
+            )
+            total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
+            stmt = apply_sort(
+                stmt,
+                models.OpsLeaveRequest,
+                params.sort or "-created_at",
+                allowed={"id", "created_at", "start_date", "end_date", "status", "user_id"},
+            )
+            rows = db.execute(stmt.offset(params.offset).limit(params.limit)).scalars().all()
+            leader_map = org_leader_map(db, [r.org_id for r in rows])
             names = users_map(db, [r.user_id for r in rows] + [r.approver_id for r in rows])
-            return make_page([serialize(db, r, names=names) for r in rows], total, params)
+            return make_page(
+                [serialize(db, r, names=names, leader_map=leader_map) for r in rows], total, params
+            )
     total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
     stmt = apply_sort(
         stmt,

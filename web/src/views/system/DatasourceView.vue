@@ -51,7 +51,13 @@
         </el-table-column>
         <el-table-column label="启用" width="80" align="center">
           <template #default="{ row }">
-            <el-switch :model-value="row.enabled !== false" size="small" :disabled="!canManage" @change="(v: boolean) => toggle(row, v)" />
+            <el-switch
+              :model-value="row.enabled !== false"
+              size="small"
+              :loading="toggling.has(row.id)"
+              :disabled="!canManage || toggling.has(row.id)"
+              @change="(v: boolean) => toggle(row, v)"
+            />
           </template>
         </el-table-column>
         <el-table-column label="操作" width="180" fixed="right">
@@ -213,6 +219,8 @@ const auth = useAuthStore()
 const canManage = computed(() => auth.has('datasource:write') || auth.isAdmin)
 
 const loading = ref(false)
+/** 正在启停中的数据源 id（用于禁用开关、防连点） */
+const toggling = ref<Set<number>>(new Set())
 const saving = ref(false)
 const rows = ref<any[]>([])
 
@@ -423,13 +431,26 @@ async function probe(row: any) {
   }
 }
 
+/**
+ * 启停数据源。
+ *
+ * 注意：`el-switch` 用 `:model-value` 单向绑定后，Element Plus 在 change 后
+ * 会自己"跳"到新值再等外部状态确认。请求失败时若什么都不做，视觉上开关已经变了，
+ * 用户会误以为停用成功（实际后端没改）。因此：
+ * - 请求期间把该行加入 `toggling`，禁用开关防连点；
+ * - 失败时显式把 `row.enabled` 写回旧值，强制 UI 回滚。
+ */
 async function toggle(row: any, v: boolean) {
+  const prev = row.enabled
+  toggling.value.add(row.id)
   try {
     await put(`/datasources/${row.id}`, { enabled: v })
     row.enabled = v
     ElMessage.success(v ? '已启用' : '已停用')
   } catch {
-    /* toast */
+    row.enabled = prev // 回滚
+  } finally {
+    toggling.value.delete(row.id)
   }
 }
 

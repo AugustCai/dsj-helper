@@ -1,5 +1,6 @@
 import axios, { type AxiosError, type AxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
+import { ref } from 'vue'
 
 export interface ApiError {
   code: string
@@ -191,11 +192,33 @@ export function emptyPage<T>(pageSize = 20): PageResult<T> {
   return { items: [], total: 0, page: 1, page_size: pageSize }
 }
 
-/** 静默拉取，失败返回兜底值 */
-export async function safeGet<T>(url: string, params: Record<string, unknown> | undefined, fallback: T): Promise<T> {
+/**
+ * 静默拉取，失败返回兜底值。
+ *
+ * ⚠️ **静默兜底的陷阱**：它把「接口挂了」伪装成「没有数据」。
+ * 在预警/巡检类页面上这是最危险的一类误导——用户看到「当前没有未处理预警，
+ * 一切正常」，实际是后端 500 或网络断了。
+ *
+ * 因此失败时会：
+ * 1. 记录最后一次失败（`lastSafeError`），供全局横幅/调试查看；
+ * 2. 若传了 `onFail` 回调，交给页面自行渲染「加载失败 + 重试」而不是空态。
+ *
+ * 需要区分「空数据」与「加载失败」的页面**必须传 `onFail`**
+ * （或者直接用 `get` + try/catch，见 ResourceDetailView 的 PageError 用法）。
+ */
+export const lastSafeError = ref<{ url: string; message: string; at: number } | null>(null)
+
+export async function safeGet<T>(
+  url: string,
+  params: Record<string, unknown> | undefined,
+  fallback: T,
+  onFail?: (err: unknown) => void,
+): Promise<T> {
   try {
     return await get<T>(url, params, true)
-  } catch {
+  } catch (err) {
+    lastSafeError.value = { url, message: errorMessage(err), at: Date.now() }
+    onFail?.(err)
     return fallback
   }
 }

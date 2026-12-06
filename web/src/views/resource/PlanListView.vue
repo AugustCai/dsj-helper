@@ -64,7 +64,14 @@
         </el-table-column>
         <el-table-column label="启用" width="80" align="center">
           <template #default="{ row }">
-            <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:plan'" @change="(v: boolean) => toggle(row, v)" />
+            <el-switch
+              :model-value="row.enabled"
+              size="small"
+              v-has-perm="'inspect:plan'"
+              :loading="toggling.has(row.id)"
+              :disabled="toggling.has(row.id)"
+              @change="(v: boolean) => toggle(row, v)"
+            />
           </template>
         </el-table-column>
         <el-table-column label="操作" width="150" fixed="right">
@@ -93,7 +100,13 @@
               <span class="mono">{{ p.cron_expr }}</span>
               <span class="text-3 text-12">{{ cronText(p.cron_expr) }}</span>
               <span class="text-3 text-12">下次 {{ fmtTime(p.next_run_at) }}</span>
-              <el-switch :model-value="p.enabled" size="small" @change="(v: boolean) => toggle(p, v)" />
+              <el-switch
+                :model-value="p.enabled"
+                size="small"
+                :loading="toggling.has(p.id)"
+                :disabled="toggling.has(p.id)"
+                @change="(v: boolean) => toggle(p, v)"
+              />
               <el-link type="primary" :underline="false" @click="runNow(p)">执行</el-link>
             </div>
           </div>
@@ -190,6 +203,8 @@ import { cronText, fmtTime, fmtTimeSec } from '@/utils/format'
 
 const route = useRoute()
 const view = ref<'table' | 'group'>('table')
+/** 正在启停中的计划 id（禁用开关、防连点，失败时回滚） */
+const toggling = ref<Set<number>>(new Set())
 
 const { loading, rows, total, query, load, reload, onSize, failed } = useListQuery<any>({
   url: '/inspect/plans',
@@ -228,12 +243,20 @@ function lastColor(row: any) {
 }
 
 async function toggle(row: any, v: boolean) {
+  // `:model-value` 是单向绑定，失败时必须显式回滚，否则用户会以为已停用而实际没改
+  const prev = row.enabled
+  toggling.value.add(row.id)
   try {
     await put(`/inspect/plans/${row.id}`, { enabled: v })
     row.enabled = v
+    // 分组视图里的对象是 computed 生成的副本，同步回原 rows，避免切换视图后状态不一致
+    const origin = (rows.value as any[]).find((r) => r.id === row.id)
+    if (origin) origin.enabled = v
     ElMessage.success(v ? '已启用' : '已停用')
   } catch {
-    /* toast */
+    row.enabled = prev
+  } finally {
+    toggling.value.delete(row.id)
   }
 }
 

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -688,18 +689,42 @@ def acquire_lock(db: Session, user: CurrentUser, task_id: int) -> dict[str, Any]
         raise _held_error(db, lock)
     token = secrets.token_urlsafe(24)
     if lock is None:
-        db.add(
-            TaskEditLock(
-                task_id=task_id, user_id=user.id, lock_token=token, acquired_at=now, heartbeat_at=now, expire_at=now + timedelta(seconds=_lock_ttl())
-            )
-        )
+        # 并发首握：两个请求都查到"无锁"、都尝试 INSERT，task_id 是主键 → 后者必触发
+        # IntegrityError（2026-12-06 实测 4 并发有 3 个 500）。用 SAVEPOINT 兜住，
+        # 回滚到插入前再重新读一次锁，按"已被他人持有"处理，而不是抛 500。
+        try:
+            with db.begin_nested():
+                db.add(
+                    TaskEditLock(
+                        task_id=task_id,
+                        user_id=user.id,
+                        lock_token=token,
+                        acquired_at=now,
+                        heartbeat_at=now,
+                        expire_at=now + timedelta(seconds=_lock_ttl()),
+                    )
+                )
+                db.flush()
+        except IntegrityError:
+            # savepoint 已回滚，会话仍可用；重新读锁判断归属
+            again = db.execute(select(TaskEditLock).where(TaskEditLock.task_id == task_id)).scalars().first()
+            if again is not None and again.user_id == user.id:
+                # 同一个人并发重复获取：复用已写入的令牌，保证幂等
+                return {
+                    "lock_token": again.lock_token,
+                    "expire_at": as_iso(again.expire_at),
+                    "user_name": user.display_name,
+                }
+            if again is not None:
+                raise _held_error(db, again)
+            raise conflict(ERR_LOCK_HELD, "编辑锁正在被其他人获取，请稍后重试")
     else:  # 抢占过期锁
         lock.user_id = user.id
         lock.lock_token = token
         lock.acquired_at = now
         lock.heartbeat_at = now
         lock.expire_at = now + timedelta(seconds=_lock_ttl())
-    db.flush()
+        db.flush()
     if row.status == TASK_STATUS_DRAFT:
         row.status = TASK_STATUS_DRAFT  # 保持草稿，状态流转仍走显式接口
     return {"lock_token": token, "expire_at": as_iso(now + timedelta(seconds=_lock_ttl())), "user_name": user.display_name}
