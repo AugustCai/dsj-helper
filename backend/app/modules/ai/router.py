@@ -92,6 +92,16 @@ async def test_ai_config(
     return result
 
 
+@router.get("/system/ai-logs/stats")
+def ai_log_stats(
+    days: int = 7,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_perm("system:config")),
+):
+    """AI 调用统计（AI 配置页「近 N 天」卡片）——静态路径，必须先于其它 /system/ai-logs 规则声明。"""
+    return ai_service.ai_log_stats(db, days=days)
+
+
 @router.get("/system/ai-logs")
 def list_ai_logs(
     biz_type: str | None = None,

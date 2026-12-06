@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -23,6 +23,10 @@ from app.modules.ai.models import (
     BIZ_TASK_GENERATE,
     BIZ_TASK_POLISH,
     BIZ_TASK_SUMMARY,
+    STATUS_DEGRADED,
+    STATUS_FAILED,
+    STATUS_SKIPPED,
+    STATUS_SUCCESS,
     AiCallLog,
 )
 
@@ -477,6 +481,59 @@ async def test_config(db: Session, cfg: Any | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         ai_provider._write_log(db, biz_type="ai_test", biz_id=None, user_id=None, model=cfg.model, status="failed", error=str(exc)[:500])
         return {"ok": False, "degraded": True, "message": f"连接失败：{exc}"[:300], "model": cfg.model}
+
+
+def ai_log_stats(db: Session, *, days: int = 7) -> dict[str, Any]:
+    """AI 调用统计（AI 配置页「近 N 天」卡片）。
+
+    口径：
+    - `calls`：窗口内全部调用次数（含 degraded/skipped）
+    - `success_rate`：success / (success + failed)，**分母排除 degraded 与 skipped**——
+      降级和未启用不是"失败"，混进去会把成功率算低，误导排查
+    - `avg_latency_ms`：窗口内平均耗时（仅统计有耗时的记录）
+    - 附带按状态计数与 token 汇总，便于判断成本与降级比例
+    """
+    days = max(int(days or 7), 1)
+    since = now_utc() - timedelta(days=days)
+    base = select(AiCallLog).where(AiCallLog.created_at >= since)
+
+    total = int(db.execute(select(func.count()).select_from(base.subquery())).scalar() or 0)
+
+    status_rows = db.execute(
+        select(AiCallLog.status, func.count()).where(AiCallLog.created_at >= since).group_by(AiCallLog.status)
+    ).all()
+    by_status = {str(s): int(c) for s, c in status_rows}
+
+    success = by_status.get(STATUS_SUCCESS, 0)
+    failed = by_status.get(STATUS_FAILED, 0)
+    judged = success + failed
+    success_rate = round(success / judged, 4) if judged else None
+
+    avg_latency = db.execute(
+        select(func.avg(AiCallLog.duration_ms)).where(
+            AiCallLog.created_at >= since, AiCallLog.duration_ms > 0
+        )
+    ).scalar()
+    prompt_tokens = int(
+        db.execute(select(func.coalesce(func.sum(AiCallLog.prompt_tokens), 0)).where(AiCallLog.created_at >= since)).scalar() or 0
+    )
+    completion_tokens = int(
+        db.execute(select(func.coalesce(func.sum(AiCallLog.completion_tokens), 0)).where(AiCallLog.created_at >= since)).scalar() or 0
+    )
+
+    return {
+        "days": days,
+        "calls": total,
+        "success": success,
+        "failed": failed,
+        "degraded": by_status.get(STATUS_DEGRADED, 0),
+        "skipped": by_status.get(STATUS_SKIPPED, 0),
+        "success_rate": success_rate,
+        "avg_latency_ms": float(avg_latency) if avg_latency is not None else None,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
 
 
 def list_ai_logs(
