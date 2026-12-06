@@ -22,7 +22,7 @@ import { copyText } from '@/utils/format'
  * 避免整页白屏。用法：<PageError :error="err" @retry="load"><内容/></PageError>
  */
 const props = withDefaults(defineProps<{ error?: unknown; title?: string; text?: string }>(), {
-  error: null,
+  error: undefined,
   title: '加载失败',
   text: '',
 })

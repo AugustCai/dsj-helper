@@ -108,7 +108,7 @@ import {
   saveLayout,
   updateWidget,
 } from '@/api/board'
-import type { Board, BoardWidget, WidgetLayout, WidgetTypeMeta } from '@/api/board'
+import type { Board, BoardSummary, BoardWidget, WidgetLayout, WidgetTypeMeta } from '@/api/board'
 import { get } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 
@@ -200,7 +200,7 @@ async function loadBoard() {
   }
   try {
     const lists = await listBoards({ board_type: 'global' })
-    const items = Array.isArray(lists) ? lists : lists?.items || []
+    const items: BoardSummary[] = Array.isArray(lists) ? lists : ((lists as { items?: BoardSummary[] })?.items ?? [])
     if (!items.length) {
       // 无全局看板：尝试从模板创建
       const tpls = await listTemplates().catch(() => [] as Board[])
@@ -243,7 +243,7 @@ async function loadWidgetTypes() {
   loadingTypes.value = true
   try {
     const res = useMock.value ? null : await listWidgetTypes()
-    if (res) widgetTypes.value = Array.isArray(res) ? res : res.items || []
+    if (res) widgetTypes.value = Array.isArray(res) ? res : ((res as { items?: WidgetTypeMeta[] })?.items ?? [])
   } catch {
     widgetTypes.value = []
   } finally {
@@ -326,6 +326,7 @@ async function onEditorSubmit(draft: EditorDraft) {
       return
     }
     try {
+      if (w.id === undefined || w.id === null) throw new Error('组件缺少 id，无法保存')
       await updateWidget(board.value.id, w.id, { title: draft.title, config: draft.config })
       Object.assign(w, { title: draft.title, config: draft.config })
       ElMessage.success('已保存')

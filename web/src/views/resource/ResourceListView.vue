@@ -17,7 +17,7 @@
         placeholder="分类"
         clearable
         check-strictly
-        :props="{ label: 'name', value: 'id', children: 'children' }"
+        :props="{ label: 'name', children: 'children' }" node-key="id"
         style="width: 150px"
         @change="applyFilter"
       />
@@ -407,10 +407,10 @@ function resetFilter() {
   load()
 }
 
-function onSort({ prop, order }: { prop: string; order: 'ascending' | 'descending' | null }) {
-  sortState.sort = order ? prop : ''
+function onSort({ prop, order }: { prop: string | null; order: 'ascending' | 'descending' | null }) {
+  sortState.sort = order ? (prop ?? '') : ''
   sortState.order = order === 'ascending' ? 'asc' : order === 'descending' ? 'desc' : null
-  query.sort = order ? `${order === 'descending' ? '-' : ''}${prop}` : undefined
+  query.sort = order && prop ? `${order === 'descending' ? '-' : ''}${prop}` : undefined
   load()
 }
 

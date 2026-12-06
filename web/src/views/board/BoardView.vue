@@ -59,7 +59,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { createBoard, getBoard, listBoards, listTemplates } from '@/api/board'
-import type { Board } from '@/api/board'
+import type { Board, BoardSummary } from '@/api/board'
 import { useAuthStore } from '@/stores/auth'
 import { mockBoards, MOCK_TEMPLATES } from '@/utils/boardMock'
 
@@ -94,8 +94,9 @@ async function loadTemplates() {
   }
   try {
     const res = await listTemplates()
-    const list = Array.isArray(res) ? res : res?.items || []
-    templates.value = list.filter((t) => t.board_type !== 'project' && t.scope_type !== 'project' && t.scope_type !== 'all')
+    // 后端返回纯数组；兼容个别包装成 {items:[]} 的情况
+    const list: BoardSummary[] = Array.isArray(res) ? res : ((res as { items?: BoardSummary[] })?.items ?? [])
+    templates.value = list.filter((t: BoardSummary) => t.board_type !== 'project' && t.scope_type !== 'project' && t.scope_type !== 'all')
   } catch {
     templates.value = []
   }
@@ -116,7 +117,9 @@ async function load() {
 
   try {
     const res = await listBoards({ board_type: 'personal' })
-    const list = (Array.isArray(res) ? res : res?.items || []).filter((b) => b.board_type !== 'template')
+    // 后端返回纯数组；兼容包装成 {items:[]} 的情况
+    const raw: BoardSummary[] = Array.isArray(res) ? res : ((res as { items?: BoardSummary[] })?.items ?? [])
+    const list = raw.filter((b: BoardSummary) => b.board_type !== 'template')
     boards.value = list
     if (!list.length) {
       board.value = null

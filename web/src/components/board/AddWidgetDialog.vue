@@ -185,7 +185,7 @@ function defaultConfig(meta?: WidgetTypeMeta): Record<string, any> {
 
 function selectType(t: WidgetTypeMeta) {
   draft.widget_type = t.type
-  draft.title = t.default_title || t.name
+  draft.title = t.default_title || t.name || t.label || t.type
   draft.config = defaultConfig(t)
   previewData.value = null
   refreshPreview()

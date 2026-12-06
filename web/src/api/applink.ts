@@ -8,7 +8,8 @@ export interface AppLink {
   url: string
   open_mode: 'new_tab' | 'same_tab'
   description?: string | null
-  visible_roles: string[]
+  /** 可见角色；空/缺省表示对全部角色可见（后端默认 []） */
+  visible_roles?: string[]
   mount_points: string[]
   sort: number
   enabled: boolean

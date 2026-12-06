@@ -247,7 +247,7 @@ async function loadWidgetTypes() {
   loadingTypes.value = true
   try {
     const res = await listWidgetTypes()
-    widgetTypes.value = Array.isArray(res) ? res : res.items || []
+    widgetTypes.value = Array.isArray(res) ? res : ((res as { items?: WidgetTypeMeta[] })?.items ?? [])
   } catch {
     widgetTypes.value = []
   } finally {

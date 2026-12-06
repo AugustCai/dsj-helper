@@ -349,7 +349,7 @@
               </el-table-column>
               <el-table-column label="启用" width="80" align="center">
                 <template #default="{ row }">
-                  <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:plan'" @change="(v: boolean) => togglePlan(row, v)" />
+                  <el-switch :model-value="row.enabled" size="small" v-has-perm="'inspect:plan'" @change="(v) => togglePlan(row, Boolean(v))" />
                 </template>
               </el-table-column>
               <el-table-column label="操作" width="110" fixed="right">
@@ -1015,16 +1015,17 @@ async function loadAll() {
   }
 }
 
-function onTabChange(name: string) {
-  router.replace({ query: { ...route.query, tab: name } })
-  if (name === 'timeline') {
+function onTabChange(name: string | number) {
+  const key = String(name)
+  router.replace({ query: { ...route.query, tab: key } })
+  if (key === 'timeline') {
     loadTimeline()
     loadSeries()
     loadPartitions()
-  } else if (name === 'plans') loadPlans()
-  else if (name === 'rules') loadRule()
-  else if (name === 'alerts') loadAlerts()
-  else if (name === 'logs') loadLogs()
+  } else if (key === 'plans') loadPlans()
+  else if (key === 'rules') loadRule()
+  else if (key === 'alerts') loadAlerts()
+  else if (key === 'logs') loadLogs()
 }
 
 async function checkNow() {

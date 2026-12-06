@@ -82,7 +82,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { createBoard, getBoard, listBoards, listTemplates } from '@/api/board'
-import type { Board } from '@/api/board'
+import type { Board, BoardSummary } from '@/api/board'
 import { get } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { mockBoards, MOCK_TEMPLATES } from '@/utils/boardMock'
@@ -198,13 +198,16 @@ async function loadBoard() {
   }
   try {
     const res = await listBoards({ board_type: 'project', scope_id: projectId.value })
-    const list = (Array.isArray(res) ? res : res?.items || []).filter(
-      (b) => b.board_type !== 'template' && (!b.scope_id || Number(b.scope_id) === Number(projectId.value)),
+    // 后端返回纯数组；兼容包装成 {items:[]} 的情况
+    const raw: BoardSummary[] = Array.isArray(res) ? res : ((res as { items?: BoardSummary[] })?.items ?? [])
+    const list = raw.filter(
+      (b: BoardSummary) =>
+        b.board_type !== 'template' && (!b.scope_id || Number(b.scope_id) === Number(projectId.value)),
     )
     if (!list.length) {
       board.value = null
     } else {
-      const target = list.find((b) => b.is_default) || list[0]
+      const target = list.find((b: BoardSummary) => b.is_default) || list[0]
       const detail = await getBoard(target.id)
       board.value = { ...target, ...detail, widgets: detail?.widgets || target.widgets || [] }
     }

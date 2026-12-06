@@ -409,7 +409,7 @@ async function submit() {
     open_mode: form.open_mode,
     icon: form.icon.trim() || null,
     description: form.description.trim() || null,
-    visible_roles: form.visible_roles.length ? form.visible_roles : null,
+    visible_roles: form.visible_roles.length ? form.visible_roles : [],
     mount_points: form.mount_points.length ? form.mount_points : ['nav'],
     enabled: form.enabled,
   }

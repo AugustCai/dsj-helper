@@ -70,7 +70,7 @@
               v-has-perm="'inspect:plan'"
               :loading="toggling.has(row.id)"
               :disabled="toggling.has(row.id)"
-              @change="(v: boolean) => toggle(row, v)"
+              @change="(v) => toggle(row, Boolean(v))"
             />
           </template>
         </el-table-column>
@@ -105,7 +105,7 @@
                 size="small"
                 :loading="toggling.has(p.id)"
                 :disabled="toggling.has(p.id)"
-                @change="(v: boolean) => toggle(p, v)"
+                @change="(v) => toggle(p, Boolean(v))"
               />
               <el-link type="primary" :underline="false" @click="runNow(p)">执行</el-link>
             </div>

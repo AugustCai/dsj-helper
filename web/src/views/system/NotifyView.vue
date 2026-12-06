@@ -213,8 +213,9 @@ const channels = [
   { key: 'dingtalk', label: '钉钉', icon: Message },
   { key: 'smtp', label: '邮件 SMTP', icon: Bell },
   { key: 'inapp', label: '站内信', icon: Bell },
-]
-const active = ref<'wecom' | 'dingtalk' | 'smtp' | 'inapp' | 'rules'>('wecom')
+] as const
+type ChannelKey = typeof channels[number]['key'] | 'rules'
+const active = ref<ChannelKey>('wecom')
 
 const loading = ref(false)
 const saving = ref(false)

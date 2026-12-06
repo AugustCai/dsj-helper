@@ -43,7 +43,7 @@
           <div class="kpi-value" :style="{ color: k.color }">{{ k.value }}</div>
           <div class="kpi-sub">
             <span>{{ k.sub }}</span>
-            <el-tag v-if="k.badge" :type="k.badgeType || 'info'" size="small" effect="plain" class="kpi-badge">{{ k.badge }}</el-tag>
+            <el-tag v-if="k.badge" :type="(k.badgeType || 'info') as any" size="small" effect="plain" class="kpi-badge">{{ k.badge }}</el-tag>
           </div>
         </div>
       </template>

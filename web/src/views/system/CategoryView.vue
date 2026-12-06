@@ -120,7 +120,7 @@
             clearable
             check-strictly
             placeholder="不选则为顶级分类"
-            :props="{ label: 'name', value: 'id', children: 'children' }"
+            :props="{ label: 'name', children: 'children' }" node-key="id"
             style="width: 100%"
           />
         </el-form-item>

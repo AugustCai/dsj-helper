@@ -11,7 +11,7 @@
             placeholder="组织"
             clearable
             check-strictly
-            :props="{ label: 'name', value: 'id', children: 'children' }"
+            :props="{ label: 'name', children: 'children' }" node-key="id"
             style="width: 160px"
             @change="reloadUsers"
           />
@@ -182,7 +182,7 @@
             placeholder="选择组织"
             clearable
             check-strictly
-            :props="{ label: 'name', value: 'id', children: 'children' }"
+            :props="{ label: 'name', children: 'children' }" node-key="id"
             style="width: 100%"
           />
         </el-form-item>

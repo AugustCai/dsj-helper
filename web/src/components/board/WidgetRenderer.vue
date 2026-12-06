@@ -146,9 +146,22 @@ const PALETTE = ['#2F6BFF', '#16A34A', '#F59E0B', '#DC2626', '#7C3AED', '#0891B2
 const kpiItems = computed<KpiItem[]>(() => {
   const d = props.data
   if (!d) return []
-  if (d.items?.length) return d.items
+  if (d.items?.length) {
+    // 显式映射，避免后端 items 的可选字段与 KpiItem 宽松类型不一致
+    return d.items.map((it) => ({
+      key: it.key,
+      label: it.label,
+      value: it.value,
+      unit: it.unit,
+      delta: it.delta,
+      delta_label: it.delta_label,
+      delta_pct: it.delta_pct,
+      sparkline: it.sparkline,
+    }))
+  }
   if (d.value !== undefined) {
-    return [{ label: meta.value.label || '', value: d.value, delta: d.delta, sparkline: d.sparkline }]
+    const label = String(meta.value.label ?? '')
+    return [{ key: 'value', label, value: d.value as number | null, delta: d.delta, sparkline: d.sparkline }]
   }
   return []
 })

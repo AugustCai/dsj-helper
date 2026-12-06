@@ -12,14 +12,14 @@
       <el-divider content-position="left">基本信息</el-divider>
       <el-form-item label="数据源" prop="ds_id">
         <el-select v-model="form.ds_id" filterable placeholder="选择数据源" style="width: 100%" :disabled="isEdit">
-          <el-option v-for="d in datasources" :key="d.id" :label="`${d.name}（${d.type}）`" :value="d.id">
+          <el-option v-for="d in datasources || []" :key="d.id" :label="`${d.name}（${d.type}）`" :value="d.id">
             <div class="opt-row">
               <span>{{ d.name }}</span>
               <span class="text-3 text-12">{{ (d.type || '').toUpperCase() }} · {{ d.host || d.hostname || '' }}</span>
             </div>
           </el-option>
         </el-select>
-        <div v-if="!datasources.length" class="form-hint">
+        <div v-if="!(datasources?.length)" class="form-hint">
           还没有数据源，先到 <el-link type="primary" :underline="false" @click="$router.push('/system/datasources')">系统管理 · 数据源</el-link> 添加
         </div>
       </el-form-item>
@@ -101,7 +101,7 @@
           placeholder="选择分类"
           clearable
           check-strictly
-          :props="{ label: 'name', value: 'id', children: 'children' }"
+          :props="{ label: 'name', children: 'children' }" node-key="id"
           style="width: 100%"
         />
       </el-form-item>

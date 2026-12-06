@@ -56,7 +56,7 @@
               size="small"
               :loading="toggling.has(row.id)"
               :disabled="!canManage || toggling.has(row.id)"
-              @change="(v: boolean) => toggle(row, v)"
+              @change="(v) => toggle(row, Boolean(v))"
             />
           </template>
         </el-table-column>
@@ -255,11 +255,11 @@ const optionsPlaceholder = computed(() =>
   form.type === 'mysql' || form.type === 'doris' ? 'charset=utf8mb4&connect_timeout=10' : 'sslmode=disable&connect_timeout=10',
 )
 
-function defaultPort(type: string) {
-  return DS_TYPES.find((t) => t.value === type)?.port || 3306
+function defaultPort(type: string | number | boolean | undefined) {
+  return DS_TYPES.find((t) => t.value === String(type))?.port || 3306
 }
 
-function onTypeChange(t: string) {
+function onTypeChange(t: string | number | boolean | undefined) {
   form.port = defaultPort(t)
   if (t === 'doris') {
     form.port = 9030

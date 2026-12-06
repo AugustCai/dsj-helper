@@ -1,6 +1,6 @@
 <template>
   <span class="copy-text" :class="{ mono, block }">
-    <span class="txt" :title="text">{{ display }}</span>
+    <span class="txt" :title="display">{{ display }}</span>
     <el-icon v-if="copyable" class="cp" :class="{ ok: copied }" :title="copied ? '已复制' : '复制'" @click.stop="doCopy">
       <Select v-if="copied" />
       <CopyDocument v-else />
