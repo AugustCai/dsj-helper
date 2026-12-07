@@ -317,7 +317,15 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 ./install.sh
 ```
 
-- 容器：`dsj-api`（8000，启动时自动 `alembic upgrade head`）/ `dsj-worker`（巡检调度、采集、预警评估、清理）/ `dsj-web`（Nginx:80，前端 + `/api` 反代）
+- 容器：`dsj-api`（8000，启动时自动 `alembic upgrade head` → `python -m app.cli seed` → 起服务）/ `dsj-worker`（巡检调度、采集、预警评估、清理）/ `dsj-web`（Nginx:80，前端 + `/api` 反代）
+- **启动命令（必须保持）**：`compose.yaml` 里 api 的 command 是
+  `alembic -c migrations/alembic.ini upgrade head && python -m app.cli seed && uvicorn app.main:app ...`。
+  **少了 `seed` 这一步，`sys_permission` / `sys_role` / `sys_role_permission` 会全空**（只剩表结构）：
+  权限矩阵里勾选保存报"未知权限点"422、所有非管理员没有任何权限、可能连管理员都进不去。
+  **只执行 alembic 迁移 ≠ 数据就绪**——迁移只建表，内置数据（权限点/内置角色/角色权限矩阵/管理员/模板/节假日）全部来自 `seed`。
+  `seed` 幂等且**只增不删**，重复启动 / 升级重跑都安全，不会覆盖页面上手工调过的授权。改启动命令时必须同步本条。
+- **升级后必核**：`docker compose -f deploy/compose.yaml exec -T api python -c "...count sys_permission/sys_role..."` 依次为 **34 / 3 / 76**；
+  若是低版本（无自动 seed）升级上来的空库，手工补一次 `docker compose exec -T api python -m app.cli seed`（可重跑）。
 - 外部依赖：**已有 MySQL 8.0/8.4**（DBA 预建库 `dsj_helper` 与账号）；Redis 可选（不配置自动降级）
 - 附件：默认本地卷 `./data/files`（`STORAGE_BACKEND=local`），如需对象存储改 `STORAGE_BACKEND=minio`
 - 接口文档：`http://<IP>/api/docs`（ReDoc/OpenAPI：`/api/openapi.json`）

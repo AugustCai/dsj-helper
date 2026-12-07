@@ -2,7 +2,7 @@
 #
 # 组成（只含系统自身，MySQL / Redis 复用部署机已有实例）：
 #   dsj-web     前端 + Nginx（对外 80）
-#   dsj-api     后端 API（启动时自动执行数据库迁移）
+#   dsj-api     后端 API（启动时自动执行数据库迁移 + 内置数据种子）
 #   dsj-worker  后台任务（巡检调度 / 采集 / 预警评估 / 数据清理）
 #
 # 用法：
@@ -33,7 +33,9 @@ services:
       - |
         echo "开始数据库迁移..." &&
         alembic -c migrations/alembic.ini upgrade head &&
-        echo "迁移完成，启动 API..." &&
+        echo "迁移完成，初始化内置数据（权限点/角色/管理员/模板，幂等，可安全重跑）..." &&
+        python -m app.cli seed &&
+        echo "初始化完成，启动 API..." &&
         uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
     env_file:
       - .env

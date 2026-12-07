@@ -151,6 +151,12 @@ vi .env          # 必改：DB_HOST/DB_USER/DB_PASSWORD、APP_BASE_URL、HTTP_PO
 
 安装完成后访问 \`http://<服务器IP>\`，用 install.sh 输出的管理员账号登录。
 
+> **启动时自动做了什么**：\`dsj-api\` 容器的启动命令依次执行
+> \`alembic upgrade head\`（建表 / 升级表结构）→ \`python -m app.cli seed\`（写入内置数据：
+> 34 个权限点、admin/leader/operator 三个内置角色及其权限矩阵、管理员账号、任务/规则/看板模板、日历节假日）
+> → 启动 API。种子是**幂等只增不删**的，重复启动、升级重跑都不会覆盖页面上手工调过的授权。
+> 因此**不需要**再手工执行 init-db / seed。
+
 ## 四、常用运维命令
 
 \`\`\`bash
@@ -160,6 +166,22 @@ docker compose down               # 停止
 docker compose restart api        # 重启后端
 ./backup.sh                       # 备份附件与密钥配置
 ./upgrade.sh 1.0.1                # 升级（需先 docker load 新版本镜像）
+\`\`\`
+
+### 手工补种内置数据（一般用不到）
+
+正常情况下容器启动即自动种子；只有**升级前版本遗留的空库**（\`sys_permission\` / \`sys_role\` 为空、
+权限矩阵里勾选保存报"未知权限点"）需要手工补一次。命令幂等，可安全重跑：
+
+\`\`\`bash
+# 补齐权限点 / 内置角色 / 角色权限矩阵 / 模板（不覆盖手工调整）
+docker compose -f compose.yaml exec -T api python -m app.cli seed
+
+# 如果连管理员账号都没有（无法登录）
+docker compose -f compose.yaml exec -T api python -m app.cli create-admin --username admin --password '<强密码>'
+
+# 核对结果（依次应为 34 / 3 / 76 / 1）
+docker compose -f compose.yaml exec -T api python -c "from app.db.session import SessionLocal; from sqlalchemy import text; db=SessionLocal(); [print(t, db.execute(text('select count(*) from ' + t)).scalar()) for t in ('sys_permission','sys_role','sys_role_permission','sys_user')]"
 \`\`\`
 
 ## 五、注意事项
