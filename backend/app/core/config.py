@@ -74,11 +74,13 @@ class Settings(BaseSettings):
 
     # ---- AI（OpenAI 兼容）----
     AI_ENABLED: bool = False
+    AI_PROVIDER: str = "openai"  # openai / deepseek / azure / ollama（决定鉴权头与 URL 细节）
     AI_BASE_URL: str = "https://api.openai.com/v1"
     AI_API_KEY: str = ""
     AI_MODEL: str = "gpt-4o-mini"
     AI_TIMEOUT_SEC: int = 60
-    AI_MAX_TOKENS: int = 4000
+    AI_MAX_TOKENS: int = 4000  # 最大输出长度，上限 256M（AI 配置页支持 K/M 输入）
+    AI_TEMPERATURE: float = 0.3  # 0~2；AI 配置页保存的值优先于此默认
 
     # ---- 通知 ----
     NOTIFY_WECOM_WEBHOOK: str = ""

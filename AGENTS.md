@@ -135,6 +135,10 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_alert_batch.py`（23）批次合并只通知一次、P1 单独升级、四层通知链下探、试运行静默
 - `test_importer_async.py`（32）异步导入生命周期、413/429、逐行解析回归
 - **`test_ops_api_sweep.py`（8）新模块接口巡检**：日历/请假/值班/通讯录/导入/告警事件/试运行，含静态路由不被 `{id}` 抢占、**管理员请假免审生效 + 已通过单再审核返回 409**、排班生效
+- **`test_ai_config_logs.py`（14）AI 配置与调用日志**：温度 0 值落库、旧 provider 值归一、请求体里的温度/max_tokens、Azure/Ollama 的 URL 与鉴权、256M 上限、`call_ai` 写入 prompt/response/token/温度/用户名、失败时记录链路错误、列表与场景字典
+
+> **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
+> `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
 
 > 前后端联调前先跑 `TEST_DB_NAME=dsj_t_it python3 -m pytest tests/test_api_sweep.py tests/test_ops_api_sweep.py -q`，能覆盖"前端调用了但后端没有 / 后端 500 / 表漏建"这类问题。
 新增测试请按模块前缀命名，禁止改他人已有断言。
@@ -200,7 +204,7 @@ dsj-helper/
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日） |
 | `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_template` | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`）, `/shares/{id}`, `/task-templates`, `/public/shares/*` |
-| `ai` | `ai_call_log` | `/system/ai-config`, `/system/ai-logs`, `/tasks/{id}/ai/*` |
+| `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` | `/reports*` |
 | `dashboard` | `board/board_widget` | `/boards*`, `/home/*` |
@@ -263,6 +267,11 @@ dsj-helper/
 5. **任务协作 = 一人编辑多人查看**：`task_edit_lock`（心跳 30s、TTL 90s、可请求移交）；**每次保存（自动保存与手动）都写 `task_edit_log`**（操作人/时间/±行数/摘要/unified diff），并同步审计摘要。
 6. **分享免登录但受限**：token 只存 sha256；默认 7 天、脱敏、水印、禁下载；可口令、可撤销；`/api/v1/public/shares/*` 不返回任何内部数据源地址。
 7. **AI 必须可降级**：`AI_ENABLED=false` 或接口失败时，用 Jinja2 模板 + 事实字段生成初稿（`degraded=true`），不得阻塞业务。
+   - **Provider 字段口径**：`ai.config.provider` 取值 `openai / deepseek / azure / ollama`，只影响 URL 与鉴权头，协议一律 OpenAI 兼容；旧值 `openai_compat` / `custom_http` 由 `provider.normalize_provider()` 自动归一为 `openai`（前端下拉以后端 `provider_options` 为准，不要另写一套码值）。
+   - **温度只有一处口径**：`ai.config.temperature`（0~2）。业务调用 `call_ai(..., temperature=None)` 一律沿用配置值，**禁止在 service/识别代码里写死 0.1/0.3**；只有确实需要固定低温度的场景才显式传值。
+   - **最大输出长度**：`ai.config.max_tokens`，上限 **256M tokens**（`provider.MAX_MAX_TOKENS`），AI 配置页支持 `32K` / `1M` 输入（1024 进制，`AiView.vue` 的 `parseTokensInput`）。
+   - **保存后必须清熔断**：`PUT /system/ai-config` 改动 enabled/base_url/api_key 后调用 `clear_caches()`，否则改了配置仍按旧的熔断状态降级。
+   - **调用审计**：`ai_call_log` 记 prompt（剥内联图片 base64、截断 2 万字符）/response（截断 1.2 万）/duration_ms/temperature/max_tokens/user_name；token 优先取响应 `usage`，缺失时按字符估算并置 `tokens_estimated`。列表接口只返回 `*_preview`，全文走 `GET /system/ai-logs/{id}`。
 8. **外部系统只做跳转**：`app_link.url` 是管理员配置的固定地址，仅允许 http/https，**不做任何参数替换、不内嵌 iframe**。
 9. **不使用 HTTPS**：Nginx 只监听 80；页面资源全部本地化（禁止引外部 CDN）。
 10. **图片识别建任务**：`POST /tasks/recognize-image`（图片→结构化信息，不落库）→ 前端表单可人工修正 → `POST /tasks/from-image` 落库。识别走 OpenAI 兼容 Vision（`profiles.image_recognize` 可单独指定模型）；**AI 不可用时返回空表单并提示手工填写，绝不编造聊天内容**；`ai_polish` 失败降级为 `build_task_content` 模板渲染；原图挂到任务并在正文追加「问题反馈截图」。
@@ -345,7 +354,8 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 | `STORAGE_BACKEND` | `local`（默认，数据卷 `./data/files`）或 `minio`（已有 MinIO 时） |
 | `SECRET_KEY` / `MASTER_KEY` | JWT 签名 / 凭据加密主密钥（生产必须替换并备份） |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | 登录有效期（默认 10080 分钟 = 7 天 / 7 天）；前端不续期，到期即需重登 |
-| `AI_ENABLED/AI_BASE_URL/AI_API_KEY/AI_MODEL` | OpenAI 兼容接口（图片识别需 **支持 vision 的模型**，可在 AI 配置页 `profiles.image_recognize` 单独指定） |
+| `AI_ENABLED/AI_PROVIDER/AI_BASE_URL/AI_API_KEY/AI_MODEL` | OpenAI 兼容接口；`AI_PROVIDER` 取 `openai/deepseek/azure/ollama`（只影响 URL 与鉴权头）；图片识别需 **支持 vision 的模型**，可在 AI 配置页 `profiles.image_recognize` 单独指定 |
+| `AI_MAX_TOKENS` / `AI_TEMPERATURE` | 最大输出长度默认值（上限 256M）/ 温度默认值（0~2）；**页面保存的值优先**，env 只是兜底 |
 | `COLLECTOR_*` / `RETENTION_*` / `SCHEDULER_TICK_SECONDS` | 采集并发与超时、数据保留、调度周期 |
 | `MAX_IMAGE_BYTES` / `MAX_IMPORT_BYTES` / `IMPORT_CONCURRENCY` | 图片上限（默认 20MB）/ 导入上限（默认 500MB）/ 导入并发（必须为 1） |
 

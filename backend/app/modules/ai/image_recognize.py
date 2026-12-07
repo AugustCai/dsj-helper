@@ -186,7 +186,8 @@ async def recognize(
         user_id=user_id,
         messages=messages,
         json_schema={"type": "object"},
-        temperature=0.1,
+        # 温度跟随「AI 配置」页（识别类场景由管理员自己调低），不再写死 0.1
+        temperature=None,
         max_tokens=2000,
         profile="image_recognize",
         fallback=lambda: json.dumps({"info": empty_info}, ensure_ascii=False),

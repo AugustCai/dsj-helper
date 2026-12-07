@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
@@ -19,6 +19,7 @@ from app.core.pagination import PageParams, apply_sort, make_page
 from app.core.timeutil import as_iso, now_utc
 from app.modules.ai import provider as ai_provider
 from app.modules.ai.models import (
+    BIZ_CHAT,
     BIZ_REPORT,
     BIZ_TASK_GENERATE,
     BIZ_TASK_POLISH,
@@ -303,7 +304,8 @@ async def generate_task_draft(
         biz_id=getattr(task, "id", None),
         user_id=user_id,
         messages=messages,
-        temperature=0.3,
+        # 温度不写死：跟随「AI 配置」页保存的值（配置页改了立即生效）
+        temperature=None,
         profile="task_generate",
         fallback=lambda: json.dumps(
             {"title": getattr(task, "title", ""), "priority": getattr(task, "priority", "P2"), "summary": "", "content_md": fallback_md, "suggested_steps": []},
@@ -365,7 +367,7 @@ async def polish_content(
         biz_id=getattr(task, "id", None),
         user_id=user_id,
         messages=messages,
-        temperature=0.4,
+        temperature=None,
         profile="task_generate",
         fallback=lambda: original,
     )
@@ -402,7 +404,7 @@ async def summarize_task(
         biz_id=getattr(task, "id", None),
         user_id=user_id,
         messages=messages,
-        temperature=0.2,
+        temperature=None,
         max_tokens=400,
         profile="summary",
         fallback=lambda: rule_summary,
@@ -440,7 +442,7 @@ async def write_report_narrative(
         biz_id=report_id,
         user_id=user_id,
         messages=messages,
-        temperature=0.4,
+        temperature=None,
         profile="report",
         fallback=lambda: "",
     )
@@ -460,27 +462,120 @@ def _strip_code_fence(text: str) -> str:
 
 
 # ====================================================================== 配置 / 日志
-async def test_config(db: Session, cfg: Any | None = None) -> dict[str, Any]:
-    """连通性测试（`POST /system/ai-config/test`）。"""
+# 场景字典：调用日志「场景」列的码值 → 中文（后端唯一口径，前端不再硬编码）
+SCENE_LABELS: dict[str, str] = {
+    BIZ_TASK_GENERATE: "任务生成",
+    BIZ_TASK_POLISH: "任务润色",
+    BIZ_TASK_SUMMARY: "任务摘要",
+    "image_recognize": "图片识别",
+    "image_task_generate": "图片建任务",
+    BIZ_REPORT: "报告叙述",
+    BIZ_CHAT: "对话",
+    "ai_test": "连通测试",
+}
+STATUS_LABELS: dict[str, str] = {
+    STATUS_SUCCESS: "成功",
+    STATUS_FAILED: "失败",
+    STATUS_DEGRADED: "已降级",
+    STATUS_SKIPPED: "未调用",
+}
+
+
+def scene_label(code: str | None) -> str:
+    if not code:
+        return "-"
+    return SCENE_LABELS.get(code, code)
+
+
+async def test_config(
+    db: Session,
+    cfg: Any | None = None,
+    *,
+    prompt: str | None = None,
+    user_id: int | None = None,
+) -> dict[str, Any]:
+    """连通性测试（`POST /system/ai-config/test`）。
+
+    - 用表单里当前填的温度/最大输出长度试，并**记录 token 用量与耗时**（前端展示 延迟/tokens）；
+    - 结果字段同时给 `ok`、`latency_ms`、`reply`、`tokens`，前端不必再猜字段名。
+    """
+    import time
+
     cfg = cfg or ai_provider.load_config(db)
-    if not cfg.base_url:
+    if not (cfg.base_url or "").strip() and not ai_provider.DEFAULT_PROVIDER_BASE_URL.get(ai_provider.normalize_provider(cfg.provider)):
         return {"ok": False, "degraded": True, "message": "未配置 base_url", "model": cfg.model}
+    if not cfg.api_key and ai_provider.normalize_provider(cfg.provider) != ai_provider.PROVIDER_OLLAMA:
+        return {"ok": False, "degraded": True, "message": "未配置 API Key", "model": cfg.model}
     provider = ai_provider.get_provider(cfg)
-    started = now_utc()
+    started = time.perf_counter()
+    messages = [{"role": "user", "content": (prompt or "").strip() or "请只回复 ok"}]
     try:
-        content = await provider.chat(  # type: ignore[attr-defined]
-            [{"role": "user", "content": "请只回复 ok"}],
-            temperature=0.0,
-            max_tokens=16,
+        content, usage = await provider.complete(  # type: ignore[attr-defined]
+            messages,
+            temperature=cfg.temperature,
+            max_tokens=min(cfg.max_tokens, 4096),
         )
-        duration = int((now_utc() - started).total_seconds() * 1000)
-        ai_provider._write_log(
-            db, biz_type="ai_test", biz_id=None, user_id=None, model=cfg.model, status="success", duration_ms=duration
+        duration = int((time.perf_counter() - started) * 1000)
+        prompt_tokens, completion_tokens = usage
+        ai_provider._write_log(  # noqa: SLF001
+            db,
+            biz_type="ai_test",
+            biz_id=None,
+            user_id=user_id,
+            user_name=ai_provider._user_name(db, user_id),  # noqa: SLF001
+            model=cfg.model,
+            provider=cfg.provider,
+            temperature=cfg.temperature,
+            max_tokens=min(cfg.max_tokens, 4096),
+            prompt=ai_provider.render_log_prompt(messages),
+            response=content,
+            status="success",
+            duration_ms=duration,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_estimated=not (prompt_tokens or completion_tokens),
         )
-        return {"ok": True, "degraded": False, "message": (content or "ok").strip()[:200], "model": cfg.model, "duration_ms": duration}
+        return {
+            "ok": True,
+            "success": True,
+            "degraded": False,
+            "message": (content or "ok").strip()[:200],
+            "reply": (content or "").strip()[:2000],
+            "model": cfg.model,
+            "provider": ai_provider.normalize_provider(cfg.provider),
+            "temperature": cfg.temperature,
+            "max_tokens": min(cfg.max_tokens, 4096),
+            "latency_ms": duration,
+            "duration_ms": duration,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
     except Exception as exc:  # noqa: BLE001
-        ai_provider._write_log(db, biz_type="ai_test", biz_id=None, user_id=None, model=cfg.model, status="failed", error=str(exc)[:500])
-        return {"ok": False, "degraded": True, "message": f"连接失败：{exc}"[:300], "model": cfg.model}
+        duration = int((time.perf_counter() - started) * 1000)
+        ai_provider._write_log(  # noqa: SLF001
+            db,
+            biz_type="ai_test",
+            biz_id=None,
+            user_id=user_id,
+            user_name=ai_provider._user_name(db, user_id),  # noqa: SLF001
+            model=cfg.model,
+            provider=cfg.provider,
+            temperature=cfg.temperature,
+            max_tokens=min(cfg.max_tokens, 4096),
+            prompt=ai_provider.render_log_prompt(messages),
+            status="failed",
+            error=str(exc)[:500],
+            duration_ms=duration,
+        )
+        return {
+            "ok": False,
+            "success": False,
+            "degraded": True,
+            "message": f"连接失败：{exc}"[:300],
+            "model": cfg.model,
+            "provider": ai_provider.normalize_provider(cfg.provider),
+            "latency_ms": duration,
+        }
 
 
 def ai_log_stats(db: Session, *, days: int = 7) -> dict[str, Any]:
@@ -542,33 +637,135 @@ def list_ai_logs(
     params: PageParams,
     biz_type: str | None = None,
     status: str | None = None,
+    keyword: str | None = None,
 ) -> dict[str, Any]:
     stmt = select(AiCallLog)
     if biz_type:
         stmt = stmt.where(AiCallLog.biz_type == biz_type)
     if status:
         stmt = stmt.where(AiCallLog.status == status)
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        # 关键字只搜短字段：模型名 / 用户 / 错误摘要（prompt/response 是 Text，模糊匹配很慢）
+        stmt = stmt.where(
+            or_(AiCallLog.model.like(like), AiCallLog.user_name.like(like), AiCallLog.error.like(like))
+        )
     total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
     stmt = apply_sort(stmt, AiCallLog, params.sort, allowed={"id", "created_at", "duration_ms"})
     rows = db.execute(stmt.offset(params.offset).limit(params.limit)).scalars().all()
-    return make_page([serialize_log(r) for r in rows], total, params)
+    return make_page([serialize_log(r, detail=False) for r in rows], total, params)
 
 
-def serialize_log(row: AiCallLog) -> dict[str, Any]:
-    return {
+def _clip_text(text: str | None, limit: int) -> tuple[str | None, bool]:
+    if text is None:
+        return None, False
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def serialize_log(row: AiCallLog, *, detail: bool = True) -> dict[str, Any]:
+    """调用日志序列化。
+
+    - `scene` 同时给出码值与中文 `scene_label`（前端不再硬编码映射）；
+    - 列表（`detail=False`）只给提示词/响应摘要，详情接口给全文；
+    - `total_tokens` 一次性算好，前端不用自己加。
+    """
+    prompt_tokens = int(row.prompt_tokens or 0)
+    completion_tokens = int(row.completion_tokens or 0)
+    out: dict[str, Any] = {
         "id": row.id,
+        "scene": row.biz_type,
+        "scene_label": scene_label(row.biz_type),
         "biz_type": row.biz_type,
         "biz_id": row.biz_id,
         "provider": row.provider,
         "model": row.model,
-        "prompt_tokens": row.prompt_tokens,
-        "completion_tokens": row.completion_tokens,
+        "temperature": getattr(row, "temperature", None),
+        "max_tokens": getattr(row, "max_tokens", None),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "tokens_estimated": bool(getattr(row, "tokens_estimated", False)),
         "status": row.status,
+        "status_label": STATUS_LABELS.get(row.status, row.status),
         "error": row.error,
         "duration_ms": row.duration_ms,
+        "latency_ms": row.duration_ms,
         "user_id": row.user_id,
+        "user_name": getattr(row, "user_name", None),
         "created_at": as_iso(row.created_at),
     }
+    prompt = getattr(row, "prompt", None)
+    response = getattr(row, "response", None)
+    if detail:
+        out["prompt"] = prompt
+        out["response"] = response
+        out["prompt_truncated"] = False
+        out["response_truncated"] = False
+    else:
+        head, cut = _clip_text(prompt, 120)
+        out["prompt_preview"] = head
+        out["prompt_truncated"] = cut
+        resp_head, resp_cut = _clip_text(response, 120)
+        out["response_preview"] = resp_head
+        out["response_truncated"] = resp_cut
+    return out
+
+
+def get_ai_log(db: Session, log_id: int) -> dict[str, Any]:
+    from app.core.errors import not_found
+
+    row = db.get(AiCallLog, log_id)
+    if row is None:
+        raise not_found("调用记录不存在")
+    return serialize_log(row, detail=True)
+
+
+def scene_options(db: Session) -> list[dict[str, Any]]:
+    """场景筛选字典：内置场景 + 库里实际出现过的场景（带次数）。"""
+    rows = db.execute(select(AiCallLog.biz_type, func.count()).group_by(AiCallLog.biz_type)).all()
+    counts = {str(code): int(n) for code, n in rows}
+    codes = list(SCENE_LABELS.keys()) + sorted(set(counts) - set(SCENE_LABELS))
+    return [
+        {"value": code, "label": scene_label(code), "count": counts.get(code, 0)}
+        for code in codes
+        if code in counts or code in SCENE_LABELS
+    ]
+
+
+def backfill_tokens_estimate(db: Session, *, limit: int = 5000) -> int:
+    """把历史「token 为 0」的失败/降级记录补一个估算值（网关未返回 usage 时）。
+
+    仅在明确无 usage 时估算（约 1 token ≈ 2 个中文字符 / 3.5 个英文字符），并置 `tokens_estimated=1`，
+    前端据此显示「估算」。返回处理条数。
+    """
+    stmt = (
+        select(AiCallLog)
+        .where(AiCallLog.prompt_tokens == 0, AiCallLog.prompt.is_not(None))
+        .order_by(AiCallLog.id.desc())
+        .limit(limit)
+    )
+    rows = db.execute(stmt).scalars().all()
+    for row in rows:
+        prompt = getattr(row, "prompt", None) or ""
+        response = getattr(row, "response", None) or ""
+        if not row.prompt_tokens:
+            row.prompt_tokens = estimate_tokens(prompt)
+        if not row.completion_tokens and response:
+            row.completion_tokens = estimate_tokens(response)
+        row.tokens_estimated = True
+    db.flush()
+    return len(rows)
+
+
+def estimate_tokens(text: str) -> int:
+    """粗略 token 估算（无 usage 时的兜底显示）：中文按 1 字 ≈ 0.6 token，英文按 4 字符 ≈ 1 token。"""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    other_chars = len(text) - ascii_chars
+    return max(1, int(ascii_chars / 4 + other_chars * 0.6))
 
 
 def ai_stats(db: Session) -> dict[str, Any]:
@@ -597,6 +794,8 @@ __all__ = [
     "BIZ_TASK_POLISH",
     "BIZ_TASK_SUMMARY",
     "BIZ_REPORT",
+    "SCENE_LABELS",
+    "scene_label",
     "build_facts",
     "build_variables",
     "generate_task_draft",
@@ -606,6 +805,9 @@ __all__ = [
     "test_config",
     "list_ai_logs",
     "serialize_log",
+    "get_ai_log",
+    "scene_options",
+    "estimate_tokens",
     "ai_stats",
 ]
 
@@ -653,7 +855,7 @@ async def generate_task_from_image(
         user_id=user_id,
         messages=messages,
         json_schema={"type": "object"},
-        temperature=0.2,
+        temperature=None,
         profile="task_generate",
         fallback=lambda: json.dumps({"title": title, "content_md": fallback_md}, ensure_ascii=False),
     )
