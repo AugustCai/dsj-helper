@@ -15,7 +15,9 @@ RUN rm -f /etc/nginx/conf.d/default.conf
 # 大文件上传缓冲目录：nginx.conf 的 client_body_temp_path 指向这里，必须由镜像创建
 RUN mkdir -p /var/lib/nginx/body \
     && chown -R nginx:nginx /var/lib/nginx
-COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+# 镜像内使用 nginx.docker.conf：与 nginx.conf 同规则，但 /api 反代改为运行期解析（Docker DNS），
+# 让构建期的 `nginx -t` 不因 "host not found in upstream api" 失败；离线包内仍分发 nginx.conf。
+COPY deploy/nginx.docker.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 # 构建信息（页面内容不变，仅记录本镜像对应哪份代码）
 ARG BUILD_INFO=unknown
