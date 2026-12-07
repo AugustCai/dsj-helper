@@ -363,6 +363,7 @@
 
         <div class="drawer-actions">
           <el-button v-if="canAck(current)" :loading="ackingId === current.id" @click="ack(current)">认领</el-button>
+          <el-button v-if="canUnack(current)" :loading="ackingId === current.id" @click="unack(current)">撤销认领</el-button>
           <el-button v-if="current.status !== 'silenced'" @click="silence(current)">静默</el-button>
           <el-button v-if="!isClosed(current)" @click="resolve(current)">关闭</el-button>
           <el-button v-if="current.task_id" @click="goTask(current.task_id)">查看关联任务</el-button>
@@ -957,8 +958,32 @@ function fmtNum(v: number | null | undefined) {
 function canAck(row: any) {
   return ['open', 'acknowledged'].includes(row.status) && auth.has('alert:ack')
 }
+function canUnack(row: any) {
+  return row.status === 'acknowledged' && auth.has('alert:ack')
+}
 function isClosed(row: any) {
   return ['resolved', 'closed'].includes(row.status)
+}
+
+async function unack(row: any) {
+  const go = await ElMessageBox.confirm('撤销后预警回到「待处理」，处理人清空，确定撤销认领？', '撤销认领', {
+    type: 'warning',
+    confirmButtonText: '撤销认领',
+    cancelButtonText: '取消',
+  }).catch(() => null)
+  if (!go) return
+  ackingId.value = row.id
+  try {
+    await post(`/alerts/${row.id}/unack`)
+    ElMessage.success('已撤销认领')
+    row.status = 'open'
+    await loadAll()
+    if (drawer.value && current.value?.id === row.id) await openDrawer(row)
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    ackingId.value = null
+  }
 }
 
 async function ack(row: any) {

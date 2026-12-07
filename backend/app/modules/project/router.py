@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy.orm import Session
 
+from app.core.errors import validation_error
 from app.core.pagination import make_page, parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_perm
 from app.db.session import get_db
@@ -168,10 +169,23 @@ def add_project_resources(
 @router.delete("/projects/{project_id}/resources")
 def remove_project_resources(
     project_id: int,
-    data: ResourceIdsIn,
+    data: ResourceIdsIn | None = Body(default=None),
+    resource_ids: str | None = Query(
+        default=None,
+        description="CSV 形式的资源 id（如 12,13）；DELETE 不便带 body 时使用，优先取 body",
+    ),
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(require_perm("project:write")),
 ) -> dict[str, Any]:
-    result = service.remove_resources(db, project_id, data.resource_ids, user)
+    """移出专项资源。支持 JSON body `{"resource_ids":[...]}` 或查询参数 `?resource_ids=1,2`。"""
+    ids: list[int] = list(data.resource_ids) if data is not None else []
+    if not ids and resource_ids:
+        try:
+            ids = [int(x) for x in str(resource_ids).replace(" ", "").split(",") if x]
+        except ValueError as exc:
+            raise validation_error("resource_ids 必须是逗号分隔的整数") from exc
+    if not ids:
+        raise validation_error("resource_ids 不能为空")
+    result = service.remove_resources(db, project_id, ids, user)
     db.commit()
     return result

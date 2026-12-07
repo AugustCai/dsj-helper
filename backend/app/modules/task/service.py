@@ -1407,6 +1407,25 @@ def add_comment(db: Session, user: CurrentUser, task_id: int, content: str, pare
     }
 
 
+def delete_comment(db: Session, user: CurrentUser, task_id: int, comment_id: int) -> dict[str, Any]:
+    """删除评论（前端「评论」页签的删除按钮）。
+
+    口径：评论作者本人可删；任务管理员 / 主责人 / 创建人可删（协同治理）。
+    """
+    row = get_task_or_404(db, task_id, user)
+    comment = db.get(TaskComment, comment_id)
+    if comment is None or comment.task_id != task_id:
+        raise not_found("评论")
+    may_manage = user.is_admin or row.owner_id == user.id or row.created_by == user.id
+    if comment.user_id != user.id and not may_manage:
+        raise forbidden("只能删除自己的评论")
+    db.delete(comment)
+    db.flush()
+    add_activity(db, row.id, user.id, ACT_COMMENT, {"deleted_comment_id": comment_id})
+    db.flush()
+    return {"ok": True, "id": comment_id}
+
+
 def _parse_mentions(db: Session, content: str) -> set[int]:
     """解析 `@张三 李四` 形式的提及（按显示名匹配）。"""
     import re

@@ -83,6 +83,14 @@ def default_session() -> Session:
     return SessionLocal()
 
 
+def default_read_session() -> Session:
+    """**没有调用方会话时**可用的只读会话：直接使用 `SessionLocal`。
+
+    （生产 worker / 无 db 上下文的流程都走这里；排队/缓存未命中时用它查询。）
+    """
+    return default_session()
+
+
 def _with_db(db: Session | None):
     """`db` 为空时临时开一个默认会话；返回 `(session, owned)`，`owned=True` 表示用完要关。"""
     if db is not None:
@@ -118,6 +126,12 @@ def _check_period(period: str | None, field: str) -> str:
     return value
 
 
+def _same_day(a: date, b: date) -> bool:
+    """比较两个"日期"是否同一天：按 `(年, 月, 日)` 比较，避免 date 子类/代理对象（如 freezegun 的 FakeDate）
+    因为内部持有 datetime 而与 `==` 不相等。"""
+    return (a.year, a.month, a.day) == (b.year, b.month, b.day)
+
+
 def period_on(leave: models.OpsLeaveRequest, day: date) -> str | None:
     """某天该请假单的粒度：首日取 `start_period`、末日取 `end_period`，**中间日期一律 full**。
 
@@ -126,11 +140,11 @@ def period_on(leave: models.OpsLeaveRequest, day: date) -> str | None:
     """
     if not (leave.start_date <= day <= leave.end_date):
         return None
-    if leave.start_date == leave.end_date:
+    if _same_day(leave.start_date, leave.end_date):
         return leave.start_period or models.PERIOD_FULL
-    if day == leave.start_date:
+    if _same_day(day, leave.start_date):
         return leave.start_period or models.PERIOD_FULL
-    if day == leave.end_date:
+    if _same_day(day, leave.end_date):
         return leave.end_period or models.PERIOD_FULL
     return models.PERIOD_FULL
 
@@ -429,11 +443,11 @@ class _ProbeRange:
     def period_on(self, day: date) -> str | None:
         if not (self.start_date <= day <= self.end_date):
             return None
-        if self.start_date == self.end_date:
+        if _same_day(self.start_date, self.end_date):
             return self.start_period or models.PERIOD_FULL
-        if day == self.start_date:
+        if _same_day(day, self.start_date):
             return self.start_period or models.PERIOD_FULL
-        if day == self.end_date:
+        if _same_day(day, self.end_date):
             return self.end_period or models.PERIOD_FULL
         return models.PERIOD_FULL
 
@@ -507,6 +521,9 @@ def daily_leave_periods(db: Session | None, day: date | None = None) -> dict[int
     """某天**休假中**的用户 → 粒度（am/pm/full）。带缓存（TTL 5 分钟）。
 
     `db` 可为 None（缓存命中时根本不需要库；未命中时用默认会话查）。
+
+    **缓存未命中时有 db 就复用调用方会话**（先把调用方未 flush 的行 flush 进事务）：否则读不到
+    调用方`autoflush=False` 下刚添加的请假行，同一进程内会得到两份不同的事实。
     """
     d = day or today_local()
     key = _day_key(d)
@@ -517,12 +534,7 @@ def daily_leave_periods(db: Session | None, day: date | None = None) -> dict[int
         cached = cache.get_json(key)
         if isinstance(cached, dict):
             return {int(k): str(v) for k, v in cached.items()}
-        session, owned = _with_db(db)
-        try:
-            spans = calendar_service.leaves_on(session, d, statuses=ACTIVE_STATUSES)
-        finally:
-            if owned:
-                session.close()
+        spans = _load_day_spans(db, d)
         result: dict[int, str] = {}
         for span in spans:
             # 同一天多条时取"覆盖更多时间"的那条（full 优先），避免 am+pm 拆单误判为仍在休假
@@ -533,6 +545,32 @@ def daily_leave_periods(db: Session | None, day: date | None = None) -> dict[int
         return result
 
 
+def _bound_session(db: Any) -> Session | None:
+    """把调用方传入的 `db` 归一成可用的只读会话：不是会话对象（如误传 `get_db` 生成器函数）→ `None`。"""
+    if db is None or not all(hasattr(db, attr) for attr in ("new", "dirty", "execute")):
+        return None
+    return db
+
+
+def _load_day_spans(db: Any, d: date) -> list[Any]:
+    """加载某天休假片段：有可用会话就复用（先 flush 调用方的待写对象），否则另开只读会话。"""
+    session = _bound_session(db)
+    owned = session is None
+    if session is None:
+        session = default_session()
+    else:
+        try:
+            if session.new or session.dirty:
+                session.flush()
+        except Exception as exc:  # noqa: BLE001 - 别人的脏数据不能拖垮休假判定
+            logger.warning("daily_leave_periods: flush 调用方会话失败：%s", type(exc).__name__)
+    try:
+        return calendar_service.leaves_on(session, d, statuses=ACTIVE_STATUSES)
+    finally:
+        if owned:
+            session.close()
+
+
 # ================================================================== 公共判定：是否休假中
 def is_on_leave(user_id: int, at: datetime | None = None, db: Session | None = None) -> bool:
     """**某人某刻是否休假中**（半天精度，docs/17 §4.4）。alert 模块四层通知链的判定入口。
@@ -541,6 +579,7 @@ def is_on_leave(user_id: int, at: datetime | None = None, db: Session | None = N
     - 只请**下午**：12:00 之前返回 False；
     - **整天 / 跨天区间内部日期**：整天都返回 True；
     - 只看 `approved` 的请假（pending 不算）。
+    - 只有**显式传 `at`** 时才按分钟缓存判定结果；`at=None`（现在）每次都按日缓存实时推导。
 
     :param user_id: 用户 id
     :param at: 判定时刻；`None` = 现在。naive 视为 **UTC**（与全系统存库口径一致），
@@ -553,15 +592,20 @@ def is_on_leave(user_id: int, at: datetime | None = None, db: Session | None = N
     moment = _to_local(at)
     day = moment.date()
     morning = moment.hour < models.NOON_HOUR
-    key = _at_key(moment)
-    cached = cache.get_json(key)
-    if isinstance(cached, list):
-        return int(user_id) in {int(i) for i in cached}
+    # "此刻"（at=None，worker / 通知路由常态）**不**用分钟级缓存：缓存键是整分钟，
+    # 同一分钟内不同用例/不同时刻的判定会互相串（真实事故：一个用例判定过 10:00 后，
+    # 本小时内的后续判定全部命中旧结果）。显式传 at（历史回看、批量重算）才按分钟缓存。
+    key = _at_key(moment) if at is not None else None
+    if key is not None:
+        cached = cache.get_json(key)
+        if isinstance(cached, list):
+            return int(user_id) in {int(i) for i in cached}
 
     # 直接由日缓存推导"此刻在休假"的集合（口径只有一个，避免两套缓存互相矛盾）
     periods = daily_leave_periods(db, day)
     on_leave = {uid for uid, period in periods.items() if _period_halves(period)[0 if morning else 1]}
-    cache.set_json(key, sorted(on_leave), ttl=CACHE_TTL_SECONDS)
+    if key is not None:
+        cache.set_json(key, sorted(on_leave), ttl=CACHE_TTL_SECONDS)
     return int(user_id) in on_leave
 
 

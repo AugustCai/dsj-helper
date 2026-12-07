@@ -284,6 +284,11 @@ class TestApiSweep:
             pytest.skip("库里没有预警数据，跳过（需要先跑巡检）")
         aid = alerts["items"][0]["id"]
         assert api.post(f"/api/v1/alerts/{aid}/ack").status_code == 200
+        # 撤销认领（回归：误点认领没有回退入口）
+        r = api.post(f"/api/v1/alerts/{aid}/unack")
+        assert r.status_code == 200, r.text[:200]
+        assert r.json()["status"] == "open"
+        assert api.post(f"/api/v1/alerts/{aid}/ack").status_code == 200
         assert api.post(f"/api/v1/alerts/{aid}/silence", json={"hours": 1}).status_code == 200
         to_task = api.post(f"/api/v1/alerts/{aid}/to-task", json={"template_code": "inspect_handling", "priority": "P2"})
         assert to_task.status_code in (200, 201), to_task.text
@@ -298,6 +303,32 @@ class TestApiSweep:
         assert api.get(f"/api/v1/roles/{rid}/permissions").status_code == 200
         r = api.put(f"/api/v1/roles/{rid}/permissions", json={"permission_codes": roles[0]["permission_codes"]})
         assert r.status_code == 200, r.text[:200]
+
+        # 新建 / 编辑 / 删除自定义角色（回归：前端「角色与权限 → 新建」曾调 POST /roles → 405）
+        rcode = f"sweep{uuid.uuid4().hex[:6]}"
+        r = api.post("/api/v1/roles", json={"code": rcode, "name": f"巡检角色{rcode}", "data_scope": "TEAM"})
+        assert r.status_code == 201, f"POST /roles -> {r.status_code} {r.text[:200]}"
+        new_role = r.json()
+        assert new_role["code"] == rcode and new_role["is_builtin"] is False
+        assert api.post("/api/v1/roles", json={"code": rcode, "name": "重复标识"}).status_code == 409
+        assert api.post("/api/v1/roles", json={"code": "admin", "name": "冒充管理员"}).status_code == 422
+        assert api.put(f"/api/v1/roles/{new_role['id']}", json={"name": "巡检角色改名"}).status_code == 200
+        # 内置角色不可删 → 409；自定义角色可删
+        builtin = next(x for x in roles if x["is_builtin"])
+        assert api.delete(f"/api/v1/roles/{builtin['id']}").status_code == 409
+        assert api.delete(f"/api/v1/roles/{new_role['id']}").status_code == 204
+        assert all(x["id"] != new_role["id"] for x in api.get("/api/v1/roles").json())
+
+        # 评论删除（回归：前端「评论」页签删除按钮调 DELETE /tasks/{id}/comments/{cid} 曾 404）
+        r = api.post("/api/v1/tasks", json={"title": f"评论任务{uuid.uuid4().hex[:4]}", "priority": "P3", "content": "正文"})
+        assert r.status_code in (200, 201), r.text
+        ctid = r.json()["id"]
+        r = api.post(f"/api/v1/tasks/{ctid}/comments", json={"content": "要删掉的评论"})
+        assert r.status_code == 201, r.text
+        cid = r.json()["id"]
+        assert api.delete(f"/api/v1/tasks/{ctid}/comments/{cid}").status_code == 200
+        assert all(c["id"] != cid for c in api.get(f"/api/v1/tasks/{ctid}/comments").json()["items"])
+
 
         # 用户新建 / 重置密码 / 交接 / 停用
         uname = f"sweep{uuid.uuid4().hex[:6]}"

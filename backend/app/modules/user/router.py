@@ -27,6 +27,7 @@ from app.modules.user.schemas import (
     OrgUpdateIn,
     PermissionOut,
     RefreshIn,
+    RoleCreateIn,
     RoleOut,
     RoleUpdateIn,
     TokenOut,
@@ -264,6 +265,23 @@ def list_permissions(db: Session = Depends(get_db), _: CurrentUser = Depends(req
     return service.list_permissions(db)
 
 
+@router.post("/roles", response_model=RoleOut, status_code=201)
+def create_role(payload: RoleCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("role:manage"))):
+    """新建自定义角色（前端「角色与权限 → 新建」）。"""
+    result = service.create_role(
+        db,
+        code=payload.code,
+        name=payload.name.strip(),
+        data_scope=payload.data_scope,
+        description=payload.description,
+        permission_codes=payload.permission_codes,
+        sort=payload.sort,
+    )
+    db.commit()
+    record(db, user=current, action="role.create", target_type="role", target_id=str(result["id"]), after=result)
+    return result
+
+
 @router.get("/roles/{role_id}/permissions")
 def get_role_permissions(role_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("role:manage"))):
     """角色已分配的权限点 code 列表（前端权限矩阵回显用）。"""
@@ -311,6 +329,19 @@ def update_role(role_id: int, payload: RoleUpdateIn, db: Session = Depends(get_d
     db.commit()
     record(db, user=current, action="role.update", target_type="role", target_id=str(role_id), before=before, after=result)
     return result
+
+
+@router.delete("/roles/{role_id}", status_code=204)
+def delete_role(role_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("role:manage"))):
+    """删除自定义角色（内置角色 / 仍有用户绑定 → 409）。"""
+    from app.modules.user.models import SysRole
+
+    role = db.get(SysRole, role_id)
+    before = service.serialize_role(db, role) if role is not None else None
+    service.delete_role(db, role_id)
+    db.commit()
+    record(db, user=current, action="role.delete", target_type="role", target_id=str(role_id), before=before)
+    return None
 
 
 @router.get("/roles/{role_id}", response_model=RoleOut)

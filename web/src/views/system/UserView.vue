@@ -123,7 +123,7 @@
                 <div class="bold">{{ r.name }}</div>
                 <div class="text-3 text-12 mono">{{ r.code || r.role_code }}</div>
               </div>
-              <el-tag size="small" effect="plain" type="info">{{ r.user_count ?? '-' }} 人</el-tag>
+              <el-tag size="small" effect="plain" type="info">{{ r.user_count ?? 0 }} 人</el-tag>
             </div>
             <EmptyState v-if="!roles.length" description="暂无角色" :image-size="60" />
           </div>
@@ -136,6 +136,16 @@
               </div>
               <div class="head-extra">
                 <el-button v-if="currentRole" size="small" @click="openRole(currentRole)">编辑角色信息</el-button>
+                <el-button
+                  v-if="currentRole && !currentRole.is_builtin"
+                  size="small"
+                  type="danger"
+                  plain
+                  v-has-perm="'role:manage'"
+                  @click="removeRole(currentRole)"
+                >
+                  删除角色
+                </el-button>
                 <el-button size="small" :disabled="!permDirty" @click="reloadRoles">重载</el-button>
                 <el-button size="small" type="primary" :loading="permSaving" :disabled="!permDirty" v-has-perm="'role:manage'" @click="savePerms">
                   保存权限
@@ -269,10 +279,15 @@
 
     <!-- 角色编辑 -->
     <el-dialog v-model="roleVisible" :title="roleEditing ? '编辑角色' : '新建角色'" width="460px">
-      <el-form :model="roleForm" label-width="80px">
-        <el-form-item label="角色名"><el-input v-model="roleForm.name" placeholder="如：数据运维" /></el-form-item>
-        <el-form-item label="标识"><el-input v-model="roleForm.code" :disabled="!!roleEditing" class="mono" placeholder="如 ops" /></el-form-item>
-        <el-form-item label="数据范围">
+      <el-form ref="roleFormRef" :model="roleForm" :rules="roleRules" label-width="80px">
+        <el-form-item label="角色名" prop="name"><el-input v-model="roleForm.name" placeholder="如：数据运维" /></el-form-item>
+        <el-form-item label="标识" prop="code">
+          <el-input v-model="roleForm.code" :disabled="!!roleEditing" class="mono" placeholder="如 data_ops" />
+          <div class="form-hint">
+            {{ roleEditing ? '标识创建后不可修改' : '小写字母开头，可含小写字母/数字/下划线；admin、leader、operator 为内置标识' }}
+          </div>
+        </el-form-item>
+        <el-form-item label="数据范围" prop="data_scope">
           <el-select v-model="roleForm.data_scope" style="width: 100%">
             <el-option v-for="s in DATA_SCOPES" :key="s.value" :label="s.label" :value="s.value" />
           </el-select>
@@ -606,7 +621,30 @@ async function savePerms() {
 // ---------------- 角色编辑 ----------------
 const roleVisible = ref(false)
 const roleEditing = ref<any>(null)
+const roleFormRef = ref<FormInstance>()
 const roleForm = reactive<any>({ name: '', code: '', data_scope: 'SELF', description: '' })
+// 与后端 RoleCreateIn 对齐：code 小写字母开头、2-32 位，内置标识不可占用
+const BUILTIN_ROLE_CODES = ['admin', 'leader', 'operator']
+const roleRules: FormRules = {
+  name: [
+    { required: true, message: '请输入角色名', trigger: 'blur' },
+    { max: 64, message: '最多 64 个字符', trigger: 'blur' },
+  ],
+  code: [
+    { required: true, message: '请输入角色标识', trigger: 'blur' },
+    {
+      pattern: /^[a-z][a-z0-9_]{1,31}$/,
+      message: '小写字母开头，含小写字母/数字/下划线，长度 2-32',
+      trigger: 'blur',
+    },
+    {
+      validator: (_r: any, v: string, cb: (e?: Error) => void) =>
+        BUILTIN_ROLE_CODES.includes((v || '').trim()) ? cb(new Error('admin、leader、operator 为内置标识，请换一个')) : cb(),
+      trigger: 'blur',
+    },
+  ],
+  data_scope: [{ required: true, message: '请选择数据范围', trigger: 'change' }],
+}
 
 function openRole(r?: any) {
   roleEditing.value = r || null
@@ -616,22 +654,51 @@ function openRole(r?: any) {
     data_scope: r?.data_scope || 'SELF',
     description: r?.description || '',
   })
+  roleFormRef.value?.clearValidate()
   roleVisible.value = true
 }
 
 async function saveRole() {
-  if (!roleForm.name?.trim()) return ElMessage.warning('请输入角色名')
+  if (!roleFormRef.value) return
+  const ok = await roleFormRef.value.validate().catch(() => false)
+  if (!ok) return
   saving.value = true
   try {
-    if (roleEditing.value) await put(`/roles/${roleEditing.value.id}`, roleForm)
-    else await post('/roles', roleForm)
-    ElMessage.success('已保存')
+    const payload: any = {
+      name: roleForm.name.trim(),
+      data_scope: roleForm.data_scope,
+      description: roleForm.description || null,
+    }
+    if (roleEditing.value) await put(`/roles/${roleEditing.value.id}`, payload)
+    else await post('/roles', { ...payload, code: roleForm.code.trim().toLowerCase() })
+    ElMessage.success(roleEditing.value ? '已保存' : '角色已创建，请在右侧权限矩阵勾选权限后保存')
     roleVisible.value = false
-    reloadRoles()
+    // 新建后 roles 里会多一个角色，权限矩阵按 id 合并，不会丢已有勾选
+    await reloadRoles()
   } catch {
     /* toast */
   } finally {
     saving.value = false
+  }
+}
+
+async function removeRole(r: any) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除角色「${r.name}」？该角色下的权限配置会一并删除，此操作不可撤销。`,
+      '删除角色',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await del(`/roles/${r.id}`)
+    ElMessage.success('角色已删除')
+    if (currentRole.value?.id === r.id) currentRole.value = null
+    await reloadRoles()
+  } catch {
+    /* toast（409：内置角色 / 仍有用户绑定） */
   }
 }
 

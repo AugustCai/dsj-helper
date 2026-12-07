@@ -21,6 +21,7 @@
 - 部署：Docker Compose，内网 **HTTP（不使用 HTTPS）**，只交付系统自身 4 个容器（web / api / worker / minio）
 - 配置约定：`database_url` 对用户名/密码做 URL 编码（密码含 `@ : # /` 时必须）；worker 不监听端口，健康检查用进程探活（`pgrep app.worker`）
 - 路由约定：**静态子路径必须定义在 `{id}` 动态路由之前**（如 `/resources/export` 必须早于 `/resources/{resource_id}`，否则被当成 id 解析 → 422）
+- 登录有效期：**access_token 7 天**（`ACCESS_TOKEN_EXPIRE_MINUTES=10080`，refresh 同 7 天）。**前端只保存 access_token、没有静默续期**，原有 120 分钟会让用户每 2 小时被迫重登；调整有效期=只改 `core/config.py` 默认值，不要在前端另写过期逻辑
 - 登录安全：新建用户 / 管理员重置密码后 `must_change_password=true`，前端登录后强制跳 `/profile?tab=pwd&redirect=<原目标>` 改密，**改密成功后自动跳回原目标**；**同一用户名在 `CAPTCHA_WINDOW_SECONDS`（默认 10 分钟）内登录失败累计 ≥ `CAPTCHA_TRIGGER_FAILS`（默认 3）次后登录必须带图形验证码**（`GET /auth/captcha` 发 SVG data URI，一次性消费、180s 过期、只存 sha256），失败 ≥ `LOGIN_MAX_FAIL`（5）次锁定 15 分钟。**验证码门禁窗口与锁定窗口解耦**（`login:gate:*`，短窗口），避免"输错一次就要验证码 15 分钟"
 - 前端 401 约定：`http.ts` 只在**请求带了 token** 且非 `/auth/login|refresh|logout` 时按"会话过期"处理（清 token + 跳 `#/login`）；登录接口的 401 正常弹 toast，否则用户看不到"用户名或密码错误"
 - 侧边栏约定：分组**手风琴**（任意时刻最多展开一个，`el-menu` 的 `unique-opened`），登录后默认全收起，路由变化时展开项跟随当前页面所在分组；`el-menu-item` **不支持 `#title` 插槽**（仅 `el-sub-menu` 支持），顶层菜单标题必须内联，否则只渲染图标没有文字
@@ -187,7 +188,7 @@ dsj-helper/
 
 | 模块 | 拥有的表 | 接口前缀 |
 |------|----------|----------|
-| `user` | `sys_organization/sys_user/sys_role/sys_permission/sys_role_permission/sys_user_role/sys_refresh_token` | `/auth/*`, `/users*`（含 `POST /users/{id}/reset-password`）, `/roles*`（含 `GET/PUT /roles/{id}/permissions`）, `/orgs*` |
+| `user` | `sys_organization/sys_user/sys_role/sys_permission/sys_role_permission/sys_user_role/sys_refresh_token` | `/auth/*`, `/users*`（含 `POST /users/{id}/reset-password`）, `/roles*`（`POST /roles` 新建自定义角色、`DELETE /roles/{id}` 删自定义角色（内置/在用 → 409）、`GET/PUT /roles/{id}/permissions`）, `/orgs*` |
 | `datasource` | `ds_datasource` | `/datasources*` |
 | `resource` | `resource_category/tag/resource/resource_owner/resource_tag` | `/resources*`, `/categories*`, `/tags*` |
 | `project` | `project/project_member/project_resource` | `/projects*` |
@@ -292,16 +293,19 @@ dsj-helper/
 
 ```
 dsj-helper-offline-1.0.0/
-├── images/dsj-helper-1.0.0.tar   # dsj-helper/api:1.0.0（355MB 解压）+ dsj-helper/web:1.0.0
+├── images/dsj-helper-1.0.0.tar   # dsj-helper/api:1.0.0（355MB 解压）+ dsj-helper/web:1.0.0，仅 linux/amd64
 ├── compose.yaml                  # api / worker / web 三个容器
-├── .env.example                  # 配置模板
+├── .env.example                  # 配置模板（VERSION 已自动写成本次版本）
 ├── install.sh upgrade.sh backup.sh restore.sh nginx.conf
+├── BUILD-INFO.txt                # 版本 / 代码 commit / 构建时间 / 目标平台
 └── README.md                     # 部署手册
 ```
 
 - 构建走国内镜像加速（`PIP_INDEX_URL`、`NPM_REGISTRY` 可用 --build-arg 覆盖）；
 - 若能联网，用 `bash deploy/build-offline.sh` 会自动下载 `backend/wheels/`（linux-amd64 + py3.11）实现**镜像内完全离线安装依赖**；下载失败可 `SKIP_WHEELS=1` 跳过（镜像内直接 pip 安装）；
-- 导出镜像用 `docker save --platform linux/amd64`，避免 ARM 构建机产物在 x86 服务器 import 报错。
+- 导出镜像用 `docker save --platform linux/amd64`，避免 ARM 构建机产物在 x86 服务器 import 报错。**构建机是 ARM（如 Apple Silicon）时 Docker 不允许直接构建 amd64 进本地镜像库**（`docker build --platform` 会报 `USE_CONTAINER`），需改用 `docker buildx build --load` 或 x86 构建机；
+- 打包脚本会自检：镜像依赖可导入、脚本语法合法、`.env.example` 版本号一致；**前端镜像构建期执行 `nginx -t`**，Nginx 配置错误在打包阶段就失败，不会带病出厂；
+- 版本核对：`cat BUILD-INFO.txt` / `curl http://<IP>:<端口>/build-info.txt` / `docker compose exec api printenv APP_BUILD_INFO`。
 
 ### 6.2 内网部署
 
@@ -331,6 +335,7 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 | `REDIS_URL` | 留空则降级 |
 | `STORAGE_BACKEND` | `local`（默认，数据卷 `./data/files`）或 `minio`（已有 MinIO 时） |
 | `SECRET_KEY` / `MASTER_KEY` | JWT 签名 / 凭据加密主密钥（生产必须替换并备份） |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | 登录有效期（默认 10080 分钟 = 7 天 / 7 天）；前端不续期，到期即需重登 |
 | `AI_ENABLED/AI_BASE_URL/AI_API_KEY/AI_MODEL` | OpenAI 兼容接口（图片识别需 **支持 vision 的模型**，可在 AI 配置页 `profiles.image_recognize` 单独指定） |
 | `COLLECTOR_*` / `RETENTION_*` / `SCHEDULER_TICK_SECONDS` | 采集并发与超时、数据保留、调度周期 |
 | `MAX_IMAGE_BYTES` / `MAX_IMPORT_BYTES` / `IMPORT_CONCURRENCY` | 图片上限（默认 20MB）/ 导入上限（默认 500MB）/ 导入并发（必须为 1） |

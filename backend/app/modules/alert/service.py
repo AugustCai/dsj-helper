@@ -385,7 +385,7 @@ def _ops_owner_chain(db: Session, alert: Alert, *, at: datetime | None = None) -
     try:
         from app.modules.ops.directory_service import owner_chain  # type: ignore
 
-        rows = owner_chain(int(alert.resource_id), db=db, day=(local_date_of(at) if at else None))
+        rows = owner_chain(int(alert.resource_id), db=db, day=(local_date_of(at) if at else None), use_cache=False)
         return list(rows) if rows else None
     except Exception as exc:  # noqa: BLE001 - ops 未就绪 / 签名不符：降级
         logger.debug("ops.owner_chain 不可用，改用内置四层链：%s", type(exc).__name__)
@@ -525,13 +525,17 @@ def _layer_candidates(
 
 
 def _category_owner_ids(db: Session, category_id: int | None) -> tuple[list[int], list[int]]:
-    """分类 A/B 角。优先用 ops 模块的 `directory_service.owner_chain`，不可用时直查 `category_owner`。"""
+    """分类 A/B 角。优先用 ops 模块的 `directory_service.owner_chain`，不可用时直查 `category_owner`。
+
+    **必须传 db**：不传时 ops 会另开默认会话，读到的是"已提交的库值"，本会话里刚写入/刚修改的
+    A/B 角（以及休假判定所依赖的未提交数据）全部看不到（真实事故：通知链明明有预置的角却判空）。
+    """
     if not category_id:
         return [], []
     try:
         from app.modules.ops.directory_service import owner_chain  # type: ignore
 
-        rows = owner_chain(int(category_id))
+        rows = owner_chain(int(category_id), db=db, use_cache=False)
         a = [int(r["user_id"]) for r in rows if str(r.get("role") or "").upper() == "A" and r.get("user_id")]
         b = [int(r["user_id"]) for r in rows if str(r.get("role") or "").upper() == "B" and r.get("user_id")]
         if a or b:
@@ -1191,6 +1195,42 @@ def ack_alert(db: Session, alert_id: int, user: CurrentUser | None, note: str | 
     return {"id": alert.id, "status": alert.status, "message": "已认领"}
 
 
+def unack_alert(db: Session, alert_id: int, user: CurrentUser | None, note: str | None = None) -> dict[str, Any]:
+    """撤销认领：acknowledged → open，清空处理人（误点「认领」的回退，docs/06）。"""
+    alert = get_alert_or_404(db, alert_id, user)
+    if alert.status in (STATUS_RESOLVED, STATUS_CLOSED):
+        raise conflict("ALERT_CLOSED", "预警已关闭，无法撤销认领")
+    if alert.status != STATUS_ACKNOWLEDGED:
+        raise conflict("ALERT_NOT_ACKED", "该预警尚未认领，无需撤销")
+    alert.status = STATUS_OPEN
+    alert.assignee_id = None
+    alert.acknowledged_at = None
+    alert.acknowledged_by = None
+    db.flush()
+    add_event(db, alert.id, ACTION_REOPEN, operator_id=getattr(user, "id", None), content=note or "撤销认领，重新进入待处理")
+    _refresh_batch_of(db, alert)
+    return {"id": alert.id, "status": alert.status, "message": "已撤销认领"}
+
+
+def _archive_resolved_dedup(db: Session, alert: Alert) -> None:
+    """把同 dedup_key 的历史 resolved 行归档出唯一键（`dedup_key#<id>`），避免"reopen→再关闭"撞唯一键。"""
+    try:
+        rows = db.execute(
+            select(Alert).where(
+                Alert.dedup_key == alert.dedup_key,
+                Alert.id != alert.id,
+                Alert.status == STATUS_RESOLVED,
+            )
+        ).scalars().all()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("归档历史 resolved dedup_key 失败（忽略）：%s", type(exc).__name__)
+        return
+    for row in rows:
+        row.dedup_key = f"{alert.dedup_key}#{row.id}"[:255]
+    if rows:
+        db.flush()
+
+
 def resolve_alert(
     db: Session,
     alert_id: int,
@@ -1204,6 +1244,10 @@ def resolve_alert(
         raise conflict("ALERT_CLOSED", "预警已关闭")
     if not auto and not (resolution or "").strip():
         raise validation_error("请填写关闭原因")
+    # 唯一键 uk_alert_dedup_open(dedup_key, status)：同 dedup_key 可能已有一条 resolved
+    # （同一资源/类别复发的历史预警），直接改状态会撞键 → 500。这里先把历史 resolved 行的
+    # dedup_key 归档成 `原键#<id>`，保留审计可追溯（docs/06：同一 dedup_key 只有一条活跃预警）。
+    _archive_resolved_dedup(db, alert)
     alert.status = STATUS_RESOLVED
     alert.resolved_at = now_utc()
     alert.resolution = (resolution or "auto")[:255]

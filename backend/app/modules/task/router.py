@@ -422,6 +422,19 @@ def add_comment(
     return out
 
 
+@router.delete("/tasks/{task_id}/comments/{comment_id}")
+def delete_comment(
+    task_id: int,
+    comment_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """删除评论（作者本人；任务管理员 / 主责人 / 创建人亦可）。"""
+    out = service.delete_comment(db, current, task_id, comment_id)
+    db.commit()
+    return out
+
+
 @router.get("/tasks/{task_id}/activity")
 def list_activity(
     task_id: int,

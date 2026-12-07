@@ -146,6 +146,19 @@ def ack_alert(
     return AlertActionOut(**result)
 
 
+@router.post("/alerts/{alert_id}/unack", response_model=AlertActionOut)
+def unack_alert(
+    alert_id: int,
+    body: AckIn | None = Body(default=None),
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(require_perm("alert:ack", "alert:resolve")),
+):
+    """撤销认领（误点「认领」后的回退）：acknowledged → open，可指定新处理人。"""
+    result = service.unack_alert(db, alert_id, user, note=(body.note if body else None))
+    db.commit()
+    return AlertActionOut(**result)
+
+
 @router.post("/alerts/{alert_id}/resolve", response_model=AlertActionOut)
 def resolve_alert(
     alert_id: int,

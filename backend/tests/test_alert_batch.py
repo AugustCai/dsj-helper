@@ -890,3 +890,25 @@ def test_notify_targets_endpoint(event_api, alert_env):
     assert "resource_owner" in layers
     assert data["chain"], "应返回逐人命中说明"
 
+
+
+def test_resolve_after_resolved_does_not_hit_dedup_unique_key(alert_env):
+    """**同一 dedup_key 复发后再关闭不能 500**（回归 uk_alert_dedup_open(dedup_key, status) 冲突）。"""
+    from app.modules.alert import service
+
+    env = alert_env
+    db = env["db"]
+    first = _pending_alert(env)
+    first.status = "resolved"
+    db.flush()
+
+    second = _pending_alert(env)
+    assert second.dedup_key == first.dedup_key
+    db.flush()
+    service.resolve_alert(db, second.id, None, "已处理", auto=True)
+    db.flush()
+
+    db.refresh(first)
+    assert first.status == "resolved"
+    assert first.dedup_key != second.dedup_key  # 历史行归档出唯一键
+    assert first.dedup_key.startswith(second.dedup_key + "#")

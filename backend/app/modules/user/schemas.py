@@ -216,6 +216,38 @@ class RoleOut(BaseModel):
     description: str | None = None
     sort: int = 0
     permission_codes: list[str] = Field(default_factory=list)
+    # 绑定该角色的用户数（前端「角色与权限 → 角色」列表右侧的「N 人」）
+    user_count: int = 0
+
+
+class RoleCreateIn(BaseModel):
+    """新建自定义角色（内置 admin/leader/operator 由种子维护，不走此接口）。"""
+
+    code: str = Field(min_length=2, max_length=32)
+    name: str = Field(min_length=1, max_length=64)
+    data_scope: str = "SELF"
+    description: str | None = Field(default=None, max_length=255)
+    permission_codes: list[str] | None = None
+    sort: int = 100
+
+    @field_validator("code")
+    @classmethod
+    def _check_code(cls, v: str) -> str:
+        import re
+
+        code = v.strip().lower()
+        if not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", code):
+            raise ValueError("标识仅支持小写字母开头，含小写字母/数字/下划线，长度 2-32")
+        if code in ("admin", "leader", "operator"):
+            raise ValueError("admin/leader/operator 为内置角色标识，请换一个")
+        return code
+
+    @field_validator("data_scope")
+    @classmethod
+    def _check_scope(cls, v: str) -> str:
+        if v not in ("SELF", "TEAM", "ALL"):
+            raise ValueError("data_scope 仅支持 SELF/TEAM/ALL")
+        return v
 
 
 class RoleUpdateIn(BaseModel):

@@ -620,7 +620,12 @@ def handover_tasks(db: Session, from_user_id: int, to_user_id: int) -> tuple[int
 
 
 # ====================================================================== 角色
-def serialize_role(db: Session, role: SysRole, perm_codes: list[str] | None = None) -> dict[str, Any]:
+def serialize_role(
+    db: Session,
+    role: SysRole,
+    perm_codes: list[str] | None = None,
+    user_count: int | None = None,
+) -> dict[str, Any]:
     codes = (
         perm_codes
         if perm_codes is not None
@@ -641,7 +646,21 @@ def serialize_role(db: Session, role: SysRole, perm_codes: list[str] | None = No
         "description": role.description,
         "sort": role.sort,
         "permission_codes": codes,
+        "user_count": _role_user_count(db, role.id) if user_count is None else int(user_count),
     }
+
+
+def _role_user_count(db: Session, role_id: int) -> int:
+    """绑定该角色的用户数（角色列表「N 人」显示用）。"""
+    return int(
+        db.execute(select(func.count()).select_from(SysUserRole).where(SysUserRole.role_id == role_id)).scalar() or 0
+    )
+
+
+def role_user_counts(db: Session) -> dict[int, int]:
+    """一次查出全部角色的用户数，避免列表逐行查询（N+1）。"""
+    rows = db.execute(select(SysUserRole.role_id, func.count()).group_by(SysUserRole.role_id)).all()
+    return {int(rid): int(cnt or 0) for rid, cnt in rows}
 
 
 def list_roles(db: Session) -> list[dict[str, Any]]:
@@ -650,7 +669,63 @@ def list_roles(db: Session) -> list[dict[str, Any]]:
     by_role: dict[int, list[str]] = {}
     for rid, code in pairs:
         by_role.setdefault(rid, []).append(code)
-    return [serialize_role(db, r, sorted(by_role.get(r.id, []))) for r in roles]
+    counts = role_user_counts(db)
+    return [serialize_role(db, r, sorted(by_role.get(r.id, [])), counts.get(r.id, 0)) for r in roles]
+
+
+def create_role(
+    db: Session,
+    *,
+    code: str,
+    name: str,
+    data_scope: str = "SELF",
+    description: str | None = None,
+    permission_codes: list[str] | None = None,
+    sort: int | None = None,
+) -> dict[str, Any]:
+    """新建自定义角色（前端「角色与权限 → 新建」）。内置角色 code 已被 schema 拦截。"""
+    if db.execute(select(SysRole.id).where(SysRole.code == code)).first() is not None:
+        raise conflict("ROLE_CODE_EXISTS", f"角色标识 {code} 已存在")
+    if db.execute(select(SysRole.id).where(SysRole.name == name)).first() is not None:
+        raise conflict("ROLE_NAME_EXISTS", f"角色名 {name} 已存在")
+    if data_scope not in ("SELF", "TEAM", "ALL"):
+        raise validation_error("data_scope 仅支持 SELF/TEAM/ALL")
+    max_sort = db.execute(select(func.max(SysRole.sort))).scalar() or 0
+    role = SysRole(
+        code=code,
+        name=name,
+        data_scope=data_scope,
+        description=description,
+        is_builtin=False,
+        sort=int(sort) if sort is not None else int(max_sort) + 1,
+    )
+    db.add(role)
+    db.flush()
+    if permission_codes:
+        perm_rows = db.execute(select(SysPermission).where(SysPermission.code.in_(permission_codes))).scalars().all()
+        found = {p.code for p in perm_rows}
+        unknown = [c for c in permission_codes if c not in found]
+        if unknown:
+            raise validation_error(f"未知权限点：{', '.join(unknown)}")
+        for p in perm_rows:
+            db.add(SysRolePermission(role_id=role.id, permission_id=p.id))
+        db.flush()
+    return serialize_role(db, role)
+
+
+def delete_role(db: Session, role_id: int) -> None:
+    """删除自定义角色；内置角色或仍有用户绑定的角色一律 409。"""
+    role = db.get(SysRole, role_id)
+    if role is None:
+        raise not_found("角色")
+    if role.is_builtin:
+        raise conflict("ROLE_BUILTIN", f"内置角色「{role.name}」不可删除")
+    in_use = db.execute(select(func.count()).select_from(SysUserRole).where(SysUserRole.role_id == role_id)).scalar() or 0
+    if in_use:
+        raise conflict("ROLE_IN_USE", f"仍有 {int(in_use)} 个用户绑定该角色，请先在用户上解除后再删除")
+    db.execute(delete(SysRolePermission).where(SysRolePermission.role_id == role_id))
+    db.delete(role)
+    db.flush()
 
 
 def list_permissions(db: Session) -> list[dict[str, Any]]:

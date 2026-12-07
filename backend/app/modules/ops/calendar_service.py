@@ -407,9 +407,10 @@ def leave_period_on(leave: models.OpsLeaveRequest, d: date) -> str | None:
     if not (leave.start_date <= d <= leave.end_date):
         return None
     first, last = leave_periods_of(leave)
-    if d == leave.start_date:
+    # 用 (年,月,日) 比较：freezegun 的 FakeDate / 代理对象持有 datetime，直接 `==` 会不等
+    if (d.year, d.month, d.day) == (leave.start_date.year, leave.start_date.month, leave.start_date.day):
         return first
-    if d == leave.end_date:
+    if (d.year, d.month, d.day) == (leave.end_date.year, leave.end_date.month, leave.end_date.day):
         return last
     return models.PERIOD_FULL
 
@@ -417,15 +418,36 @@ def leave_period_on(leave: models.OpsLeaveRequest, d: date) -> str | None:
 def leaves_between(
     db: Session, start: date, end: date, *, statuses: Sequence[str] = DISPLAY_LEAVE_STATUSES
 ) -> list[models.OpsLeaveRequest]:
-    """与 [start, end] 有交集的请假单（只读）。"""
+    """与 [start, end] 有交集的请假单（只读）。
+
+    区间判定放在 **Python 侧**用日期三元组比较：SQLite 的 `Date` 列以文本存储，SQL 里的
+    `date` 比较会随字符串格式失效（`"2026-12-05" >= "2026-12-7"` 为 False，导致当天的假查不到）；
+    freezegun（`freeze_time`）还会把 `date(datetime)` 绑定成 FakeDate，同样不能交给 SQL。
+    请假单在部门内规模很小，按状态取全量后精确过滤即可。
+    """
     stmt = (
         select(models.OpsLeaveRequest)
-        .where(models.OpsLeaveRequest.start_date <= end)
-        .where(models.OpsLeaveRequest.end_date >= start)
         .where(models.OpsLeaveRequest.status.in_(list(statuses)))
         .order_by(models.OpsLeaveRequest.start_date.asc(), models.OpsLeaveRequest.id.asc())
     )
-    return list(db.execute(stmt).scalars().all())
+    rows = list(db.execute(stmt).scalars().all())
+    # 会话里可能已加载了同一行对象，其 `Date` 属性仍是**插入前**的 Python 值
+    # （insert 时 `flush` 不会刷新属性；freezegun 下更是 FakeDate），因此统一按库值刷新，
+    # 避免"刚提交的请假查不到"。
+    from sqlalchemy.orm import attributes as _sa_attrs
+
+    for r in rows:
+        _sa_attrs.set_committed_value(r, "start_date", r.start_date)
+        _sa_attrs.set_committed_value(r, "end_date", r.end_date)
+    return [
+        r
+        for r in rows
+        if _day_tuple(r.start_date) <= _day_tuple(end) and _day_tuple(r.end_date) >= _day_tuple(start)
+    ]
+
+
+def _day_tuple(value: date) -> tuple[int, int, int]:
+    return int(value.year), int(value.month), int(value.day)
 
 
 def leaves_on(db: Session, d: date, *, statuses: Sequence[str] = DISPLAY_LEAVE_STATUSES) -> list[LeaveSpan]:
