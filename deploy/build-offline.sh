@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # ============================================================
-# 在【可联网】的构建机执行：构建镜像 → 导出 → 生成离线部署包
-#   产物：dist/dsj-helper-offline-<VERSION>.tar.gz
-#   用法：./deploy/build-offline.sh [版本号]        （默认 1.0.0）
+# 【已停用 · 2026-12-07】本脚本不再使用，仅作历史留档，不保证可运行，也不许修。
+#
+#   约定（见 AGENTS.md §6.0）：本项目不再生成 / 分发 / 保留离线安装包。
+#   部署方式改为：仓库代码 + deploy/compose.yaml
+#     cp deploy/.env.example deploy/.env && vi deploy/.env
+#     docker compose -f deploy/compose.yaml up -d --build
+#   需要预构建镜像时：docker compose -f deploy/compose.yaml build
 # ============================================================
+echo "!! deploy/build-offline.sh 已停用：本项目不再打离线包。" >&2
+echo "!! 部署请使用：docker compose -f deploy/compose.yaml up -d --build（详见 AGENTS.md §6 / docs/13）" >&2
+exit 1
+
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"

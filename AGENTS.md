@@ -282,50 +282,47 @@ dsj-helper/
 
 ---
 
-## 6. 部署（内网离线）
+## 6. 部署（已停止离线打包）
 
-### 6.1 一键打包（在可联网的构建机执行）
+### 6.0 【强制约定】不再打离线包（2026-12-07 起）
 
-```bash
-./deploy/build-offline.sh 1.0.0     # → dist/dsj-helper-offline-1.0.0.tar.gz（约 110MB，含 api/web 两个镜像）
-```
+> **已经定了，不要再问、不要再打**：本项目**停止生成离线安装包**。
+>
+> - ❌ **不要**再执行 `deploy/build-offline.sh`；脚本保留仅为历史留档，**不保证可用，也不许修**；
+> - ❌ **不要**再生成、分发、收藏 `dist/dsj-helper-offline-<版本>.tar.gz` 之类的安装包；
+> - ✅ **不要**在仓库或共享目录里留旧包：`dist/` 已在 `.gitignore` 中（不入库），本地旧产物一律删除；
+> - ✅ 部署 = **仓库代码 + `deploy/` 下的 Compose 编排**；镜像按需 `docker compose … build` 或在构建机构建后推镜像仓库。
+>
+> 新同事按本节执行即可；改动部署流程时同步更新本节与 `docs/13`。
 
-产物结构：
-
-```
-dsj-helper-offline-1.0.0/
-├── images/dsj-helper-1.0.0.tar   # dsj-helper/api:1.0.0（355MB 解压）+ dsj-helper/web:1.0.0，仅 linux/amd64
-├── compose.yaml                  # api / worker / web 三个容器
-├── .env.example                  # 配置模板（VERSION 已自动写成本次版本）
-├── install.sh upgrade.sh backup.sh restore.sh nginx.conf
-├── BUILD-INFO.txt                # 版本 / 代码 commit / 构建时间 / 目标平台
-└── README.md                     # 部署手册
-```
-
-- 构建走国内镜像加速（`PIP_INDEX_URL`、`NPM_REGISTRY` 可用 --build-arg 覆盖）；
-- 若能联网，用 `bash deploy/build-offline.sh` 会自动下载 `backend/wheels/`（linux-amd64 + py3.11）实现**镜像内完全离线安装依赖**；下载失败可 `SKIP_WHEELS=1` 跳过（镜像内直接 pip 安装）；
-- 导出镜像用 `docker save --platform linux/amd64`，避免 ARM 构建机产物在 x86 服务器 import 报错。**构建机是 ARM（如 Apple Silicon）时 Docker 不允许直接构建 amd64 进本地镜像库**（`docker build --platform` 会报 `USE_CONTAINER`），需改用 `docker buildx build --load` 或 x86 构建机；
-- 打包脚本会自检：镜像依赖可导入、脚本语法合法、`.env.example` 版本号一致；**前端镜像构建期执行 `nginx -t`**，Nginx 配置错误在打包阶段就失败，不会带病出厂；
-- 版本核对：`cat BUILD-INFO.txt` / `curl http://<IP>:<端口>/build-info.txt` / `docker compose exec api printenv APP_BUILD_INFO`。
-
-### 6.2 内网部署
+### 6.1 构建镜像（可选，服务器能联网时可直接跳过）
 
 ```bash
-tar xzf dsj-helper-offline-1.0.0.tar.gz && cd dsj-helper-offline-1.0.0
-docker load -i images/dsj-helper-1.0.0.tar
-cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密码含 @ : # 等特殊字符时用引号包裹
-./install.sh
+docker compose -f deploy/compose.yaml build        # 产出 dsj-helper/api:${VERSION}、dsj-helper/web:${VERSION}
+```
+
+- 构建走镜像加速（`PIP_INDEX_URL`、`NPM_REGISTRY` 可用 `--build-arg` 覆盖）；
+- **前端镜像构建期执行 `nginx -t`**，Nginx 配置错误在构建阶段就失败，不会带病上线；
+- 构建机是 ARM（如 Apple Silicon）、目标服务器是 x86 时，用 `docker buildx build --platform linux/amd64 --load` 构建，否则服务器 `docker load` 会报架构不匹配。
+
+### 6.2 部署 / 升级
+
+```bash
+git clone <仓库地址> dsj-helper && cd dsj-helper
+cp deploy/.env.example deploy/.env && vi deploy/.env   # 填 DB_* / APP_BASE_URL / HTTP_PORT / SECRET_KEY / MASTER_KEY；密码含 @ : # 等特殊字符时用引号包裹
+docker compose -f deploy/compose.yaml up -d --build    # 首次部署；日常升级改为 git pull 后同样命令（-d）
 ```
 
 - 容器：`dsj-api`（8000，启动时自动 `alembic upgrade head`）/ `dsj-worker`（巡检调度、采集、预警评估、清理）/ `dsj-web`（Nginx:80，前端 + `/api` 反代）
 - 外部依赖：**已有 MySQL 8.0/8.4**（DBA 预建库 `dsj_helper` 与账号）；Redis 可选（不配置自动降级）
 - 附件：默认本地卷 `./data/files`（`STORAGE_BACKEND=local`），如需对象存储改 `STORAGE_BACKEND=minio`
 - 接口文档：`http://<IP>/api/docs`（ReDoc/OpenAPI：`/api/openapi.json`）
-- 管理员：`install.sh` 结束时用 `INIT_ADMIN_PASSWORD` 创建，或随机密码打印在输出里
-- 备份：`./backup.sh`（附件 + .env）；**MySQL 由 DBA 体系备份**；**`MASTER_KEY` 丢失=数据源密码全部失效，必须另存 .env**
-- 升级：`./upgrade.sh 1.0.1`（自动备份 → load 新镜像 → 滚动重启 → 健康检查）；迁移只允许向后兼容变更
+- 管理员：`python3 -m app.cli create-admin --username admin --password '<强密码>'`，或用 `INIT_ADMIN_PASSWORD` 环境变量首次建号
+- 备份：`deploy/backup.sh`（附件 + .env）；**MySQL 由 DBA 体系备份**；**`MASTER_KEY` 丢失=数据源密码全部失效，必须另存 .env**
+- 版本核对：`curl http://<IP>/build-info.txt` / `docker compose -f deploy/compose.yaml exec api printenv APP_BUILD_INFO`
+- 迁移只允许向后兼容变更（升级不删列、不改语义）
 
-详见 [docs/13-部署与运维.md](docs/13-部署与运维.md) 与离线包内 `README.md`。
+详见 [docs/13-部署与运维.md](docs/13-部署与运维.md)。
 
 ## 7. 环境变量（关键项）
 

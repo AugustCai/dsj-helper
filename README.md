@@ -25,14 +25,16 @@ python3 -m app.worker
 cd ../web && npm run dev            # http://127.0.0.1:5173
 ```
 
-## 生产部署（内网离线）
+## 生产部署
+
+> **不再打离线包（2026-12-07 起）**：`deploy/build-offline.sh` 已停用，仓库不再产出 / 保留 `dist/` 离线安装包，
+> 部署直接使用本仓库代码 + `deploy/` 下的 Compose 编排。不要再执行打包脚本，也不要再往仓库或共享目录放打包产物。
 
 ```bash
-# 构建机
-./deploy/build-offline.sh 1.0.0                  # 产出 dist/dsj-helper-offline-1.0.0.tgz
-# 内网服务器
-tar xzf dsj-helper-offline-1.0.0.tgz && cd dsj-helper-offline-1.0.0 && docker load -i images/*.tar
-cd deploy && ./install.sh
+# 服务器
+git clone <仓库地址> dsj-helper && cd dsj-helper
+cp deploy/.env.example deploy/.env && vi deploy/.env     # DB_* / APP_BASE_URL / HTTP_PORT / SECRET_KEY / MASTER_KEY
+docker compose -f deploy/compose.yaml up -d --build      # 或在构建机构建镜像后推送镜像仓库再 pull
 ```
 
 详见 [docs/13-部署与运维.md](docs/13-部署与运维.md)。
