@@ -112,13 +112,36 @@ def get_or_404(db: Session, file_id: int) -> FileObject:
     return row
 
 
+_EXT_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+}
+
+
+def _mime_from_name(name: str | None) -> str | None:
+    """按扩展名推断 mime（部分客户端上传时不带 Content-Type，row.mime 会是空）。"""
+    ext = (name or "").lower().rsplit(".", 1)[-1]
+    return _EXT_MIME.get(ext)
+
+
 def read_content(db: Session, file_id: int) -> tuple[bytes, str, FileObject]:
     row = get_or_404(db, file_id)
     try:
         data, mime = get_store().get(row.object_key)
     except AppError:
         raise not_found("文件") from None
-    return data, (row.mime or mime or "application/octet-stream"), row
+    # 顺序：上传时记录的 mime → 存储层返回的 mime → 按文件名推断 → 兜底。
+    # 这里若直接回落 octet-stream，图片会被当成附件（Content-Disposition=attachment），
+    # 一旦浏览器开始"下载"而不是内联渲染，正文里 `<img>` 就看不到图。
+    if not row.mime and not mime:
+        mime = _mime_from_name(row.filename)
+    resolved = row.mime or mime or "application/octet-stream"
+    if resolved == "application/octet-stream":
+        resolved = _mime_from_name(row.filename) or resolved
+    return data, resolved, row
 
 
 def can_read(db: Session, user: Any, row: FileObject) -> bool:
