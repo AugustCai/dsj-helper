@@ -271,6 +271,7 @@ def load_datasource_conf(db: Session, ds_id: int) -> DataSourceConf:
         conn_options=dict(_value(ds, "conn_options", default=None) or {}),
         dialect_json=dict(_value(ds, "dialect_json", default=None) or {}),
         extra_json=dict(_value(ds, "extra_json", default=None) or {}),
+        readonly=True if _value(ds, "readonly", default=True) is None else bool(_value(ds, "readonly", default=True)),
     )
 
 

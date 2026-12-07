@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.adapters.base import assert_readonly_sql
 from app.core.errors import AppError, conflict, not_found, validation_error
 from app.core.logging import get_logger
 from app.core.pagination import apply_sort
@@ -55,6 +56,7 @@ def serialize_ds(ds: Datasource, resource_count: int | None = None) -> dict[str,
         "pg_dialect": ds.pg_dialect,
         "description": ds.description,
         "enabled": bool(ds.enabled),
+        "readonly": True if ds.readonly is None else bool(ds.readonly),
         "resource_count": int(resource_count or 0),
         "created_at": as_iso(ds.created_at),
         "updated_at": as_iso(ds.updated_at),
@@ -176,7 +178,16 @@ def delete_ds(db: Session, ds_id: int) -> None:
 
 
 # ====================================================================== 连接
-def _conn_params(ds_type: str, host: str, port: int, database: str | None, username: str | None, password: str, conn_options: dict | None) -> dict[str, Any]:
+def _conn_params(
+    ds_type: str,
+    host: str,
+    port: int,
+    database: str | None,
+    username: str | None,
+    password: str,
+    conn_options: dict | None,
+    readonly: bool = True,
+) -> dict[str, Any]:
     """统一连接参数（不含敏感信息日志）。"""
     opts = conn_options or {}
     timeout = int(opts.get("timeout_sec") or CONNECT_TIMEOUT_SEC)
@@ -190,6 +201,8 @@ def _conn_params(ds_type: str, host: str, port: int, database: str | None, usern
         "password": password or "",
         "timeout": timeout,
         "ssl": bool(opts.get("ssl")),
+        # 只读账号开关（数据源 `readonly`）：默认 True → 会话强制只读
+        "readonly": bool(readonly),
     }
 
 
@@ -209,7 +222,15 @@ def _mysql_connect(p: dict[str, Any]):
     }
     if p["database"]:
         kwargs["database"] = p["database"]
-    return pymysql.connect(**kwargs)
+    conn = pymysql.connect(**kwargs)
+    # 连接测试/方言探测同样受「只读账号」开关控制：默认只读（Doris 老版本不支持该语句时忽略，SQL 仍逐条校验）
+    if p.get("readonly", True):
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET SESSION TRANSACTION READ ONLY")
+        except Exception:  # noqa: BLE001 - Doris/MySQL 5.6 等不识别该语句，不影响只读承诺（SQL 仍经校验）
+            pass
+    return conn
 
 
 def _pg_connect(p: dict[str, Any]):
@@ -221,13 +242,20 @@ def _pg_connect(p: dict[str, Any]):
         "user": p["user"],
         "password": p["password"],
         "connect_timeout": p["timeout"],
-        "options": f"-c statement_timeout={p['timeout'] * 1000}",
+        # 会话只读（与 adapters/pg.py 同口径）：默认强制只读，写操作在源库侧直接被拒绝；关闭开关则用读写会话
+        "options": f"-c statement_timeout={p['timeout'] * 1000}"
+        + (" -c default_transaction_read_only=on" if p.get("readonly", True) else ""),
     }
     if p["database"]:
         kwargs["dbname"] = p["database"]
     if p["ssl"]:
         kwargs["sslmode"] = "require"
-    return psycopg2.connect(**kwargs)
+    conn = psycopg2.connect(**kwargs)
+    try:
+        conn.set_session(readonly=bool(p.get("readonly", True)), autocommit=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return conn
 
 
 def _connect(p: dict[str, Any]):
@@ -236,6 +264,16 @@ def _connect(p: dict[str, Any]):
     if p["type"] in ("pgsql", "libra"):
         return _pg_connect(p), "pgsql"
     raise validation_error(f"不支持的数据源类型：{p['type']}")
+
+
+def _readonly_execute(cur, sql: str, params: Any = None, *, kind: str = ""):
+    """执行一条只读语句：先过统一只读闸门（与巡检适配器同一把尺子），再执行。"""
+    assert_readonly_sql(sql)
+    if params is None:
+        cur.execute(sql)
+    else:
+        cur.execute(sql, params)
+    return cur.fetchall() if cur.description else []
 
 
 def _classify_error(exc: Exception) -> str:
@@ -263,6 +301,7 @@ def test_connection(
     username: str | None = None,
     password: str | None = None,
     conn_options: dict | None = None,
+    readonly: bool = True,
 ) -> dict[str, Any]:
     """连接测试（可传未保存配置）。返回 {ok, latency_ms, server_version, message, error_type}。"""
     if ds_type not in DS_TYPES:
@@ -270,21 +309,20 @@ def test_connection(
     port = port or DEFAULT_PORTS.get(ds_type)
     if not port:
         return {"ok": False, "latency_ms": None, "server_version": None, "message": "端口必填", "error_type": "params"}
-    params = _conn_params(ds_type, host, port, database, username, password or "", conn_options)
+    params = _conn_params(ds_type, host, port, database, username, password or "", conn_options, readonly=readonly)
     started = time.perf_counter()
     conn = None
     try:
         conn, kind = _connect(params)
         cur = conn.cursor()
         if kind == "mysql":
-            cur.execute("SELECT VERSION()")
-            version = str(cur.fetchone()[0])
+            rows = _readonly_execute(cur, "SELECT VERSION()", kind=kind)
+            version = str(rows[0][0]) if rows else ""
         else:
-            cur.execute("SELECT version()")
-            version = str(cur.fetchone()[0])
+            rows = _readonly_execute(cur, "SELECT version()", kind=kind)
+            version = str(rows[0][0]) if rows else ""
             try:
-                cur.execute("SHOW server_version_num")
-                _ = cur.fetchone()
+                _readonly_execute(cur, "SHOW server_version_num", kind=kind)
             except Exception:  # noqa: BLE001 - PG9.2 无该配置项，忽略
                 conn.rollback()
         cur.close()
@@ -323,6 +361,7 @@ def test_saved(db: Session, ds_id: int) -> dict[str, Any]:
         username=ds.username,
         password=_resolve_password(ds),
         conn_options=ds.conn_options,
+        readonly=getattr(ds, "readonly", True),
     )
     _apply_test_result(db, ds, result)
     db.commit()
@@ -352,6 +391,7 @@ def test_unsaved(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
         username=payload.get("username") if payload.get("username") is not None else (stored.username if stored else None),
         password=password,
         conn_options=payload.get("conn_options") or (stored.conn_options if stored else None),
+        readonly=payload.get("readonly") if payload.get("readonly") is not None else (getattr(stored, "readonly", True) if stored else True),
     )
     if stored is not None:
         _apply_test_result(db, stored, result)
@@ -375,7 +415,10 @@ def _detect_pg_dialect(version_num: int | None, version_text: str | None = None)
 def probe(db: Session, ds_id: int) -> dict[str, Any]:
     """方言/版本探测：pgsql/libra 返回 server_version_num 并判断 pg_legacy(<10)/pg10。"""
     ds = get_ds(db, ds_id)
-    params = _conn_params(ds.type, ds.host, ds.port, ds.database_name, ds.username, _resolve_password(ds), ds.conn_options)
+    params = _conn_params(
+        ds.type, ds.host, ds.port, ds.database_name, ds.username, _resolve_password(ds), ds.conn_options,
+        readonly=getattr(ds, "readonly", True),
+    )
     started = time.perf_counter()
     conn = None
     try:
@@ -384,36 +427,31 @@ def probe(db: Session, ds_id: int) -> dict[str, Any]:
         caps: dict[str, Any] = {}
         version_num: int | None = None
         if kind == "mysql":
-            cur.execute("SELECT VERSION()")
-            version = str(cur.fetchone()[0])
-            cur.execute("SELECT @@version_comment")
-            row = cur.fetchone()
-            caps["version_comment"] = row[0] if row else None
+            rows = _readonly_execute(cur, "SELECT VERSION()", kind=kind)
+            version = str(rows[0][0]) if rows else ""
+            rows = _readonly_execute(cur, "SELECT @@version_comment", kind=kind)
+            caps["version_comment"] = rows[0][0] if rows else None
             caps["is_doris"] = bool(caps.get("version_comment") and "doris" in str(caps["version_comment"]).lower())
             dialect = "doris" if (ds.type == "doris" or caps["is_doris"]) else "mysql"
-            cur.execute("SHOW DATABASES")
-            caps["database_count"] = len(cur.fetchall())
+            caps["database_count"] = len(_readonly_execute(cur, "SHOW DATABASES", kind=kind))
         else:
             try:
-                cur.execute("SHOW server_version_num")
-                row = cur.fetchone()
-                version_num = int(row[0]) if row else None
+                rows = _readonly_execute(cur, "SHOW server_version_num", kind=kind)
+                version_num = int(rows[0][0]) if rows else None
             except Exception:  # noqa: BLE001 - PG 9.2 无该 GUC，回退解析 version()
                 conn.rollback()
             if version_num is None:
-                cur.execute("SELECT current_setting('server_version')")
-                row = cur.fetchone()
-                version = str(row[0]) if row else "0"
+                rows = _readonly_execute(cur, "SELECT current_setting('server_version')", kind=kind)
+                version = str(rows[0][0]) if rows else "0"
                 version_num = _version_text_to_num(version)
             else:
-                cur.execute("SELECT version()")
-                version = str(cur.fetchone()[0])
+                rows = _readonly_execute(cur, "SELECT version()", kind=kind)
+                version = str(rows[0][0]) if rows else ""
             dialect = _detect_pg_dialect(version_num, version)
             caps["is_libra"] = ds.type == "libra" or "libra" in version.lower() or version_num < 100000
             try:
-                cur.execute("SELECT current_schema()")
-                row = cur.fetchone()
-                caps["current_schema"] = row[0] if row else None
+                rows = _readonly_execute(cur, "SELECT current_schema()", kind=kind)
+                caps["current_schema"] = rows[0][0] if rows else None
             except Exception:  # noqa: BLE001
                 conn.rollback()
         cur.close()
@@ -472,7 +510,10 @@ def _version_text_to_num(text: str) -> int | None:
 def list_objects(db: Session, ds_id: int, schema: str | None = None) -> list[dict[str, Any]]:
     """列出数据源下的表/视图（V1：批量纳管用）。"""
     ds = get_ds(db, ds_id)
-    params = _conn_params(ds.type, ds.host, ds.port, ds.database_name, ds.username, _resolve_password(ds), ds.conn_options)
+    params = _conn_params(
+        ds.type, ds.host, ds.port, ds.database_name, ds.username, _resolve_password(ds), ds.conn_options,
+        readonly=getattr(ds, "readonly", True),
+    )
     conn = None
     try:
         conn, kind = _connect(params)
@@ -481,14 +522,14 @@ def list_objects(db: Session, ds_id: int, schema: str | None = None) -> list[dic
         if kind == "mysql":
             db_name = schema or ds.database_name
             if not db_name:
-                cur.execute("SHOW DATABASES")
-                names = [r[0] for r in cur.fetchall() if r[0] not in ("information_schema", "mysql", "performance_schema", "sys")]
+                names = [r[0] for r in _readonly_execute(cur, "SHOW DATABASES", kind=kind) if r[0] not in ("information_schema", "mysql", "performance_schema", "sys")]
                 for n in names[:100]:
                     out.extend(_mysql_tables(cur, n))
             else:
                 out.extend(_mysql_tables(cur, db_name))
         else:
-            cur.execute(
+            pg_rows = _readonly_execute(
+                cur,
                 """
                 SELECT table_schema, table_name, table_type
                 FROM information_schema.tables
@@ -498,8 +539,9 @@ def list_objects(db: Session, ds_id: int, schema: str | None = None) -> list[dic
                 LIMIT %s
                 """,
                 (schema, schema, MAX_COUNT),
+                kind=kind,
             )
-            for sch, name, ttype in cur.fetchall():
+            for sch, name, ttype in pg_rows:
                 out.append(
                     {
                         "schema_name": sch,
@@ -521,10 +563,12 @@ def list_objects(db: Session, ds_id: int, schema: str | None = None) -> list[dic
 
 
 def _mysql_tables(cur, db_name: str) -> list[dict[str, Any]]:
-    cur.execute(
+    rows = _readonly_execute(
+        cur,
         "SELECT table_name, table_type, table_comment FROM information_schema.tables "
         "WHERE table_schema = %s ORDER BY table_name LIMIT %s",
         (db_name, MAX_COUNT),
+        kind="mysql",
     )
     return [
         {
@@ -533,5 +577,5 @@ def _mysql_tables(cur, db_name: str) -> list[dict[str, Any]]:
             "object_type": "VIEW" if str(ttype).upper() == "VIEW" else "TABLE",
             "comment": (comment or None),
         }
-        for name, ttype, comment in cur.fetchall()
+        for name, ttype, comment in rows
     ]

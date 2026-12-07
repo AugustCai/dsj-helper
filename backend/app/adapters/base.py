@@ -1,9 +1,12 @@
 """数据源适配器 SPI（docs/05 §1）。
 
 设计要点：
-- **只读**：所有 SQL 由模板 + 标识符白名单转义生成，不拼接任意用户 SQL；
-  会话层强制只读（PG: `default_transaction_read_only=on` / `SET TRANSACTION READ ONLY`；
-  MySQL: `SET SESSION TRANSACTION READ ONLY` + 只跑 SELECT/SHOW）。
+- **只读（硬承诺：本系统绝不写任何数据源）**：三重保证
+  ① SQL 只由模板 + 标识符白名单转义生成，不拼接任意用户 SQL；
+  ② 每条要执行的语句都过 `assert_readonly_sql()`（首关键字 SELECT/SHOW/DESC、禁止 `;`、
+     禁止任何写/锁/DDL/文件/会话关键字；模板被 `dialect_json.templates` 覆盖时同样校验）；
+  ③ 会话层强制只读（PG: `default_transaction_read_only=on` / `SET TRANSACTION READ ONLY`；
+     MySQL: `SET SESSION TRANSACTION READ ONLY`），源库侧兜底拒绝写。
 - **轻**：默认用估算 + MAX(col)，尽量命中索引；COUNT(*) 仅在策略允许时执行。
 - **稳**：三层超时（驱动 read_timeout / statement_timeout / 上层 future 超时）；
   错误统一分类为 `conn/auth/permission/timeout/sql/unsupported`，并**脱敏**（绝不回显密码、连接串）。
@@ -117,6 +120,8 @@ class DataSourceConf:
     conn_options: dict[str, Any] = field(default_factory=dict)
     dialect_json: dict[str, Any] | None = None
     extra_json: dict[str, Any] | None = None
+    # 只读账号（数据源配置项 `readonly`）：True → 会话强制只读（默认）；False → 读写会话
+    readonly: bool = True
 
     def safe_repr(self) -> str:
         return f"<DataSourceConf id={self.id} type={self.type} host={self.host}>"
@@ -357,6 +362,83 @@ def classify_error(exc: BaseException) -> str:
     if name in {"SQLError", "SQLParseError"}:
         return ErrorType.SQL.value
     return ErrorType.UNKNOWN.value
+
+
+# ------------------------------------------------------------------------------- 只读闸门
+# `dialect_json.templates` 允许覆盖 SQL 模板；历史实现只检查**首关键字**是 SELECT/SHOW/DESC，
+# 但 SELECT 尾部可以挂写操作——`SELECT ... INTO OUTFILE/DUMPFILE`（MySQL，写服务器文件）、
+# `SELECT ... INTO 新表`（PG，建表）、`SELECT ... FOR UPDATE`（加锁）；`SHOW` 与多语句 `;` 同样可被利用。
+# 本系统承诺**绝不写数据源**，因此发往源库的每条语句都必须：
+#   ① 整条语句首关键字是 SELECT/SHOW/DESC（不允许以括号/额外语句开头）；
+#   ② 不含 `;`（杜绝多语句）与任何写/锁/DDL/文件关键字（字符串字面量与注释先剔除再判定）；
+#   ③ 不在 MySQL 8.0 语法上依赖尾部只读子句之外的写法。
+# 这是与"会话只读（PG default_transaction_read_only / MySQL TRANSACTION READ ONLY）"并列的第二道闸，
+# 任一失效另一道仍在；**不得**为了兼容个别模板而放宽本闸门。
+
+# 首关键字：允许 `(SELECT ...)` 这种从子查询起步的只读写法
+_READONLY_HEAD_RE = re.compile(r"^\s*\(*\s*(select|show|desc|describe)\b", re.IGNORECASE)
+
+_UNSAFE_SQL_WORDS = (
+    # 写数据
+    "insert\s+into", "insert\s+ignore", "update\s+\S+\s+set", "delete\s+from", "replace\s+into",
+    "merge\s+into", "upsert", "truncate",
+    # 改结构 / 改库对象
+    "(?<!\bshow\s)create\s+(?:or\s+replace\s+)?(?:temporary\s+|unique\s+|algorithm\s*=\S+\s+|definer\s*=\s*\S+\s+)?"
+    "(?:table|database|schema|index|view|user|role|trigger|function|procedure|sequence|extension|type|domain|"
+    "materialized|tablespace|server|event|publication|subscription|foreign\s+table)",
+    "alter\s+(?:table|database|schema|user|role|view|index|sequence|system|event)",
+    "drop\s+(?:table|database|schema|index|view|user|role|trigger|function|procedure|sequence|extension|type|"
+    "materialized|tablespace|server|event|owned)",
+    "rename\s+(?:table|column|index)", "grant\s", "revoke\s", "comment\s+on",
+    # 文件与数据外带
+    "into\s+(?:outfile|dumpfile)", "outfile", "dumpfile", "into\s+(?:table\s+)?\S+\s+from\s",
+    "copy\s+\S+\s+(?:to|from)\s+'", "load\s+(?:data|xml)", "into\s+(?:temporary\s+)?table",
+    # 锁 / 事务 / 会话 / 过程 / 运维命令
+    "for\s+(?:update|share|no\s+key\s+update|key\s+share)", "lock\s+(?:in\s+share\s+mode|tables)",
+    "unlock\s+tables", "start\s+transaction", "begin\s*(?:;|work|transaction)", "commit\b", "rollback\b",
+    "savepoint", "set\s+(?:session|global|local|names|@|autocommit|transaction|sql_|character)", "reset\b",
+    "call\s+\S+\s*\(", "do\s+\S", "prepare\b", "execute\s+\S+\s+using", "handler\s+\S+\s+open",
+    "analyze\b", "optimize\s+table", "repair\s+table", "checksum\s+table", "flush\s", "purge\s",
+    "install\s+plugin", "uninstall\s+plugin", "shutdown", "kill\s", "inherit\b", "vacuum\b",
+    "listen\b", "notify\b", "refresh\s+materialized", "discard\s+all", "checkpoint\b",
+)
+_UNSAFE_SQL_RE = re.compile("(" + "|".join(_UNSAFE_SQL_WORDS) + ")", re.IGNORECASE)
+
+_COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\n]*|#[^\n]*", re.S)
+_STRING_RE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
+
+
+def _sql_for_check(sql: str) -> str:
+    """剔除注释与字符串字面量（`WHERE type='delete'` 不应误判），并折叠空白。"""
+    text = _COMMENT_RE.sub(" ", sql or "")
+    text = _STRING_RE.sub("''", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def assert_readonly_sql(sql: str) -> None:
+    """**唯一**的只读校验入口（MySQL/PG/Doris/Libra 共用）。不合法抛 AdapterError(unsupported)。"""
+    body = _sql_for_check(sql)
+    if not body:
+        return  # 空语句不会发给源库，静默放行
+    if ";" in body:
+        raise AdapterError(ErrorType.UNSUPPORTED.value, "只读保护：不允许一次执行多条语句（包含 `;`）")
+    if not _READONLY_HEAD_RE.match(body):
+        raise AdapterError(
+            ErrorType.UNSUPPORTED.value, "只读保护：适配器只允许 SELECT / SHOW / DESC 只读语句"
+        )
+    # SHOW CREATE TABLE / SHOW CREATE VIEW 是读元数据：先剥掉 "SHOW CREATE <obj>" 的 CREATE 前缀再判定
+    body_for_words = re.sub(r"^(\s*\(*\s*show\s+)create\s+", r"\1", body, flags=re.IGNORECASE)
+    m = _UNSAFE_SQL_RE.search(body_for_words)
+    if m:
+        word = " ".join(m.group(1).split()).upper()
+        raise AdapterError(
+            ErrorType.UNSUPPORTED.value,
+            f"只读保护：语句包含非只读关键字 `{word}`，本系统不允许写数据源",
+        )
+
+
+# 兼容旧名（外部可能有引用）
+assert_unsafe_sql = assert_readonly_sql
 
 
 class AdapterError(Exception):
@@ -714,6 +796,10 @@ class TableAdapter(BaseAdapter):
         timeout_sec = max(1, int(req.budget.timeout_sec or req.resource.timeout_sec or 10))
         checked_at = utc_now()
         try:
+            # 第二道闸：模板可被 `dialect_json.templates` 覆盖，这里对**最终要执行的每条 SQL** 再过一次只读校验，
+            # 不依赖子类 `_execute` 自觉调用（将来新增方言忘了校验也拦得住）。
+            for sql in sqls:
+                assert_readonly_sql(sql)
             result_sets = self._execute(ds, sqls, timeout_sec)
         except AdapterError as exc:
             return self.failure(exc.error_type, exc.message, self._elapsed_ms(start), ds)
@@ -736,6 +822,16 @@ class TableAdapter(BaseAdapter):
             validate_ident(req.resource.schema_name, "schema 名")
         if req.resource.time_column:
             validate_ident(req.resource.time_column, "时间列")
+        # 模板里的占位符只允许来自 `_fmt_ctx`（table/table_full/schema/col/raw_col），
+        # 防止 `dialect_json.templates` 覆盖时写入其它字段。
+        ds = req.ds
+        allowed = {"table", "table_full", "schema", "col", "raw_col", "count_expr"}
+        for key, raw in (self.templates(ds) or {}).items():
+            if not isinstance(raw, str) or "{" not in raw:
+                continue
+            for field in re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", raw):
+                if field not in allowed:
+                    raise ValueError(f"模板 {key} 使用了不允许的占位符：{{{field}}}")
 
     def _build_result(
         self, req: ProbeRequest, result_sets: list[tuple[list[tuple], list[str]]], meta: dict[str, Any]

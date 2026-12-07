@@ -51,6 +51,13 @@ class Datasource(PkMixin, TimestampMixin, Base):
     last_check_msg: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="最近检测结果")
     server_version: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="服务端版本（探测结果）")
     pg_dialect: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="pgsql/libra 方言：pg_legacy(<10)/pg10")
+    readonly: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+        comment="只读账号：巡检会话强制只读（默认 1；关闭则使用读写会话，仅在有『可写』特需时关闭）",
+    )
     description: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="说明")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", comment="是否启用")
     created_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="创建人")

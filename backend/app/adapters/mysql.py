@@ -5,7 +5,8 @@ docs/05 §2.1：
 - 全量计数：exact=COUNT(*) / estimate=information_schema.TABLES.TABLE_ROWS / partition=分区行数汇总 / none；
 - 分区：information_schema.PARTITIONS（Doris 覆盖为 SHOW PARTITIONS）；
 - 超时：连接 read_timeout + `SET SESSION MAX_EXECUTION_TIME`（8.0+）+ 上层 future 超时；
-- 只读：`SET SESSION TRANSACTION READ ONLY` + 仅执行 SELECT/SHOW/DESC。
+- 只读：`base.assert_readonly_sql()`（整条语句校验：仅 SELECT/SHOW/DESC，禁 `;` 与写/锁/文件关键字）
+  + `SET SESSION TRANSACTION READ ONLY`。
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from app.adapters.base import (
     sanitize_error_message,
     validate_ident,
 )
+from app.adapters.base import assert_readonly_sql as base_assert_readonly_sql
 
 
 def _pymysql() -> Any:
@@ -76,8 +78,23 @@ class MySQLAdapter(TableAdapter):
             kwargs["ssl"] = ssl
         return pymysql.connect(**kwargs)
 
-    def _execute(self, ds: DataSourceConf, sqls: list[str], timeout_sec: int) -> list[tuple[list[tuple], list[str]]]:
-        """执行一组只读 SQL；每个 SQL 独立 cursor，失败即分类抛出 AdapterError。"""
+    def _execute(
+        self,
+        ds: DataSourceConf,
+        sqls: list[str],
+        timeout_sec: int,
+        *,
+        readonly_session: bool = True,
+    ) -> list[tuple[list[tuple], list[str]]]:
+        """执行一组只读 SQL；每个 SQL 独立 cursor，失败即分类抛出 AdapterError。
+
+        只读会话由数据源的 `readonly` 开关决定：
+        - `readonly=True`（默认）：`SET SESSION TRANSACTION READ ONLY`，源库侧拒绝任何写；
+        - `readonly=False`：跳过该语句（运维明确声明该账号可写时才会这样配）。
+        `readonly_session=False` 仅供 `test_connection` 使用（Doris 老版本不认该语句，而连接测试必须先能查版本）；
+        SQL 本身始终过只读校验，与开关无关。
+        """
+        force_readonly = readonly_session and bool(ds.readonly)
         for sql in sqls:
             self.assert_readonly_sql(sql)
         conn = None
@@ -85,8 +102,9 @@ class MySQLAdapter(TableAdapter):
         try:
             conn = self._connect(ds, timeout_sec)
             with conn.cursor() as cur:
-                with contextlib.suppress(Exception):
-                    cur.execute("SET SESSION TRANSACTION READ ONLY")
+                if force_readonly:
+                    with contextlib.suppress(Exception):
+                        cur.execute("SET SESSION TRANSACTION READ ONLY")
                 with contextlib.suppress(Exception):
                     cur.execute(f"SET SESSION MAX_EXECUTION_TIME={max(1, timeout_sec) * 1000}")
                 for sql in sqls:
@@ -106,21 +124,22 @@ class MySQLAdapter(TableAdapter):
 
     @staticmethod
     def assert_readonly_sql(sql: str) -> None:
-        head = _READONLY_PREFIX_RE.sub("", sql).strip().lower()
-        if not (head.startswith("select") or head.startswith("show") or head.startswith("desc")):
-            raise AdapterError(ErrorType.UNSUPPORTED.value, "适配器只允许 SELECT/SHOW 只读语句")
+        """只读校验统一走 `base.assert_readonly_sql`（整条语句 + 禁止写/锁/DDL/多语句）。"""
+        base_assert_readonly_sql(sql)
 
     # ---------------------------------------------------------------- 连接测试
     def test_connection(self, ds: DataSourceConf) -> TestResult:
         start = time.monotonic()
         conn = None
         try:
-            conn = self._connect(ds, int((ds.conn_options or {}).get("timeout_sec") or 5))
-            with conn.cursor() as cur:
-                cur.execute("SELECT VERSION()")
-                row = cur.fetchone()
-                version = str(row[0]) if row else ""
-                cur.execute("SELECT 1")
+            result = self._execute(
+                ds,
+                ["SELECT VERSION() AS version", "SELECT 1 AS ok"],
+                int((ds.conn_options or {}).get("timeout_sec") or 5),
+                readonly_session=False,
+            )
+            rows = result[0][0] if result else []
+            version = str(rows[0][0]) if rows else ""
             return TestResult(
                 ok=True,
                 latency_ms=int((time.monotonic() - start) * 1000),

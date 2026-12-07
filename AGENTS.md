@@ -257,6 +257,7 @@ dsj-helper/
 
 1. **数据范围强制在服务端**：资源/预警/任务/看板统计一律经 `apply_resource_scope` 等过滤，禁止信任前端传参。
 2. **巡检只读且限量**：适配器使用只读会话 + `statement_timeout` + 每数据源并发信号量；大表默认估算计数（`count_strategy=auto`）。
+   - **绝不写数据源（硬承诺）**：所有发往源库的 SQL 必须过 `app/adapters/base.py:assert_readonly_sql()`（首关键字 SELECT/SHOW/DESC、禁 `;`、禁写/DDL/`INTO OUTFILE|DUMPFILE`/`FOR UPDATE`/`SET SESSION` 等关键字，先剔除字面量与注释），`probe()` 组装出的业务 SQL 在执行前会再校验一遍（只读会话设置语句在 `_execute` 内部、不经该闸门）；`dialect_json.templates` 模板覆盖同样受限（占位符白名单 `{table}{table_full}{schema}{col}{raw_col}{count_expr}`）；数据源配置项 `readonly`（默认 1）决定会话是否强制只读，**但只影响会话、绝不影响闸门**：关闭只读账号也照样过 `assert_readonly_sql()`。**任何新增方言或执行入口都必须调用该闸门**，回归用例 `tests/test_adapter_readonly.py`。
 3. **更新模式 A/B/C**：A 只记最近更新时间；B 记每日增量；C 记每次增量 + 全表量 + 轨迹 + 分区差异。
 4. **预警口径 = 同比**：`ratio = 本期/上期`，`<=deviation_factor_low` 骤降 / `>=deviation_factor_high` 激增，且绝对变化 `>= min_abs_rows`；上期缺失/为 0 回退滚动基线；学习期不告警；同源同类同日只保留一条 open（`dedup_key`）。
 5. **任务协作 = 一人编辑多人查看**：`task_edit_lock`（心跳 30s、TTL 90s、可请求移交）；**每次保存（自动保存与手动）都写 `task_edit_log`**（操作人/时间/±行数/摘要/unified diff），并同步审计摘要。

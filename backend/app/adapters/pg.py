@@ -8,7 +8,8 @@
 - 估算用 `pg_class.reltuples`（需 owner 或 pg_read_all_stats）；
 - 分区：继承子表（`pg_inherits`），父表 COUNT(*) 会扫全部子表 → 优先对**最新子分区**取 MAX/COUNT。
 
-安全：会话强制 `default_transaction_read_only=on`，执行时再 `SET TRANSACTION READ ONLY`；
+安全：`base.assert_readonly_sql()` 整条语句校验（禁 `SELECT ... INTO 新表`/`FOR UPDATE`/多语句/DDL）；
+会话强制 `default_transaction_read_only=on`，执行时再 `SET TRANSACTION READ ONLY`；
 标识符白名单 + 双引号转义；search_path 固定为 `{schema},public` 防注入查错 schema。
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ from app.adapters.base import (
     sanitize_error_message,
     validate_ident,
 )
+from app.adapters.base import assert_readonly_sql as base_assert_readonly_sql
 
 
 def _psycopg2() -> Any:
@@ -84,7 +86,8 @@ class PGAdapter(TableAdapter):
             "connect_timeout": connect_timeout,
             "options": build_pg_options(
                 statement_timeout_ms=statement_timeout_ms,
-                read_only=True,
+                # 只读账号（默认）：default_transaction_read_only=on；关闭时由 set_session 决定
+                read_only=bool(ds.readonly),
                 search_path=self._search_path(ds, schema),
             ),
             "application_name": "dsj-inspect",
@@ -104,10 +107,11 @@ class PGAdapter(TableAdapter):
         results: list[tuple[list[tuple], list[str]]] = []
         try:
             conn = self._connect(ds, timeout_sec, schema)
-            conn.set_session(readonly=True, autocommit=False)
+            conn.set_session(readonly=bool(ds.readonly), autocommit=False)
             with conn.cursor() as cur:
-                with contextlib.suppress(Exception):
-                    cur.execute("SET TRANSACTION READ ONLY")
+                if ds.readonly:
+                    with contextlib.suppress(Exception):
+                        cur.execute("SET TRANSACTION READ ONLY")
                 for sql in sqls:
                     cur.execute(sql)
                     rows = list(cur.fetchall()) if cur.description else []
@@ -128,9 +132,8 @@ class PGAdapter(TableAdapter):
 
     @staticmethod
     def assert_readonly_sql(sql: str) -> None:
-        head = re.sub(r"^\s*(?:/\*.*?\*/\s*)*", "", sql, flags=re.S).strip().lower()
-        if not (head.startswith("select") or head.startswith("show")):
-            raise AdapterError(ErrorType.UNSUPPORTED.value, "适配器只允许 SELECT/SHOW 只读语句")
+        """只读校验统一走 `base.assert_readonly_sql`（整条语句 + 禁止写/锁/DDL/多语句）。"""
+        base_assert_readonly_sql(sql)
 
     # ---------------------------------------------------------------- 连接测试
     def test_connection(self, ds: DataSourceConf) -> TestResult:
@@ -138,7 +141,7 @@ class PGAdapter(TableAdapter):
         conn = None
         try:
             conn = self._connect(ds, int((ds.conn_options or {}).get("timeout_sec") or 5))
-            conn.set_session(readonly=True, autocommit=True)
+            conn.set_session(readonly=bool(ds.readonly), autocommit=True)
             with conn.cursor() as cur:
                 cur.execute("SHOW server_version_num")
                 row = cur.fetchone()

@@ -165,6 +165,29 @@ class TestApiSweep:
         assert r.status_code == 200 and r.content[:2] == b"PK"
         api.delete(f"/api/v1/datasources/{ds['id']}")
 
+    def test_03b_datasource_readonly_switch_roundtrip(self, api):
+        """回归：数据源「只读账号」开关必须能保存并回读（曾因后端无该字段被静默丢弃）。"""
+        name = f"SWEEP-DS-RO-{uuid.uuid4().hex[:6]}"
+        base = {
+            "name": name, "type": "mysql", "host": os.environ.get("DB_HOST", "127.0.0.1"),
+            "port": int(os.environ.get("DB_PORT", "3306")), "username": "root", "password": "dsj_root_pwd",
+        }
+        r = api.post("/api/v1/datasources", json=base)
+        assert r.status_code == 201, r.text
+        ds = r.json()
+        assert ds["readonly"] is True, f"默认应为只读账号，实际 {ds.get('readonly')!r}"
+
+        r = api.put(f"/api/v1/datasources/{ds['id']}", json={"readonly": False})
+        assert r.status_code == 200 and r.json()["readonly"] is False, r.text
+        assert api.get("/api/v1/datasources").json()
+        row = next(x for x in api.get("/api/v1/datasources").json() if x["id"] == ds["id"])
+        assert row["readonly"] is False, "更新后列表未回读 readonly"
+
+        r = api.put(f"/api/v1/datasources/{ds['id']}", json={"name": name + "-2"})
+        assert r.status_code == 200 and r.json()["readonly"] is False, "不传 readonly 时应保持不变"
+
+        api.delete(f"/api/v1/datasources/{ds['id']}")
+
     def test_04_project_flow(self, api):
         r = api.post("/api/v1/projects", json={"name": f"SWEEP专项{uuid.uuid4().hex[:4]}"})
         assert r.status_code == 201, r.text

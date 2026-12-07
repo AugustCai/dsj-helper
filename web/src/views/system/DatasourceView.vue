@@ -18,8 +18,11 @@
         </el-table-column>
         <el-table-column label="数据源" min-width="180">
           <template #default="{ row }">
-            <div class="bold">{{ row.name }}</div>
-            <div class="text-3 text-12 mono">{{ row.code || `#${row.id}` }}</div>
+            <div class="bold">
+              {{ row.name }}
+              <el-tag v-if="row.readonly !== false" size="small" type="success" effect="plain">只读</el-tag>
+            </div>
+            <div class="text-3 text-12 mono">#{{ row.id }}</div>
           </template>
         </el-table-column>
         <el-table-column label="类型" width="120">
@@ -76,32 +79,20 @@
     <el-drawer v-model="editVisible" :title="editing ? '编辑数据源' : '新建数据源'" size="560px" :close-on-click-modal="false">
       <el-form ref="formRef" :model="form" :rules="rules" label-width="100px">
         <el-form-item label="名称" prop="name"><el-input v-model="form.name" placeholder="如：交易库-Doris" /></el-form-item>
-        <el-form-item label="编码"><el-input v-model="form.code" class="mono" placeholder="可选，唯一标识" /></el-form-item>
         <el-form-item label="类型" prop="type">
           <el-radio-group v-model="form.type" @change="onTypeChange">
             <el-radio-button v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</el-radio-button>
           </el-radio-group>
         </el-form-item>
-        <el-form-item label="连接方式">
-          <el-radio-group v-model="form.connection_mode">
-            <el-radio value="direct">直连（地址+账户）</el-radio>
-            <el-radio value="url">完整 JDBC / DSN 串</el-radio>
-          </el-radio-group>
-        </el-form-item>
 
-        <template v-if="form.connection_mode === 'direct'">
-          <el-form-item label="主机" prop="host">
-            <div class="host-row">
-              <el-input v-model="form.host" placeholder="127.0.0.1 或域名" style="flex: 1" />
-              <el-input-number v-model="form.port" :min="1" :max="65535" :controls-position="'right'" style="width: 120px" />
-            </div>
-          </el-form-item>
-          <el-form-item v-if="needsDatabase" :label="form.type === 'doris' ? 'Catalog/Database' : 'Database'">
-            <el-input v-model="form.database" :placeholder="form.type === 'doris' ? '如 internal（可留空）' : '如 dws'" />
-          </el-form-item>
-        </template>
-        <el-form-item v-else label="连接串" prop="dsn">
-          <el-input v-model="form.dsn" type="textarea" :rows="2" class="mono" :placeholder="dsnPlaceholder" />
+        <el-form-item label="主机" prop="host">
+          <div class="host-row">
+            <el-input v-model="form.host" placeholder="127.0.0.1 或域名" style="flex: 1" />
+            <el-input-number v-model="form.port" :min="1" :max="65535" :controls-position="'right'" style="width: 120px" />
+          </div>
+        </el-form-item>
+        <el-form-item v-if="needsDatabase" :label="form.type === 'doris' ? 'Catalog/Database' : 'Database'">
+          <el-input v-model="form.database" :placeholder="form.type === 'doris' ? '如 internal（可留空）' : '如 dws'" />
         </el-form-item>
 
         <el-form-item label="用户名" :prop="needsAuth ? 'username' : undefined">
@@ -127,9 +118,11 @@
           <el-input-number v-model="form.timeout_sec" :min="1" :max="600" />
           <span class="text-3 unit">秒（单次巡检 SQL 超时）</span>
         </el-form-item>
-        <el-form-item label="读库/从库">
+        <el-form-item label="只读账号">
           <el-switch v-model="form.readonly" />
-          <span class="form-hint inline">只读账号，巡检仅执行 SELECT</span>
+          <span class="form-hint inline">
+            {{ form.readonly ? '开启：巡检/测试连接/探测一律使用只读会话，源库侧拒绝任何写操作' : '关闭：使用读写会话（本系统 SQL 仍只读，仅当该账号需要非只读会话时才关闭）' }}
+          </span>
         </el-form-item>
         <el-form-item label="说明"><el-input v-model="form.description" type="textarea" :rows="2" /></el-form-item>
         <el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item>
@@ -226,18 +219,16 @@ const rows = ref<any[]>([])
 
 const emptyForm = () => ({
   name: '',
-  code: '',
   type: 'mysql',
-  connection_mode: 'direct',
   host: '',
   port: 3306,
   database: '',
-  dsn: '',
   username: '',
   password: '',
   options_text: '',
   timeout_sec: 30,
-  readonly: false,
+  // 默认只读（与后端默认值一致）：新建数据源即按只读账号处理
+  readonly: true,
   description: '',
   enabled: true,
 })
@@ -246,11 +237,6 @@ const form = reactive<any>(emptyForm())
 const needsDatabase = computed(() => ['mysql', 'pgsql', 'doris', 'libra'].includes(form.type))
 const needsAuth = computed(() => true)
 
-const dsnPlaceholder = computed(() => {
-  if (form.type === 'mysql') return 'mysql+pymysql://user:pwd@host:3306/db?charset=utf8mb4'
-  if (form.type === 'doris') return 'mysql+pymysql://user:pwd@host:9030/db'
-  return 'postgresql://user:pwd@host:5432/db'
-})
 const optionsPlaceholder = computed(() =>
   form.type === 'mysql' || form.type === 'doris' ? 'charset=utf8mb4&connect_timeout=10' : 'sslmode=disable&connect_timeout=10',
 )
@@ -310,18 +296,20 @@ function openEdit(row?: any) {
   if (row) {
     Object.assign(form, {
       name: row.name || '',
-      code: row.code || '',
+      // 后端 DatasourceOut 字段口径：database_name / conn_options / readonly（无 code/dsn/timeout_sec 顶层字段）
       type: row.type || 'mysql',
-      connection_mode: row.dsn ? 'url' : 'direct',
-      host: row.host || row.hostname || '',
+      host: row.host || '',
       port: row.port || defaultPort(row.type || 'mysql'),
-      database: row.database || row.db_name || '',
-      dsn: row.dsn || '',
+      database: row.database_name || '',
       username: row.username || '',
       password: '',
-      options_text: row.options_text || (typeof row.options === 'object' && row.options ? Object.entries(row.options).map(([k, v]) => `${k}=${v}`).join('&') : row.options || ''),
-      timeout_sec: row.timeout_sec || 30,
-      readonly: !!row.readonly,
+      options_text: Object.entries(row.conn_options || {})
+        .filter(([k]) => k !== 'timeout_sec')
+        .map(([k, v]) => `${k}=${v}`)
+        .join('&'),
+      timeout_sec: Number(row.conn_options?.timeout_sec) || 30,
+      // 默认只读（与后端 server_default=1 一致）：后端未返回该字段时按"只读"选中
+      readonly: row.readonly !== false,
       description: row.description || '',
       enabled: row.enabled !== false,
     })
@@ -338,21 +326,19 @@ function payload() {
     const [k, ...rest] = kv.split('=')
     if (k && rest.length) options[k.trim()] = rest.join('=').trim()
   }
+  const connOptions: Record<string, unknown> = { ...options }
+  if (form.timeout_sec) connOptions.timeout_sec = Number(form.timeout_sec)
   const body: any = {
     name: form.name,
-    code: form.code || undefined,
     type: form.type,
-    timeout_sec: form.timeout_sec,
-    readonly: form.readonly,
+    host: form.host,
+    port: form.port,
+    database_name: form.database || undefined,
+    conn_options: connOptions,
+    // 「只读账号」开关：后端据此决定巡检/连接测试/探测是否强制只读会话
+    readonly: !!form.readonly,
     description: form.description,
     enabled: form.enabled,
-    options,
-  }
-  if (form.connection_mode === 'url') body.dsn = form.dsn
-  else {
-    body.host = form.host
-    body.port = form.port
-    body.database = form.database || undefined
   }
   if (form.username) body.username = form.username
   if (form.password) body.password = form.password

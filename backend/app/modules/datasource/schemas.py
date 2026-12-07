@@ -20,6 +20,8 @@ class DatasourceBase(BaseModel):
     conn_options: dict[str, Any] | None = None
     description: str | None = Field(default=None, max_length=255)
     enabled: bool = True
+    # 只读账号：True（默认）→ 巡检/连接测试/探测全部强制只读会话；False → 使用读写会话
+    readonly: bool = True
 
     @field_validator("type")
     @classmethod
@@ -47,6 +49,7 @@ class DatasourceUpdateIn(BaseModel):
     conn_options: dict[str, Any] | None = None
     description: str | None = Field(default=None, max_length=255)
     enabled: bool | None = None
+    readonly: bool | None = None
 
     @field_validator("type")
     @classmethod
@@ -70,6 +73,7 @@ class DatasourceTestIn(BaseModel):
     username: str | None = Field(default=None, max_length=128)
     password: str | None = Field(default=None, max_length=512)
     conn_options: dict[str, Any] | None = None
+    readonly: bool | None = None
 
 
 class DatasourceOut(BaseModel):
@@ -92,6 +96,7 @@ class DatasourceOut(BaseModel):
     pg_dialect: str | None = None
     description: str | None = None
     enabled: bool = True
+    readonly: bool = True
     resource_count: int = 0
     created_at: str | None = None
     updated_at: str | None = None
