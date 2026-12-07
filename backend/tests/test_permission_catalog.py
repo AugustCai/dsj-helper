@@ -71,3 +71,36 @@ class TestListPermissionsApi:
 
         codes = {r["code"] for r in list_permissions(db)}
         assert code in codes
+
+
+class TestRoleUserCount:
+    """「角色与权限 → 角色」列表右侧的「N 人」口径。
+
+    回归背景：`RoleOut` 没有 `user_count` 字段，前端只拿到 undefined，
+    页面显示成"- 人"，管理员看不到哪个角色没人用。
+    """
+
+    def test_list_roles_returns_user_count(self, db):
+        from app.modules.user.models import SysRole, SysUser, SysUserRole
+        from app.modules.user.service import list_roles
+
+        role_a = SysRole(code="rc_a", name="统计A", data_scope="SELF", is_builtin=False, sort=90)
+        role_b = SysRole(code="rc_b", name="统计B", data_scope="SELF", is_builtin=False, sort=91)
+        db.add_all([role_a, role_b])
+        db.flush()
+        for i in (1, 2):
+            u = SysUser(username=f"rc_u{i}", display_name=f"统计用户{i}", password_hash="x", status=1)
+            db.add(u)
+            db.flush()
+            db.add(SysUserRole(user_id=u.id, role_id=role_a.id))
+        db.flush()
+
+        rows = {r["code"]: r for r in list_roles(db)}
+        assert rows["rc_a"]["user_count"] == 2
+        assert rows["rc_b"]["user_count"] == 0
+
+    def test_role_schema_accepts_user_count(self):
+        from app.modules.user.schemas import RoleOut
+
+        r = RoleOut(id=1, code="admin", name="管理员", data_scope="ALL", is_builtin=True, user_count=3)
+        assert r.model_dump()["user_count"] == 3

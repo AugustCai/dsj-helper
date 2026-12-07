@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 rm -rf wheels && mkdir -p wheels
 python3 -m pip download -d wheels \
   --timeout 120 --retries 5 \
-  -i "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+  -i "${PIP_INDEX_URL:-https://pypi.org/simple}" \
   --only-binary=:all: \
   --platform manylinux2014_x86_64 \
   --platform manylinux_2_17_x86_64 \

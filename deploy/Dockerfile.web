@@ -12,7 +12,15 @@ RUN npm run build
 FROM nginx:1.27-alpine
 ENV TZ=Asia/Shanghai
 RUN rm -f /etc/nginx/conf.d/default.conf
+# 大文件上传缓冲目录：nginx.conf 的 client_body_temp_path 指向这里，必须由镜像创建
+RUN mkdir -p /var/lib/nginx/body \
+    && chown -R nginx:nginx /var/lib/nginx
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
+# 构建信息（页面内容不变，仅记录本镜像对应哪份代码）
+ARG BUILD_INFO=unknown
+RUN echo "$BUILD_INFO" > /usr/share/nginx/html/build-info.txt
+# 构建期校验 nginx 配置（缺目录/写错指令在这里就失败，而不是等到现场容器起不来）
+RUN nginx -t
 EXPOSE 80
 HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD wget -q -O /dev/null http://127.0.0.1/ || exit 1

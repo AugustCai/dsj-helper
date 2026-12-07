@@ -45,7 +45,10 @@ class Settings(BaseSettings):
     # ---- 安全 ----
     SECRET_KEY: str = "dev-secret-key-change-me-0123456789abcdef"
     MASTER_KEY: str = "dev-master-key-change-me-0123456789abcdef"  # 凭据加密；生产必须替换并备份
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
+    # 登录有效期：前端**不保存 refresh_token**，只有 access_token 不出即为"登录过期"，
+    # 因此 access 直接按 7 天签发（原 120 分钟会让用户每天被迫重登，实际又不支持静默续期）。
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 7 * 24 * 60
+    # refresh 令牌：不用于浏览器静默续期，仅留给后续"记住我/移动端"场景，口径与 access 对齐
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     LOGIN_MAX_FAIL: int = 5
     LOGIN_LOCK_MINUTES: int = 15

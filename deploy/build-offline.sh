@@ -21,6 +21,20 @@ command -v docker >/dev/null || die "未安装 docker"
 docker info >/dev/null 2>&1 || die "docker 未运行"
 [ -d web/node_modules ] || echo "提示：web/node_modules 不存在，将使用 Docker 内构建（推荐）"
 
+# 构建信息：镜像标签里写入 commit，便于现场核对"装的是哪份代码"
+GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+GIT_DIRTY="$(git status --porcelain 2>/dev/null | head -1 || true)"
+[ -n "$GIT_DIRTY" ] && echo -e "\033[1;33m[WARN]\033[0m 工作区有未提交改动，镜像内容将包含这些改动（commit=${GIT_COMMIT}）"
+BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %z')"
+BUILD_INFO="v${VERSION} / commit ${GIT_COMMIT} / ${BUILD_TIME} / ${PLATFORM}"
+echo "构建信息：${BUILD_INFO}"
+
+# 离线包里的版本号必须与镜像标签一致（install.sh 从 .env.example 读 VERSION 并据此查找镜像）
+CUR_ENV_VER="$(grep -s '^VERSION=' deploy/.env.example | cut -d= -f2 || true)"
+if [ "${CUR_ENV_VER:-}" != "$VERSION" ]; then
+  echo -e "\033[1;33m[WARN]\033[0m deploy/.env.example 的 VERSION=${CUR_ENV_VER:-<未设置>} 与本次 ${VERSION} 不一致，已在副本中修正（不修改仓库文件）"
+fi
+
 step "1/6 下载后端依赖 wheel（linux/amd64 + py3.11，用于完全离线安装）"
 if [ "${SKIP_WHEELS:-0}" = "1" ]; then
   echo "SKIP_WHEELS=1，跳过 wheel 下载（镜像构建时将联网 pip install）"
@@ -31,18 +45,25 @@ fi
 step "2/6 构建后端镜像"
 docker build --platform "${PLATFORM}" \
   -f deploy/Dockerfile.api \
-  -t "dsj-helper/api:${VERSION}" \
+  -t "dsj-helper/api:${VERSION}" --build-arg "BUILD_INFO=${BUILD_INFO}" \
+  --label "org.opencontainers.image.version=${VERSION}" \
+  --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
+  --label "org.opencontainers.image.created=${BUILD_TIME}" \
   backend
 
 step "3/6 构建前端镜像"
 docker build --platform "${PLATFORM}" \
   -f deploy/Dockerfile.web \
-  -t "dsj-helper/web:${VERSION}" \
+  -t "dsj-helper/web:${VERSION}" --build-arg "BUILD_INFO=${BUILD_INFO}" \
+  --label "org.opencontainers.image.version=${VERSION}" \
+  --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
+  --label "org.opencontainers.image.created=${BUILD_TIME}" \
   .
 
 step "4/6 校验镜像可启动"
+# 注意：仅校验依赖与静态文件可加载；真正的连通性由 docker compose 启动后的健康检查覆盖
 docker run --rm --platform "${PLATFORM}" "dsj-helper/api:${VERSION}" \
-  sh -c "python -c 'import fastapi, sqlalchemy, pymysql, psycopg2, jwt, bcrypt, apscheduler, redis, minio, alembic, openpyxl, jinja2, croniter; print(\"后端依赖 OK\")'"
+  python -c "import fastapi, sqlalchemy, pymysql, psycopg2, jwt, bcrypt, apscheduler, redis, minio, alembic, openpyxl, jinja2, croniter; print('后端依赖 OK')"
 docker run --rm --platform "${PLATFORM}" "dsj-helper/web:${VERSION}" \
   sh -c "test -f /usr/share/nginx/html/index.html && echo '前端静态文件 OK'"
 
@@ -58,8 +79,24 @@ cp deploy/compose.yaml deploy/.env.example deploy/nginx.conf \
    deploy/install.sh deploy/upgrade.sh deploy/backup.sh deploy/restore.sh \
    "${PKG_DIR}/"
 chmod +x "${PKG_DIR}/"*.sh
+# 离线包内 .env.example 的 VERSION 必须等于本次版本（否则 install.sh 找不到镜像而失败）
+if sed --version >/dev/null 2>&1; then SEDI=(sed -i); else SEDI=(sed -i ''); fi
+"${SEDI[@]}" "s|^VERSION=.*|VERSION=${VERSION}|" "${PKG_DIR}/.env.example"
 # 隐藏文件（.env.example）单独确认一次
 [ -f "${PKG_DIR}/.env.example" ] || die "离线包缺少 .env.example"
+grep -q "^VERSION=${VERSION}$" "${PKG_DIR}/.env.example" || die "离线包 .env.example 版本号写入失败"
+# 校验脚本可被目标 shell 解析（避免换行符/语法问题到现场才暴露）
+for f in "${PKG_DIR}"/*.sh; do bash -n "$f" || die "脚本语法错误：$(basename "$f")"; done
+# 构建清单（现场核对镜像与代码版本）
+cat > "${PKG_DIR}/BUILD-INFO.txt" <<INFO
+版本：${VERSION}
+代码：${GIT_COMMIT}
+构建时间：${BUILD_TIME}
+目标平台：${PLATFORM}
+镜像：
+  dsj-helper/api:${VERSION}
+  dsj-helper/web:${VERSION}
+INFO
 cp docs/13-部署与运维.md "${PKG_DIR}/部署说明-详细版.md" 2>/dev/null || true
 cat > "${PKG_DIR}/README.md" <<MD
 # 运维支撑平台 离线部署包 v${VERSION}
@@ -73,8 +110,12 @@ dsj-helper-offline-${VERSION}/
 ├── .env.example                       # 配置模板（复制为 .env 后修改）
 ├── install.sh                         # 一键安装（推荐）
 ├── upgrade.sh / backup.sh / restore.sh
-└── nginx.conf
+├── nginx.conf
+├── BUILD-INFO.txt                     # 版本 / 代码 commit / 构建时间 / 目标平台
+└── 部署说明-详细版.md                  # docs/13 全文
 \`\`\`
+
+> 本包版本：v${VERSION}　代码：${GIT_COMMIT}　构建时间：${BUILD_TIME}　目标平台：${PLATFORM}
 
 ## 二、部署前置条件
 
@@ -128,12 +169,24 @@ docker compose restart api        # 重启后端
 3. 本系统默认使用 **HTTP**（内网部署），如需 HTTPS 请在 Nginx 层额外配置。
 4. 附件默认存本地卷 \`./data/files\`；如需对象存储，在 .env 设 \`STORAGE_BACKEND=minio\`。
 5. 内网无外网时，AI 功能默认关闭（\`AI_ENABLED=false\`），系统会自动降级为模板生成。
+
+## 六、版本核对（排查"装的是不是新包"）
+
+\`\`\`bash
+cat BUILD-INFO.txt                                     # 包内构建信息
+docker image inspect dsj-helper/web:${VERSION} -f '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+curl -s http://127.0.0.1:<HTTP_PORT>/build-info.txt    # 前端镜像内的构建信息
+docker compose exec api printenv APP_BUILD_INFO        # 后端镜像内的构建信息
+\`\`\`
 MD
 
 tar -czf "${TAR}" -C dist "${PKG_NAME}"
 echo
 echo -e "\033[0;32m离线包已生成：${ROOT}/${TAR}\033[0m"
 echo "大小：$(du -h "${TAR}" | cut -f1)"
-echo "校验：sha256sum ${TAR} > ${TAR}.sha256"
-sha256sum "${TAR}" > "${TAR}.sha256" 2>/dev/null || shasum -a 256 "${TAR}" > "${TAR}.sha256"
+# 校验文件里只写文件名（不带 dist/ 前缀），便于现场把 tar.gz 与 .sha256 放在同一目录后
+# `sha256sum -c` / `shasum -a 256 -c` 直接校验通过
+SHA256="$(sha256sum "${TAR}" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "${TAR}" | cut -d' ' -f1)"
+printf '%s  %s\n' "${SHA256}" "$(basename "${TAR}")" > "${TAR}.sha256"
+echo "校验：cd $(dirname "${TAR}") && sha256sum -c $(basename "${TAR}").sha256"
 cat "${TAR}.sha256"

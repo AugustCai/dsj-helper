@@ -35,6 +35,9 @@ COPY app ./app
 COPY migrations ./migrations
 COPY pytest.ini ./pytest.ini
 COPY scripts ./scripts
+# 构建信息（便于现场核对镜像对应哪份代码）
+ARG BUILD_INFO=unknown
+ENV APP_BUILD_INFO=${BUILD_INFO}
 
 # 非 root 运行
 RUN groupadd --system --gid 10001 dsj \
