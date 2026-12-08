@@ -16,9 +16,15 @@
       <el-card class="login-card" shadow="never">
         <h2>登录</h2>
         <p class="tip">使用平台账号登录，如无账号请联系管理员</p>
-        <el-form ref="formRef" :model="form" :rules="rules" label-position="top" @keyup.enter="onSubmit">
+        <el-form ref="formRef" :model="form" :rules="rules" label-position="top" @submit.prevent>
           <el-form-item label="用户名" prop="username">
-            <el-input v-model="form.username" size="large" placeholder="请输入用户名" :prefix-icon="User" />
+            <el-input
+              v-model="form.username"
+              size="large"
+              placeholder="请输入用户名"
+              :prefix-icon="User"
+              @keyup.enter="onSubmit"
+            />
           </el-form-item>
           <el-form-item label="密码" prop="password">
             <el-input
@@ -28,6 +34,7 @@
               show-password
               placeholder="请输入密码"
               :prefix-icon="Lock"
+              @keyup.enter="onSubmit"
             />
           </el-form-item>
           <el-form-item v-if="needCaptcha" label="验证码" prop="captcha">
@@ -38,6 +45,7 @@
                 placeholder="请输入图中字符"
                 maxlength="6"
                 autocomplete="off"
+                @keyup.enter="onSubmit"
               />
               <img
                 v-if="captchaImage"
@@ -45,9 +53,9 @@
                 class="captcha-img"
                 alt="验证码，点击刷新"
                 title="看不清？点击刷新"
-                @click="refreshCaptcha"
+                @click="refreshCaptcha(true)"
               />
-              <div v-else class="captcha-img captcha-loading" @click="refreshCaptcha">点击加载</div>
+              <div v-else class="captcha-img captcha-loading" @click="refreshCaptcha(true)">点击加载</div>
             </div>
           </el-form-item>
           <el-button type="primary" size="large" class="submit" :loading="loading" @click="onSubmit">登 录</el-button>
@@ -82,14 +90,20 @@ const rules: FormRules = {
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
 }
 
-/** 拉取图形验证码（后端返回 SVG data URI，无需再发图片请求） */
-async function refreshCaptcha() {
+/**
+ * 拉取图形验证码（后端返回 SVG data URI，无需再发图片请求）。
+ *
+ * @param byUser 是否由用户点击图片触发。用户主动换图时必须提示"已换图"，
+ *   否则输入框被清空、图片又变了，用户会以为自己点错了或以为是"过期"。
+ */
+async function refreshCaptcha(byUser = false) {
   captchaImage.value = ''
   try {
     const res = await getCaptcha()
     captchaId.value = res.captcha_id
     captchaImage.value = res.image
     form.captcha = ''
+    if (byUser) ElMessage.info('已更换验证码，请按新图输入')
   } catch {
     // 拉取失败时保留"点击加载"，由用户重试，避免登录被卡死
   }
@@ -127,8 +141,15 @@ async function onSubmit() {
   } catch (e) {
     // 错误文案已由 http.ts 拦截器统一 toast；这里只根据后端标记决定是否显示验证码
     const data = (e as { response?: { data?: { code?: string; detail?: { need_captcha?: boolean } } } })?.response?.data
-    if (data?.code === 'CAPTCHA_INVALID' || data?.detail?.need_captcha) enableCaptcha()
-    else if (data?.code === 'USERNAME_OR_PASSWORD_INCORRECT') form.captcha && void refreshCaptcha()
+    if (data?.detail?.need_captcha) {
+      // 验证码一次性消费：无论填错还是过期，这张图都已作废，必须换新图。
+      // 后端已用不同文案区分"填错"（CAPTCHA_MISMATCH）与"过期"（CAPTCHA_EXPIRED），
+      // 这里不再叠加提示，避免两条 toast 互相盖住。
+      enableCaptcha()
+    } else if (data?.code === 'USERNAME_OR_PASSWORD_INCORRECT') {
+      // 密码错但已填了验证码：这张图也已被消费，同步换图，否则下次必定"已过期"
+      form.captcha && void refreshCaptcha()
+    }
   } finally {
     loading.value = false
   }

@@ -147,15 +147,31 @@ def to_data_uri(svg: str) -> str:
 
 def consume(captcha_id: str | None, answer: str | None) -> bool:
     """校验并消费验证码。无论成败都删除，防止同一图片重复试错。"""
+    return consume_reason(captcha_id, answer) is None
+
+
+def consume_reason(captcha_id: str | None, answer: str | None) -> str | None:
+    """校验并消费验证码，返回失败原因（供上层给出准确提示）。
+
+    返回 `None` 表示校验通过；否则返回下列之一：
+    - `MISSING`：请求没带 captcha_id（前端旧图被刷新/提交空表单）；
+    - `EXPIRED`：缓存里已经没有这条记录（超过 CAPTCHA_TTL_SECONDS，或已被消费过）；
+    - `MISMATCH`：记录还在但答案填错。
+
+    区分 `EXPIRED` 与 `MISMATCH` 很重要：两者都曾统一报"验证码错误或已过期"，
+    用户填错时会误以为图片过期，反复刷新图片而找不到真正原因。
+    无论成败都删除，防止同一张图重复试错。
+    """
     if not captcha_id:
-        return False
+        return "MISSING"
     key = CAPTCHA_KEY.format(captcha_id=captcha_id)
     stored = get_json(key)
     delete(key)
     if not stored:
-        return False
+        return "EXPIRED"
     if not answer:
-        return False
-    return secrets.compare_digest(str(stored.get("digest") or ""), _digest(answer.strip()))
+        return "MISMATCH"
+    ok = secrets.compare_digest(str(stored.get("digest") or ""), _digest(answer.strip()))
+    return None if ok else "MISMATCH"
 
 

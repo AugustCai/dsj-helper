@@ -198,6 +198,19 @@ def _login_fail_count(username: str) -> int:
     return 0
 
 
+def _captcha_error(reason: str) -> tuple[str, str, int, dict[str, Any]]:
+    """验证码失败原因 → (code, message, status, detail)。
+
+    口径：**过期**（缓存里没有记录）与**填错**必须分开提示，否则用户填错时会误以为图片过期，
+    反复刷新图片却永远过不去；`MISSING`（请求没带 captcha_id）也归到过期一侧，提示重新获取。
+    详见 `app/core/captcha.py:consume_reason()`。
+    """
+    detail = {"need_captcha": True, "captcha_reason": reason}
+    if reason == "MISMATCH":
+        return ("CAPTCHA_MISMATCH", f"验证码填写错误，请按图中字符重新输入（{settings.CAPTCHA_TTL_SECONDS // 60} 分钟内有效）", 400, detail)
+    return ("CAPTCHA_EXPIRED", "验证码已过期或已使用，已为您更换新图，请重新输入", 400, detail)
+
+
 def login(
     db: Session,
     username: str,
@@ -218,13 +231,9 @@ def login(
     _check_locked(username)
     if _login_fail_count(username) >= settings.CAPTCHA_TRIGGER_FAILS:
         # 需要验证码：先消费（无论成败都失效，防止同一张图重复试错）
-        if not captcha_core.consume(captcha_id, captcha):
-            raise AppError(
-                "CAPTCHA_INVALID",
-                "验证码错误或已过期，请重新输入",
-                400,
-                {"need_captcha": True},
-            )
+        reason = captcha_core.consume_reason(captcha_id, captcha)
+        if reason is not None:
+            raise AppError(*_captcha_error(reason))
     user = db.execute(select(SysUser).where(SysUser.username == username)).scalars().first()
     if user is None or not verify_password(password, user.password_hash):
         count = _record_login_fail(username)

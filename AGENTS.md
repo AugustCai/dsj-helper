@@ -23,6 +23,8 @@
 - 路由约定：**静态子路径必须定义在 `{id}` 动态路由之前**（如 `/resources/export` 必须早于 `/resources/{resource_id}`，否则被当成 id 解析 → 422）
 - 登录有效期：**access_token 7 天**（`ACCESS_TOKEN_EXPIRE_MINUTES=10080`，refresh 同 7 天）。**前端只保存 access_token、没有静默续期**，原有 120 分钟会让用户每 2 小时被迫重登；调整有效期=只改 `core/config.py` 默认值，不要在前端另写过期逻辑
 - 登录安全：新建用户 / 管理员重置密码后 `must_change_password=true`，前端登录后强制跳 `/profile?tab=pwd&redirect=<原目标>` 改密，**改密成功后自动跳回原目标**；**同一用户名在 `CAPTCHA_WINDOW_SECONDS`（默认 10 分钟）内登录失败累计 ≥ `CAPTCHA_TRIGGER_FAILS`（默认 3）次后登录必须带图形验证码**（`GET /auth/captcha` 发 SVG data URI，一次性消费、180s 过期、只存 sha256），失败 ≥ `LOGIN_MAX_FAIL`（5）次锁定 15 分钟。**验证码门禁窗口与锁定窗口解耦**（`login:gate:*`，短窗口），避免"输错一次就要验证码 15 分钟"
+  - **验证码失败必须区分原因**：`core/captcha.consume_reason()` 返回 `MISSING/EXPIRED/MISMATCH`，登录接口据此返回**不同错误码**——`CAPTCHA_MISMATCH`（"验证码填写错误"，400）与 `CAPTCHA_EXPIRED`（"已过期或已使用"，400），`detail` 带 `captcha_reason`，前端**不再按单一 `CAPTCHA_INVALID` 判断**（旧码已废弃）。两者最初统一报"错误或已过期"，用户填错时误以为图片过期，反复刷新永远过不去；`tests/test_auth_captcha.py` 守回归
+  - **一次性消费 + 数量对不上 = 假性过期**：登录成功后每次都换了新图、但前端拿到的 `captcha_id` 与图不同步时也会报过期。前端约定：① 回车只绑在用户名/密码/验证码**输入框**上（`el-form` 不绑表单级 `keyup.enter`）；② 用户点图换图必须 toast「已更换验证码」；③ 验证码被拒（`detail.need_captcha`）后自动换图；④ 密码错但已填了验证码时也要换图（那张图已被消费）；⑤ **锁定（423）在消费验证码之前返回**，不消费图片
 - 前端 401 约定：`http.ts` 只在**请求带了 token** 且非 `/auth/login|refresh|logout` 时按"会话过期"处理（清 token + 跳 `#/login`）；登录接口的 401 正常弹 toast，否则用户看不到"用户名或密码错误"
 - 侧边栏约定：分组**手风琴**（任意时刻最多展开一个，`el-menu` 的 `unique-opened`），登录后默认全收起，路由变化时展开项跟随当前页面所在分组；`el-menu-item` **不支持 `#title` 插槽**（仅 `el-sub-menu` 支持），顶层菜单标题必须内联，否则只渲染图标没有文字
 - **权限码唯一口径（强制）**：菜单 `perm`、路由 `meta.perm`、页面 `v-has-perm` 用到的码**必须存在于 `backend/app/modules/user/permissions_def.py` 的 `PERMISSIONS`**，否则该菜单/按钮对非管理员**永远不显示**（`auth.has()` 恒为 false）。
@@ -238,7 +240,7 @@ dsj-helper/
 | `timeutil.py` | 全系统 UTC 存储、`as_iso()` 输出 ISO8601 Z、`today_local()` 按北京时间算自然日 |
 | `storage.py` | `get_store()`（Local / S3-MinIO 同接口：put/get/exists/delete/presigned_url）、`validate_upload`、**`put_stream(fp,...)` / `open_stream(key)`（流式，禁止整体读入内存）** |
 | `cache.py` | Redis 优先、自动降级进程内 TTL；`get_json/set_json/delete/incr_window` |
-| `captcha.py` | 图形验证码：`issue()`（零依赖 SVG 点阵渲染，**不引 Pillow/字体**）、`to_data_uri()`、`consume()`（一次性、常量时间比较）；答案只存 sha256 |
+| `captcha.py` | 图形验证码：`issue()`（零依赖 SVG 点阵渲染，**不引 Pillow/字体**）、`to_data_uri()`、`consume()`（一次性、常量时间比较）、**`consume_reason()`（区分 `MISSING/EXPIRED/MISMATCH`，供登录接口给出准确提示）**；答案只存 sha256 |
 | `textdiff.py` | 编辑记录用：`diff_stats/unified_diff/make_summary` |
 | `ids.py` | 业务单号 `ALT-20261204-0001 / TSK-...` |
 | `logging.py` | JSON/明文日志 + `trace_id_var` |

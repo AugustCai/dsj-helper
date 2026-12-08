@@ -39,6 +39,8 @@ const CODE_TEXT: Record<string, string> = {
   AI_UNAVAILABLE: 'AI 服务不可用（已降级）',
   SHARE_EXPIRED: '分享已失效',
   RATE_LIMITED: '请求过于频繁，请稍后再试',
+  CAPTCHA_EXPIRED: '验证码已过期，请重新输入',
+  CAPTCHA_MISMATCH: '验证码填写错误，请重新输入',
 }
 
 export function errorMessage(error: unknown): string {
