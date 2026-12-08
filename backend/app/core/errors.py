@@ -34,8 +34,8 @@ def not_found(what: str = "资源") -> AppError:
     return AppError("NOT_FOUND", f"{what}不存在或无权访问", 404)
 
 
-def forbidden(msg: str = "无权限") -> AppError:
-    return AppError("FORBIDDEN", msg, 403)
+def forbidden(msg: str = "无权限", detail: dict[str, Any] | None = None) -> AppError:
+    return AppError("FORBIDDEN", msg, 403, detail)
 
 
 def unauthorized(msg: str = "未登录或登录已过期") -> AppError:

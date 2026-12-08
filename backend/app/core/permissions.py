@@ -1,8 +1,17 @@
 """权限与数据范围（RBAC + Data Scope）。
 
 角色：admin(ALL) / leader(TEAM) / operator(SELF)
-- 功能权限：role -> permission（种子化，见 app/db/seed.py）
+- 功能权限：role -> permission（种子化，见 app/db/seed.py）；权限码分三层，
+  见 `app/modules/user/permission_def.py`：**菜单码** `menu:<menu_key>`、
+  **页面码** `menu:<page_key>`、**操作码** `<module>:<verb>`。
 - 数据范围：在 repository 层通过 `apply_resource_scope` / `apply_task_scope` 注入
+- 接口鉴权统一入口：
+    * `require_page("task.list")`  —— 页面级（列表/详情 GET、导航数据）
+    * `require_action("task.detail.confirm")` —— 操作级（按钮背后的写接口）
+    * `require_any_page("a", "b")` —— 多页面共用的字典接口
+  **不要再写 `require_perm("某个读码")`**：读码语义已统一到页面码。
+- 操作权限**只管"这个角色能不能做这个动作"**；"这个人能不能对这张单做"仍由业务层
+  （如 `task/flow.py` 的 `_may_confirm`）判定 —— 双闸门，见 docs 方案 §3。
 """
 from __future__ import annotations
 
@@ -34,9 +43,54 @@ class CurrentUser:
     permissions: set[str] = field(default_factory=set)
     data_scope: str = SCOPE_SELF
     team_user_ids: list[int] | None = None  # leader: 本组及子组成员 id（懒加载）
+    # ---- 三层权限视图（`_load_user` 一次性装载）----
+    menu_codes: set[str] = field(default_factory=set)    # menu:menu.task ...
+    page_codes: set[str] = field(default_factory=set)    # menu:task.list ...
+    action_codes: set[str] = field(default_factory=set)  # task:create ...
 
     def has(self, perm: str) -> bool:
-        return self.is_admin or "*" in self.permissions or perm in self.permissions
+        """是否拥有权限码（**双向**老码别名回查；管理员恒真）。
+
+        历史库里授的是老码（`task:create`），新界面要的是新码（`menu:task.list`）；
+        新库授的是新码，老的调用点可能还在问老码 —— 两边都查，升级才不破坏任何一方。
+        """
+        if self.is_admin or "*" in self.permissions:
+            return True
+        if perm in self.permissions:
+            return True
+        from app.modules.user.permission_def import _REVERSE_ALIASES, aliases_of
+
+        for alias in aliases_of(perm):  # 正向：请求新码 → 命中老授权
+            if alias and alias in self.permissions:
+                return True
+        for legacy in _REVERSE_ALIASES.get(perm, ()):  # 反向：请求老码 → 命中新授权
+            if legacy in self.permissions:
+                return True
+        return False
+
+    def has_page(self, page_key: str) -> bool:
+        """页面访问权（无页面码的页面——工作台/个人中心——人人可进）。"""
+        if self.is_admin:
+            return True
+        from app.modules.user.permission_def import PAGE_BY_KEY
+
+        page = PAGE_BY_KEY.get(page_key)
+        if page is None:
+            return False
+        if not page.page_code:  # 无码页面
+            return True
+        return self.has(page.page_code)
+
+    def has_action(self, action_key: str) -> bool:
+        """操作权限（角色级）。业务资格请另判，不要用它替代 `_may_confirm` 之类。"""
+        if self.is_admin:
+            return True
+        from app.modules.user.permission_def import ACTION_BY_KEY
+
+        action = ACTION_BY_KEY.get(action_key)
+        if action is None:
+            return False
+        return self.has(action.code)
 
     def all_permissions(self) -> set[str]:
         return {"*"} if self.is_admin else set(self.permissions)
@@ -101,15 +155,120 @@ def _load_user(db: Session, user_id: int) -> CurrentUser | None:
         roles=roles,
         permissions=perm_codes,
         data_scope=scope,
+        **_split_codes(perm_codes),
     )
 
 
+def _split_codes(codes: set[str]) -> dict[str, set[str]]:
+    """把权限码拆成 菜单 / 页面 / 操作 三组（页面码与菜单码都是 `menu:` 前缀，靠定义区分）。"""
+    from app.modules.user.permission_def import (
+        ACTION_BY_KEY,
+        DEFAULT_NAV,
+        PAGES,
+        menu_code,
+    )
+
+    menu_keys = {menu_code(m.key) for m in DEFAULT_NAV}
+    page_keys = {p.page_code for p in PAGES if p.page_code}
+    action_codes = {a.code for a in ACTION_BY_KEY.values()}
+    menu_codes: set[str] = set()
+    page_codes: set[str] = set()
+    acts: set[str] = set()
+    for code in codes:
+        if code in page_keys:
+            page_codes.add(code)
+        elif code in menu_keys:
+            menu_codes.add(code)
+        elif code in action_codes:
+            acts.add(code)
+        elif code.startswith("menu:"):
+            # 既不是定义里的页面码也不是菜单码：当作菜单码（管理员自建菜单位于 sys_menu 表里）
+            menu_codes.add(code)
+        else:
+            acts.add(code)
+    return {"menu_codes": menu_codes, "page_codes": page_codes, "action_codes": acts}
+
+
+# ---------------------------------------------------------------- 接口鉴权依赖
+def _strict() -> bool:
+    from app.core.config import settings
+
+    return bool(getattr(settings, "ACCESS_STRICT", True))
+
+
 def require_perm(*perms: str):
-    """依赖：要求拥有其中任意一个权限点。"""
+    """**兼容旧代码**：要求拥有其中任意一个权限码（按 `CurrentUser.has`，含老码别名）。
+
+    新代码请用 `require_page` / `require_action`；本函数保留给无法立刻改写的调用点。
+    """
 
     def _dep(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if not _strict():
+            return user
         if not any(user.has(p) for p in perms):
-            raise forbidden(f"缺少权限：{'/'.join(perms)}")
+            raise forbidden(f"缺少权限：{'/'.join(perms)}", {"required_perms": list(perms)})
+        return user
+
+    return _dep
+
+
+def require_page(page_key: str):
+    """页面访问权限（列表/详情 GET 等"看这个页面"的接口用它）。"""
+
+    def _dep(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if not _strict():
+            return user
+        from app.modules.user.permission_def import PAGE_BY_KEY
+
+        page = PAGE_BY_KEY.get(page_key)
+        if page is None:
+            raise forbidden(f"页面 {page_key} 未定义", {"page_key": page_key})
+        if not user.has_page(page_key):
+            raise forbidden(
+                f"无页面访问权限：{page.name}",
+                {"page_key": page_key, "required_perms": [page.page_code]},
+            )
+        return user
+
+    return _dep
+
+
+def require_any_page(*page_keys: str):
+    """多个页面共用的字典接口：任意一个页面有权限即可。"""
+
+    def _dep(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if not _strict():
+            return user
+        if not any(user.has_page(k) for k in page_keys):
+            raise forbidden("无页面访问权限", {"page_keys": list(page_keys)})
+        return user
+
+    return _dep
+
+
+def require_action(*action_keys: str):
+    """操作权限（角色级）。**业务资格（谁能对哪张单做）仍由 service 层判定**。
+
+    `action_key` 可以是操作 key（`task.detail.confirm`）或直接给权限码（`task:confirm`），
+    后者用于历史调用点平滑迁移。
+    """
+
+    def _dep(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if not _strict():
+            return user
+        from app.modules.user.permission_def import ACTION_BY_KEY, ACTION_KEYS_BY_CODE
+
+        ok = False
+        for key in action_keys:
+            if key in ACTION_BY_KEY:
+                ok = ok or user.has_action(key)
+            else:  # 直接给了权限码
+                ok = ok or user.has(key)
+            if ok:
+                break
+        if not ok:
+            names = "/".join(action_keys)
+            raise forbidden(f"缺少权限：{names}", {"required_actions": list(action_keys)})
         return user
 
     return _dep

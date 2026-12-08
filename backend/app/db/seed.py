@@ -40,35 +40,24 @@ logger = get_logger(__name__)
 
 
 def seed_permissions(db: Session) -> dict[str, int]:
-    """权限点落库（upsert by code）。"""
-    from app.modules.user.models import SysPermission
-    from app.modules.user.permissions_def import PERMISSIONS
+    """权限点落库（upsert by code）+ 菜单/页面/操作目录落库。
 
-    existing = {p.code: p for p in db.execute(select(SysPermission)).scalars().all()}
-    created = updated = 0
-    for item in PERMISSIONS:
-        row = existing.get(item.code)
-        if row is None:
-            db.add(
-                SysPermission(code=item.code, name=item.name, module=item.module, description=item.description or None)
-            )
-            created += 1
-        else:
-            changed = False
-            if row.name != item.name:
-                row.name = item.name
-                changed = True
-            if row.module != item.module:
-                row.module = item.module
-                changed = True
-            desc = item.description or None
-            if row.description != desc:
-                row.description = desc
-                changed = True
-            if changed:
-                updated += 1
+    权限码的权威定义在 `app/modules/user/permission_def.py`（菜单/页面/操作三层），
+    这里统一走 `access_service.sync_permission_codes / sync_catalog`：**只增不删**，
+    管理员在界面上改过的菜单/页面展示字段不会被覆盖（`is_dirty`）。
+    """
+    from app.modules.user.access_service import sync_catalog, sync_permission_codes
+
+    stats = sync_permission_codes(db)
+    catalog = sync_catalog(db)
     db.flush()
-    return {"created": created, "updated": updated, "total": len(PERMISSIONS)}
+    return {
+        "created": stats["created"],
+        "updated": stats["updated"],
+        "deprecated": stats["deprecated"],
+        "total": stats["total"],
+        "catalog": catalog,
+    }
 
 
 def seed_roles(db: Session, *, reset_role_perms: bool = False) -> dict[str, int]:

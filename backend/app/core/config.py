@@ -105,6 +105,14 @@ class Settings(BaseSettings):
     IMPORT_CONCURRENCY: int = 1  # 导入任务全局并发（4C 机器必须为 1，否则 OOM）
     IMPORT_BATCH_ROWS: int = 500  # 每处理多少行提交一次
 
+    # ---- 权限模型（菜单/页面/操作三层，见 DSJ_PERMISSION_REDESIGN_PLAN.md）----
+    # strict：按 页面菜单码 → 读码 → 操作码 三级严格判定（新实例 / 测试默认）；
+    # off   ：**升级过渡模式**，require_page / require_action 一律放行（只保留登录校验），
+    #         用于"先升级后端/前端、再由管理员在权限配置里逐个角色确认授权"的场景，
+    #         确认完成后把 .env 里的 ACCESS_STRICT 改成 strict（或删除该项）即全面生效。
+    #         用 `python -m app.cli access-sync --report` 可查看每个角色的待确认项。
+    ACCESS_STRICT: bool = True
+
     # ---- 初始化 ----
     INIT_ADMIN_USERNAME: str = "admin"
     INIT_ADMIN_PASSWORD: str = ""  # 为空则随机生成并打印到日志

@@ -1,0 +1,818 @@
+"""页面 / 操作 / 默认菜单树 的定义（三层权限模型的**代码侧唯一事实来源**）。
+
+设计见 `DSJ_PERMISSION_REDESIGN_PLAN.md` §2：三层是
+
+    菜单(menu:* )  ──►  页面(menu:<page_key>)  ──►  操作(<module>:<verb>)
+
+- **菜单**：侧栏是不是显示这一栏。菜单的"存在"以数据库 `sys_menu` 为准（管理员可增删改），
+  本文件的 `DEFAULT_NAV` 只是**出厂默认树**，由 seed 首次落库；之后只补新 key，不覆盖管理员改动。
+- **页面**：能不能进这个页面 / 调它的数据接口。页面 key 必须在前端路由里真实存在。
+- **操作**：页面里哪个按钮/动作能做。权限码即操作码（沿用旧的"按动作授权"风格）。
+
+本文件是"key 的定义表"（中文名、分组、图标、路由、适用页面），**不是**"授权快照"；
+授权永远在数据库里（`sys_role_permission`）。
+
+约定（新增页面/操作时必须同步本文件，`tests/test_access_catalog.py` 守回归）：
+1. 每个 `require_action("key")` / `require_page("key")` 引用的 key 必须在本文件定义；
+2. 每个页面的 `route_path` 必须存在于前端路由表；
+3. 每个操作必须有唯一的权限码；
+4. 内置角色默认授权（`ROLE_DEFAULT_CODES`）必须覆盖每个"非详情页"的页面码，
+   否则升级后该菜单对所有人隐藏（功能"消失"）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# ====================================================================== 权限码类型
+PERM_TYPE_MENU = "menu"
+PERM_TYPE_PAGE = "page"
+PERM_TYPE_ACTION = "action"
+
+
+def menu_code(menu_key: str) -> str:
+    """菜单 key → 权限码。"""
+    return f"menu:{menu_key}"
+
+
+# ====================================================================== 页面定义
+@dataclass(frozen=True)
+class PageDef:
+    """页面定义。
+
+    `menu_code` 是**进入该页面所必须的权限码**（页面码）。
+    详情页（hidden_in_menu=True）不单独出现在侧栏，但仍有自己的页面码，
+    其权限由后端 `require_page` 与前端路由守卫使用。
+    """
+
+    key: str
+    name: str
+    module: str
+    route_path: str
+    route_name: str
+    group: str
+    icon: str = ""
+    hidden_in_menu: bool = False
+    description: str = ""
+
+    @property
+    def page_code(self) -> str:
+        return menu_code(self.key)
+
+
+PAGES: list[PageDef] = [
+    # ---- 工作台 / 个人中心（无权限码：所有登录用户可见）----
+    PageDef("wb.home", "工作台", "workbench", "/workbench", "workbench", "", "HomeFilled", True),
+    PageDef("me.profile", "个人中心", "user", "/profile", "profile", "", "", True),
+    # ---- 工作任务 ----
+    PageDef("task.list", "任务列表", "task", "/task/list", "task-list", "工作任务", "Document"),
+    PageDef("task.detail", "任务详情", "task", "/task/:id", "task-detail", "工作任务", "", True),
+    PageDef("task.template", "任务模板", "task", "/task/templates", "task-templates", "工作任务", "Files"),
+    PageDef("report", "报告中心", "report", "/report", "report", "工作任务", "Document"),
+    # ---- 数据资源 ----
+    PageDef("res.list", "资源台账", "resource", "/resource/list", "resource-list", "数据资源", "Coin"),
+    PageDef("res.detail", "资源详情", "resource", "/resource/:id", "resource-detail", "数据资源", "", True),
+    PageDef("res.plan", "巡检计划", "resource", "/resource/plans", "resource-plans", "数据资源", "Timer"),
+    PageDef("res.job", "采集记录", "resource", "/resource/jobs", "resource-jobs", "数据资源", "List"),
+    # ---- 预警中心 ----
+    PageDef("alert.list", "预警列表", "alert", "/alert/list", "alert-list", "预警中心", "Bell"),
+    PageDef("alert.rule", "规则模板", "alert", "/alert/rules", "alert-rules", "预警中心", "SetUp"),
+    # ---- 数据看板 ----
+    PageDef("board.mine", "我的看板", "dashboard", "/board/mine", "board-mine", "数据看板", "DataAnalysis"),
+    PageDef("board.project", "专项看板", "dashboard", "/board/projects", "board-projects", "数据看板", "DataAnalysis"),
+    PageDef("board.global", "全体大板", "dashboard", "/board/global", "board-global", "数据看板", "DataBoard"),
+    # ---- 运维日历 ----
+    PageDef("ops.calendar", "日历总览", "ops", "/ops/calendar", "ops-calendar", "运维日历", "Calendar"),
+    PageDef("ops.leave", "请假与审核", "ops", "/ops/leaves", "ops-leaves", "运维日历", "Document"),
+    PageDef("ops.duty", "值班排班", "ops", "/ops/duty", "ops-duty", "运维日历", "AlarmClock"),
+    PageDef("ops.directory", "通讯录", "ops", "/ops/directory", "ops-directory", "运维日历", "Notebook"),
+    # ---- 专项 ----
+    PageDef("proj.list", "专项管理", "project", "/project", "project", "专项", "Flag"),
+    # ---- 应用导航 ----
+    PageDef("app.home", "应用导航", "applink", "/applink", "applink", "应用导航", "Grid"),
+    # ---- 系统管理 ----
+    PageDef("sys.user", "用户与角色", "system", "/system/users", "sys-users", "系统管理", "User"),
+    PageDef("sys.org", "组织架构", "system", "/system/orgs", "sys-orgs", "系统管理", "OfficeBuilding"),
+    PageDef("sys.datasource", "数据源", "system", "/system/datasources", "sys-datasources", "系统管理", "Coin"),
+    PageDef("sys.category", "分类与标签", "system", "/system/categories", "sys-categories", "系统管理", "CollectionTag"),
+    PageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统管理", "Message"),
+    PageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统管理", "MagicStick"),
+    PageDef("sys.audit", "审计日志", "system", "/system/audit", "sys-audit", "系统管理", "Tickets"),
+    PageDef("sys.pref", "系统偏好", "system", "/system/preferences", "sys-prefs", "系统管理", "Setting"),
+    # ---- 权限配置（新增，docs: 权限重构方案 §4.4）----
+    PageDef("sys.perm", "权限配置", "system", "/system/access", "sys-access", "权限配置", "Lock"),
+]
+
+PAGE_BY_KEY: dict[str, PageDef] = {p.key: p for p in PAGES}
+
+# 页面 key → 页面码（含详情页）；无码页面（工作台/个人中心）不在其中
+PAGE_CODES: dict[str, str] = {p.key: p.page_code for p in PAGES}
+
+# 菜单 key → 叶子菜单指向的页面 key（`menu.task.list` → `task.list`；
+# 分组/无页面菜单不在其中）。分组的 key 是 `menu.<module>`，叶子是 `menu.<page_key>`。
+PAGE_KEY_BY_MENU: dict[str, str] = {
+    f"menu.{p.key}": p.key for p in PAGES if not p.hidden_in_menu
+}
+
+# 页面分组顺序（权限配置页 / 菜单树默认排序）
+PAGE_GROUP_ORDER: list[str] = [
+    "工作任务",
+    "数据资源",
+    "预警中心",
+    "数据看板",
+    "运维日历",
+    "专项",
+    "应用导航",
+    "报告",
+    "系统管理",
+    "权限配置",
+    "其他",
+]
+
+
+# ====================================================================== 操作定义
+@dataclass(frozen=True)
+class ActionDef:
+    """操作定义。
+
+    - `key`：操作 key（后端 `require_action` 用它，前端 `v-has-perm` 用 `code`）；
+    - `code`：权限码（**角色授权的最小单位**）；
+    - `pages`：该操作可以出现在哪些页面（第一项是宿主页面，其余是"同码跨页复用"）；
+    - `readonly_action`：只读型操作（不改变数据），给内置角色默认授予；
+    - `no_default`：默认**不**授予内置角色（危险动作，需要管理员显式勾选）。
+    """
+
+    key: str
+    name: str
+    code: str
+    pages: tuple[str, ...]
+    description: str = ""
+    group: str = ""
+    readonly_action: bool = False
+    no_default: bool = False
+
+    @property
+    def page_key(self) -> str:
+        return self.pages[0]
+
+
+def _a(
+    key: str,
+    name: str,
+    code: str,
+    page: str | tuple[str, ...],
+    desc: str = "",
+    *,
+    readonly: bool = False,
+    no_default: bool = False,
+) -> ActionDef:
+    pages = (page,) if isinstance(page, str) else tuple(page)
+    return ActionDef(key=key, name=name, code=code, pages=pages, description=desc, readonly_action=readonly, no_default=no_default)
+
+
+ACTIONS: list[ActionDef] = [
+    # ------------------------------------------------------------------ 工作任务
+    _a("task.list.create", "新建任务", "task:create", "task.list", "创建运维任务 / 专项任务"),
+    _a("task.list.image_task", "从图片识别建单", "task:recognize", "task.list", "AI 识别聊天截图建任务"),
+    _a("task.list.meta_edit", "列表内快捷改属性", "task:meta_edit", "task.list", "改优先级 / 截止时间 / 状态"),
+    _a("task.detail.receive", "接收", "task:receive", "task.detail", "认领待接收任务"),
+    _a("task.detail.assign", "派发", "task:assign", "task.detail"),
+    _a("task.detail.start", "开始处理", "task:start", "task.detail"),
+    _a("task.detail.progress", "补记进度", "task:progress", "task.detail"),
+    _a("task.detail.submit", "提交完成", "task:submit", "task.detail"),
+    _a("task.detail.confirm", "确认完成", "task:confirm", "task.detail"),
+    _a("task.detail.reject", "打回", "task:reject", "task.detail"),
+    _a("task.detail.reopen", "重开", "task:reopen", "task.detail"),
+    _a("task.detail.cancel", "撤销任务", "task:cancel", "task.detail", "仅创建人可撤销（资格判定）"),
+    _a("task.detail.problem_edit", "修改问题描述", "task:problem_edit", "task.detail", "含附件增删"),
+    _a("task.detail.subtask_manage", "增删改实施步骤", "task:subtask_manage", "task.detail"),
+    _a("task.detail.subtask_status", "更新步骤状态/备注", "task:subtask_status", "task.detail"),
+    _a("task.detail.ai_split", "AI 拆解实施步骤", "task:ai_split", "task.detail"),
+    _a("task.detail.ai_review", "AI 评审问题描述", "task:ai_review", "task.detail"),
+    _a("task.detail.comment", "评论", "task:comment", "task.detail"),
+    _a("task.detail.follow", "关注/取消关注", "task:follow", "task.detail"),
+    _a("task.detail.body_edit", "编辑任务正文", "task:edit", "task.detail", "专项任务 Markdown 正文（需编辑锁）"),
+    _a("task.detail.share", "分享", "task:share", "task.detail"),
+    _a("task.detail.close", "关闭/删除任务", "task:close", "task.detail"),
+    _a("task.template.write", "维护任务模板", "task_template:write", "task.template"),
+    # ------------------------------------------------------------------ 报告
+    _a("report.view", "查看/生成/导出报告", "report:view:team", "report"),
+    _a("report.view_all", "查看全部报告", "report:view:all", "report"),
+    _a("report.delete", "删除报告", "report:delete", "report"),
+    # ------------------------------------------------------------------ 数据资源
+    _a("res.create", "新建资源", "resource:write", "res.list", "含详情页编辑入口"),
+    _a("res.edit", "编辑资源/启用停用", "resource:edit", ("res.list", "res.detail")),
+    _a("res.delete", "删除资源", "resource:delete", "res.list"),
+    _a("res.owner", "变更负责人", "resource:owner", "res.list", "转移资源可见范围，默认只给组长/管理员"),
+    _a("res.import", "导入资源", "resource:import", "res.list"),
+    _a("res.export", "导出资源", "resource:export", "res.list"),
+    _a("res.plan.write", "维护巡检计划", "inspect:plan", ("res.list", "res.plan", "res.detail")),
+    _a("res.run_now", "立即巡检", "inspect:run_now", ("res.list", "res.detail")),
+    _a("res.plan_run", "立即执行巡检计划", "inspect:plan_run", ("res.list", "res.plan", "res.detail")),
+    _a("res.job.bulk", "批量执行采集", "inspect:bulk_run", "res.job"),
+    _a("res.job.retry", "重试失败采集", "inspect:retry", "res.job"),
+    _a("res.to_task", "资源转运维任务", "resource:to_task", "res.detail"),
+    # ------------------------------------------------------------------ 预警
+    _a("alert.ack", "认领", "alert:ack", "alert.list"),
+    _a("alert.resolve", "关闭预警", "alert:resolve", "alert.list"),
+    _a("alert.silence", "静默预警", "alert:silence", "alert.list"),
+    _a("alert.batch_ack", "批量认领/关闭", "alert:batch_ack", "alert.list"),
+    _a("alert.to_task", "预警转任务", "alert:to_task", "alert.list"),
+    _a("alert.trial", "试运行开关", "alert:trial", "alert.list", "顶栏试运行横幅也用它"),
+    _a("alert.rule.write", "维护预警规则", "alert_rule:write", ("alert.rule", "alert.list")),
+    _a("alert.rule.template", "维护规则模板", "alert_rule:template_write", "alert.rule"),
+    # ------------------------------------------------------------------ 看板
+    _a("board.mine.create", "新建看板", "board:create", ("board.mine", "board.project")),
+    _a("board.mine.layout", "编辑布局/增删组件", "board:layout", ("board.mine", "board.project")),
+    _a("board.mine.delete", "删除看板", "board:delete", ("board.mine", "board.project")),
+    _a("board.global.edit", "编辑全体大板", "board:global_edit", "board.global"),
+    # ------------------------------------------------------------------ 运维日历
+    _a("ops.calendar.holiday", "维护节假日/调休", "calendar:manage", "ops.calendar"),
+    _a("ops.calendar.import", "导入节假日", "calendar:import", "ops.calendar"),
+    _a("ops.leave.apply", "申请/撤回休假", "leave:apply", ("ops.leave", "ops.calendar")),
+    _a("ops.leave.approve", "审核休假", "leave:approve", "ops.leave"),
+    _a("ops.duty.manage", "排班", "duty:manage", "ops.duty"),
+    _a("ops.directory.owner", "设置分类负责人(A/B角)", "category:owner", ("ops.directory", "sys.category")),
+    # ------------------------------------------------------------------ 专项
+    _a("proj.view", "查看专项", "proj_list:view", ("proj.list", "board.project"), "只读：列表/详情/成员/纳管资源", readonly=True),
+    _a("proj.create", "新建专项", "project:create", "proj.list"),
+    _a("proj.write", "编辑专项/成员/纳管", "project:write", "proj.list"),
+    _a("proj.delete", "删除专项", "project:delete", "proj.list"),
+    # ------------------------------------------------------------------ 应用导航
+    _a("app.view", "查看应用导航", "applink:view", "app.home", "无此权限菜单隐藏、顶栏入口隐藏", readonly=True),
+    _a("app.manage", "维护应用导航", "applink:manage", "app.home"),
+    # ------------------------------------------------------------------ 系统管理
+    _a("sys.user.manage", "用户管理", "user:manage", "sys.user", "增删改/重置密码/交接"),
+    _a("sys.role.manage", "角色与授权", "role:manage", "sys.user"),
+    _a("sys.org.manage", "组织架构维护", "org:manage", "sys.org"),
+    _a("sys.ds.read", "查看数据源", "datasource:read", "sys.datasource", "含连接测试/探测"),
+    _a("sys.ds.write", "维护数据源", "datasource:write", "sys.datasource"),
+    _a("sys.category.write", "分类与标签维护", "system:config", "sys.category"),
+    _a("sys.notify.write", "通知配置", "notify:config", "sys.notify"),
+    _a("sys.ai.read", "查看 AI 配置与调用日志", "ai:view", "sys.ai"),
+    _a("sys.ai.write", "修改 AI 配置", "system:config", "sys.ai"),
+    _a("sys.audit.read", "查看审计日志", "audit:view", "sys.audit"),
+    _a("sys.audit.export", "导出审计日志", "audit:export", "sys.audit"),
+    _a("sys.pref.write", "系统偏好", "system:config", "sys.pref"),
+    # ------------------------------------------------------------------ 权限配置
+    _a("sys.perm.grant", "角色授权编辑", "role:manage", "sys.perm", "保存后立即生效"),
+    _a("sys.perm.menu_edit", "维护菜单树", "access:menu_manage", "sys.perm", "受「最后一个不可剥夺」保护"),
+    _a("sys.perm.catalog_edit", "维护页面/操作目录", "access:catalog_manage", "sys.perm"),
+    _a("sys.perm.preview", "角色预览", "access:preview", "sys.perm"),
+]
+
+ACTION_BY_KEY: dict[str, ActionDef] = {a.key: a for a in ACTIONS}
+# 旧调用点可能引用的"读码" → 操作 key（后端 require_action 支持动作语义化命名）
+ACTION_CODE_BY_KEY: dict[str, str] = {a.key: a.code for a in ACTIONS}
+ACTION_KEYS_BY_CODE: dict[str, list[str]] = {}
+for _act in ACTIONS:
+    ACTION_KEYS_BY_CODE.setdefault(_act.code, []).append(_act.key)
+
+
+# ====================================================================== 菜单默认树
+@dataclass(frozen=True)
+class MenuDef:
+    """出厂默认菜单。
+
+    key 约定：分组 `menu.<module>`，叶子 `menu.<page_key>`（如 `menu.task.list`）。
+    `leaf` 为 True 时 `page_key` 必须存在。
+    """
+
+    key: str
+    title: str
+    group_key: str | None = None  # 父分组 key；None = 顶层
+    page_key: str | None = None
+    icon: str = ""
+    sort: int = 0
+    is_group: bool = False
+
+
+def _leaf(page_key: str, title: str | None = None, icon: str = "", sort: int = 0, group_key: str | None = None) -> MenuDef:
+    page = PAGE_BY_KEY[page_key]
+    return MenuDef(
+        key=f"menu.{page_key}",
+        title=title or page.name,
+        group_key=group_key,
+        page_key=page_key,
+        icon=icon or page.icon,
+        sort=sort,
+    )
+
+
+def _group(key: str, title: str, icon: str, sort: int) -> MenuDef:
+    return MenuDef(key=key, title=title, icon=icon, sort=sort, is_group=True)
+
+
+# 出厂默认树（顺序 = 排序）
+DEFAULT_NAV: list[MenuDef] = [
+    # 顶层单项菜单
+    MenuDef(key="menu.wb.home", title="工作台", icon="HomeFilled", page_key="wb.home", sort=10),
+    # 工作任务
+    _group("menu.task", "工作任务", "Document", 20),
+    _leaf("task.list", sort=21, group_key="menu.task"),
+    _leaf("task.template", sort=22, group_key="menu.task"),
+    _leaf("report", sort=23, group_key="menu.task"),
+    # 数据资源
+    _group("menu.resource", "数据资源", "Coin", 30),
+    _leaf("res.list", sort=31, group_key="menu.resource"),
+    _leaf("res.plan", sort=32, group_key="menu.resource"),
+    _leaf("res.job", sort=33, group_key="menu.resource"),
+    # 预警中心
+    _group("menu.alert", "预警中心", "Bell", 40),
+    _leaf("alert.list", sort=41, group_key="menu.alert"),
+    _leaf("alert.rule", sort=42, group_key="menu.alert"),
+    # 数据看板
+    _group("menu.board", "数据看板", "DataAnalysis", 50),
+    _leaf("board.mine", sort=51, group_key="menu.board"),
+    _leaf("board.project", sort=52, group_key="menu.board"),
+    _leaf("board.global", sort=53, group_key="menu.board"),
+    # 运维日历
+    _group("menu.ops", "运维日历", "Calendar", 60),
+    _leaf("ops.calendar", sort=61, group_key="menu.ops"),
+    _leaf("ops.leave", sort=62, group_key="menu.ops"),
+    _leaf("ops.duty", sort=63, group_key="menu.ops"),
+    _leaf("ops.directory", sort=64, group_key="menu.ops"),
+    # 专项（顶层单项）
+    MenuDef(key="menu.proj.list", title="专项管理", icon="Flag", page_key="proj.list", sort=70),
+    # 应用导航（顶层单项）
+    MenuDef(key="menu.app.home", title="应用导航", icon="Grid", page_key="app.home", sort=80),
+    # 系统管理
+    _group("menu.system", "系统管理", "Setting", 90),
+    _leaf("sys.user", sort=91, group_key="menu.system"),
+    _leaf("sys.org", sort=92, group_key="menu.system"),
+    _leaf("sys.datasource", sort=93, group_key="menu.system"),
+    _leaf("sys.category", sort=94, group_key="menu.system"),
+    _leaf("sys.notify", sort=95, group_key="menu.system"),
+    _leaf("sys.ai", sort=96, group_key="menu.system"),
+    _leaf("sys.audit", sort=97, group_key="menu.system"),
+    _leaf("sys.pref", sort=98, group_key="menu.system"),
+    # 权限配置（顶层单项，故意不放进"系统管理"分组：便于单独授给权限管理员）
+    MenuDef(key="menu.sys.perm", title="权限配置", icon="Lock", page_key="sys.perm", sort=100),
+]
+
+MENU_BY_KEY: dict[str, MenuDef] = {m.key: m for m in DEFAULT_NAV}
+# 有页面码的菜单（叶子且非详情页/非无码页面）
+MENU_CODES: dict[str, str] = {
+    m.key: menu_code(m.key) for m in DEFAULT_NAV if m.page_key and PAGE_BY_KEY[m.page_key].page_code
+}
+
+
+# ====================================================================== 权限码清单
+@dataclass(frozen=True)
+class PermissionCodeDef:
+    code: str
+    name: str
+    perm_type: str
+    module: str
+    group: str
+    description: str = ""
+    sort: int = 0
+
+
+def _build_permission_codes() -> list[PermissionCodeDef]:
+    out: list[PermissionCodeDef] = []
+    sort = 0
+
+    def _group_of(menu: MenuDef) -> str:
+        """菜单码/页面码的分组：分组菜单用自身标题；叶子用所属分组的标题；顶层单项用页面名。"""
+        if menu.is_group:
+            return menu.title
+        if menu.group_key and menu.group_key in MENU_BY_KEY:
+            return MENU_BY_KEY[menu.group_key].title
+        if menu.page_key and menu.page_key in PAGE_BY_KEY:
+            # 顶层单项（工作台/专项/应用导航/权限配置）：按其所属模块归组，空则归"其他"
+            page_group = PAGE_BY_KEY[menu.page_key].group
+            if page_group:
+                return page_group
+            return {"workbench": "工作任务", "user": "其他"}.get(PAGE_BY_KEY[menu.page_key].module, "其他")
+        return "其他"
+
+    # 1) 菜单码
+    for menu in DEFAULT_NAV:
+        sort += 1
+        out.append(
+            PermissionCodeDef(
+                code=menu_code(menu.key),
+                name=f"{'菜单分组' if menu.is_group else '菜单'}：{menu.title}",
+                perm_type=PERM_TYPE_MENU,
+                module=(PAGE_BY_KEY[menu.page_key].module if menu.page_key else "system"),
+                group=_group_of(menu),
+                description=(
+                    f"显示侧栏分组「{menu.title}」（其下页面各自有页面权限）"
+                    if menu.is_group
+                    else f"显示侧栏菜单「{menu.title}」并允许进入"
+                ),
+                sort=sort,
+            )
+        )
+    # 2) 页面码（详情页 / 不能单独授权的页面码也列出，覆盖同一 code）
+    for page in PAGES:
+        if not page.page_code or menu_code(page.key) in {c.code for c in out}:
+            continue
+        sort += 1
+        page_group = page.group or {
+            "workbench": "工作任务",  # 工作台无独立分组，归到"工作任务"组便于统一展示
+            "user": "系统管理",      # 个人中心同理，归到系统管理组
+        }.get(page.module, "其他")
+        out.append(
+            PermissionCodeDef(
+                code=page.page_code,
+                name=f"页面：{page.name}",
+                perm_type=PERM_TYPE_PAGE,
+                module=page.module,
+                group=page_group,
+                description=f"访问页面 {page.route_path}",
+                sort=sort,
+            )
+        )
+    # 3) 操作码
+    seen: set[str] = set()
+    for action in ACTIONS:
+        if action.code in seen:
+            continue
+        seen.add(action.code)
+        sort += 1
+        page = PAGE_BY_KEY.get(action.page_key)
+        out.append(
+            PermissionCodeDef(
+                code=action.code,
+                name=action.name,
+                perm_type=PERM_TYPE_ACTION,
+                module=(page.module if page else "system"),
+                group=(page.group if page else "其他") or "其他",
+                description=action.description,
+                sort=sort,
+            )
+        )
+    return out
+
+
+PERMISSION_CODES_DEF: list[PermissionCodeDef] = _build_permission_codes()
+PERMISSION_CODE_SET: set[str] = {p.code for p in PERMISSION_CODES_DEF}
+PERMISSION_DEF_BY_CODE: dict[str, PermissionCodeDef] = {p.code: p for p in PERMISSION_CODES_DEF}
+PERMISSION_GROUP_ORDER: list[str] = [
+    "工作任务",
+    "数据资源",
+    "预警中心",
+    "数据看板",
+    "运维日历",
+    "专项",
+    "应用导航",
+    "系统管理",
+    "权限配置",
+    "其他",
+]
+
+
+def is_known_permission(code: str) -> bool:
+    return code in PERMISSION_CODE_SET
+
+
+# ====================================================================== 老码别名（Q8）
+# **升级兼容**：历史数据里只授了老码的角色，升级后依然能进对应页面/做对应操作。
+# 检查 `menu:x` 时先查别名；检查老码时也查新码（双向，保证老前端/老配置都能用）。
+# 新增别名时**只增不改**，且必须在 `tests/test_access_aliases.py` 里补一条断言。
+ALIASES: dict[str, tuple[str, ...]] = {
+    # 页面码 ⇄ 老码
+    # ⚠️ 双向回查：本表两个方向都要写，`CurrentUser.has()` 同时查「新码→老码」与「老码→新码」，
+    #    这样"只授了新码"与"只授了老码"都能通过判定（升级不破坏老授权，新界面也不会漏）。
+    # ---- 新码 → 老码（页面 / 分组 / 操作 → 拆分前的旧码）----
+    menu_code("menu.task"): ("task:create", "task:edit"),
+    menu_code("menu.task.list"): ("task:create", "task:edit"),
+    menu_code("menu.task.template"): ("task:edit",),
+    menu_code("menu.alert"): ("alert:ack", "alert:resolve"),
+    menu_code("menu.alert.list"): ("alert:ack", "alert:resolve"),
+    menu_code("menu.alert.rule"): ("alert_rule:write",),
+    menu_code("menu.resource"): ("resource:read",),
+    menu_code("menu.res.list"): ("resource:read",),  # 页面匹配时也接受老"资源读码"（见 build_nav.allowed）
+    menu_code("menu.res.plan"): ("inspect:plan", "resource:read"),
+    menu_code("menu.res.job"): ("inspect:plan", "resource:read"),
+    menu_code("menu.board.mine"): ("board:personal",),
+    menu_code("menu.board.project"): ("board:personal",),
+    menu_code("menu.board.global"): ("board:global:edit", "board:personal"),
+    menu_code("menu.ops.calendar"): ("calendar:view",),
+    menu_code("menu.ops.leave"): ("leave:apply", "leave:approve"),
+    menu_code("menu.ops.duty"): ("duty:manage", "calendar:view"),
+    menu_code("menu.ops.directory"): ("directory:view",),
+    menu_code("menu.proj.list"): ("project:write",),
+    menu_code("menu.report"): ("report:view:team", "report:view:all"),
+    menu_code("menu.menu.report"): ("report:view:team", "report:view:all"),
+    menu_code("menu.sys.user"): ("user:manage", "role:manage"),
+    menu_code("menu.sys.datasource"): ("datasource:read", "datasource:write"),
+    menu_code("menu.sys.category"): ("system:config",),
+    menu_code("menu.sys.notify"): ("system:config",),
+    menu_code("menu.sys.ai"): ("system:config", "ai:config"),
+    menu_code("menu.sys.audit"): ("audit:view",),
+    menu_code("menu.sys.pref"): ("system:config",),
+    menu_code("menu.sys.perm"): ("role:manage",),
+    menu_code("menu.sys.perm"): ("role:manage",),
+    # 操作码 ⇄ 老码（拆分前"一个码管多动作"的情况）
+    "resource:edit": ("resource:write",),
+    "resource:export": ("resource:import", "resource:read"),
+    "inspect:plan_run": ("inspect:run_now", "inspect:plan"),
+    "inspect:bulk_run": ("inspect:plan",),
+    "inspect:retry": ("inspect:plan",),
+    "resource:to_task": ("task:create",),
+    "task:recognize": ("task:create",),
+    "task:meta_edit": ("task:edit", "task:create"),
+    "task:subtask_manage": ("task:edit",),
+    "task:subtask_status": ("task:edit",),
+    "task:problem_edit": ("task:edit",),
+    "task:ai_split": ("task:edit",),
+    "task:ai_review": ("task:edit",),
+    "task:receive": ("task:create", "task:edit"),
+    "alert:batch_ack": ("alert:ack", "alert:resolve"),
+    "alert:to_task": ("alert:resolve", "task:create"),
+    "alert:trial": ("system:config",),
+    "alert_rule:template_write": ("alert_rule:write",),
+    "board:create": ("board:personal",),
+    "board:layout": ("board:personal",),
+    "board:delete": ("board:personal",),
+    "board:global_edit": ("board:global:edit",),
+    "calendar:import": ("calendar:manage",),
+    "audit:export": ("audit:view",),
+    "applink:view": ("applink:manage",),  # 有维护权的必然能看
+    "proj_list:view": ("project:write",),
+    "project:create": ("project:write",),
+    "project:delete": ("project:write",),
+    "report:delete": ("report:view:all", "system:config"),
+    "task_template:write": ("task:edit", "task:create"),
+    # ---- 老码 → 新码（历史库里只授了老码的角色，升级后仍能进页面/做动作）----
+    # 注意：这里写的是**页面码**（menu:<page_key>），不是菜单码（menu:menu.<x>）；
+    #      菜单码的方向由上半部分「页面匹配时也接受老页面码」覆盖。
+    "calendar:view": ("menu:ops.calendar", "menu:ops.duty"),
+    "directory:view": ("menu:ops.directory",),
+    "duty:manage": ("menu:ops.duty",),
+    "leave:apply": ("menu:ops.leave",),
+    "leave:approve": ("menu:ops.leave",),
+    "resource:read": ("menu:res.list",),
+    "inspect:plan": ("menu:res.plan", "menu:res.job"),
+    "inspect:run_now": ("menu:res.list",),
+    "alert:ack": ("menu:alert.list",),
+    "alert:resolve": ("menu:alert.list",),
+    "alert:silence": ("menu:alert.list",),
+    "alert_rule:write": ("menu:alert.rule",),
+    "board:personal": ("menu:board.mine", "menu:board.project"),
+    "board:global:edit": ("menu:board.global",),
+    "project:write": ("menu:proj.list",),
+    "report:view:team": ("menu:report",),
+    "report:view:all": ("menu:report",),
+    "task:create": ("menu:task.list",),
+    "task:edit": ("menu:task.list", "menu:task.template"),
+    "task:share": ("menu:task.list",),
+    "task:close": ("menu:task.list",),
+    "user:manage": ("menu:sys.user", "menu:sys.org"),
+    "role:manage": ("menu:sys.user", "menu:sys.perm"),
+    "datasource:read": ("menu:sys.datasource",),
+    "system:config": ("menu:sys.category", "menu:sys.notify", "menu:sys.ai", "menu:sys.pref"),
+    "ai:config": ("menu:sys.ai",),
+    "audit:view": ("menu:sys.audit",),
+    "applink:manage": ("menu:app.home",),
+    # ---- 显式"无别名"：防止升级后自动获得危险权限 ----
+    "resource:owner": (),  # 变更负责人默认只给组长/管理员
+    "resource:delete": (),
+    "access:menu_manage": (),
+    "access:catalog_manage": (),
+    "access:preview": (),
+    "org:manage": (),
+    "notify:config": (),
+}
+
+
+def aliases_of(code: str) -> tuple[str, ...]:
+    """别名（双向）。
+
+    - 请求新码 → 返回可以被它"满足"的老码；
+    - 请求老码 → 返回能"满足"它的新码。
+    `CurrentUser.has()` 两个方向都会查，所以只授了一侧也能通过判定。
+    """
+    return tuple(ALIASES.get(code, ())) or tuple(_REVERSE_ALIASES.get(code, ()))
+
+
+def _build_reverse_aliases() -> dict[str, tuple[str, ...]]:
+    """反向索引：老码 → 曾在 ALIASES 里指向它的新码。
+
+    `CurrentUser.has()` 用它做"双向回查"：库里有新码、调用方问老码时也能命中。
+    """
+    rev: dict[str, list[str]] = {}
+    for new_code, olds in ALIASES.items():
+        for old in olds:
+            if not old or old == new_code:
+                continue
+            rev.setdefault(old, [])
+            if new_code not in rev[old]:
+                rev[old].append(new_code)
+    return {k: tuple(v) for k, v in rev.items()}
+
+
+_REVERSE_ALIASES: dict[str, tuple[str, ...]] = _build_reverse_aliases()
+
+
+# ====================================================================== 内置角色默认授权（Q2/Q3/Q4/Q7/Q8 结论）
+# 规则：
+# - admin：is_admin 短路，这里给全量只为权限矩阵回显；
+# - leader：业务页面全开 + 写操作，但没有"删除资源/改负责人"以外的危险动作，
+#           也没有任何 sys.* / access:* / user:manage / role:manage；
+# - operator：日常操作（任务全流程、资源读写、巡检、预警处置、个人看板、请假），
+#             没有删除资源、变更负责人、预警规则、系统类；
+# - 自定义角色：默认空（由管理员在权限配置里勾）。
+_DANGEROUS_CODES = {
+    "resource:delete",
+    "resource:owner",
+    "project:delete",
+    "report:delete",
+    "board:global_edit",
+    "access:menu_manage",
+    "access:catalog_manage",
+    "user:manage",
+    "role:manage",
+    "org:manage",
+    "datasource:write",
+    "notify:config",
+    "ai:view",
+    "audit:view",
+    "audit:export",
+    "access:preview",
+    "system:config",
+    "datasource:read",
+}
+
+_SYS_PAGE_KEYS = {"sys.user", "sys.org", "sys.datasource", "sys.category", "sys.notify", "sys.ai", "sys.audit", "sys.pref", "sys.perm"}
+
+# 「系统管理 / 权限配置」相关权限码：**默认只给 admin**（Q7 确认）。
+# 从默认授权里剔除，避免"随版本新增一个系统页，内置角色自动拿到"的越权默认值。
+SYS_ONLY_CODES: set[str] = {
+    "datasource:read",
+    "datasource:write",
+    "system:config",
+    "notify:config",
+    "ai:view",
+    "ai:config",
+    "audit:view",
+    "audit:export",
+    "user:manage",
+    "role:manage",
+    "org:manage",
+    "access:menu_manage",
+    "access:catalog_manage",
+    "access:preview",
+}
+
+# 页面码默认授权（leader / operator 共同的部分）
+_SHARED_PAGE_KEYS = (
+    [
+        "task.list",
+        "task.detail",
+        "task.template",
+        "report",
+    ]
+    + [f"res.{k}" for k in ("list", "detail", "plan", "job")]
+    + [f"alert.{k}" for k in ("list", "rule")]
+    + [f"board.{k}" for k in ("mine", "project", "global")]
+    + [f"ops.{k}" for k in ("calendar", "leave", "duty", "directory")]
+    + ["proj.list", "app.home"]
+)
+
+_LEADER_ONLY_PAGE_KEYS: list[str] = []
+_OPERATOR_PAGE_KEYS: list[str] = [
+    k
+    for k in _SHARED_PAGE_KEYS
+    if k not in {"task.template", "alert.rule", "ops.duty", "board.global"}
+]
+
+
+def _menu_codes_for_pages(page_keys: list[str]) -> list[str]:
+    """页面码 → 页面码 + 其所属分组的菜单码 + 顶层单项菜单码。
+
+    ⚠️ 菜单的"存在"以 `sys_menu` 为准（管理员可增删改），但**默认授权**按 `DEFAULT_NAV` 推导。
+    历史上这里按 `menu.<module>` 猜分组，结果 `board`（看板）被猜成 `menu.dashboard`、
+    导致看板分组直接消失 —— 现改为**按 DEFAULT_NAV 里叶子实际挂的 group_key 推导**。
+    """
+    codes: list[str] = [menu_code("menu.wb.home")]  # 工作台是顶层单项菜单
+    for page_key in page_keys:
+        page = PAGE_BY_KEY.get(page_key)
+        if page is None:
+            continue
+        codes.append(page.page_code)
+        menu = MENU_BY_KEY.get(f"menu.{page_key}")
+        if menu is None:
+            continue
+        if menu.group_key:
+            codes.append(menu_code(menu.group_key))
+        else:
+            # 顶层单项菜单（专项 / 应用导航 / 权限配置 ...）：菜单码就是页面码
+            codes.append(menu_code(menu.key))
+    return codes
+
+
+def _action_codes_for(pages: list[str], *, skip: set[str] | None = None) -> list[str]:
+    skip = set(skip or set()) | SYS_ONLY_CODES
+    out: list[str] = []
+    for action in ACTIONS:
+        if action.code in skip:
+            continue
+        if any(p in pages for p in action.pages):
+            out.append(action.code)
+    return out
+
+
+def _menu_codes_for_pages_safe(page_keys: list[str]) -> list[str]:
+    """与 `_menu_codes_for_pages` 相同，但剔除系统类页面/分组（默认只给 admin）。"""
+    return [
+        code
+        for code in _menu_codes_for_pages(page_keys)
+        if not _is_sys_menu_code(code)
+    ]
+
+
+def _is_sys_menu_code(code: str) -> bool:
+    menu_key = code[len("menu:"):] if code.startswith("menu:") else ""
+    menu = MENU_BY_KEY.get(menu_key)
+    if menu is None:
+        return False
+    if menu.is_group:
+        # 分组码：其下有任何系统页面 → 视为系统分组
+        return any(
+            PAGE_BY_KEY[m.page_key].module == "system"
+            for m in DEFAULT_NAV
+            if m.group_key == menu_key and m.page_key in PAGE_BY_KEY
+        )
+    return bool(menu.page_key and PAGE_BY_KEY[menu.page_key].module == "system")
+
+
+def _role_default_codes() -> dict[str, list[str]]:
+    leader_pages = _menu_codes_for_pages(_SHARED_PAGE_KEYS + _LEADER_ONLY_PAGE_KEYS)
+    operator_pages = _menu_codes_for_pages(_OPERATOR_PAGE_KEYS)
+    leader_actions = _action_codes_for(_SHARED_PAGE_KEYS + _LEADER_ONLY_PAGE_KEYS)
+    operator_skip = {
+        "resource:delete",
+        "resource:owner",
+        "project:create",
+        "project:delete",
+        "project:write",
+        "alert_rule:write",
+        "alert_rule:template_write",
+        "alert:trial",
+        "calendar:manage",
+        "calendar:import",
+        "duty:manage",
+        "leave:approve",
+        "category:owner",
+        "task_template:write",
+        "board:global_edit",
+        "report:view:all",
+        "report:delete",
+        "applink:manage",
+        "alert:silence",
+        "inspect:bulk_run",
+        "inspect:retry",
+    }
+    operator_actions = _action_codes_for(_OPERATOR_PAGE_KEYS, skip=operator_skip)
+    return {
+        "admin": sorted(PERMISSION_CODE_SET),
+        "leader": _dedup(leader_pages + leader_actions),
+        "operator": _dedup(operator_pages + operator_actions),
+    }
+
+
+def _dedup(codes: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for code in codes:
+        if code and code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
+
+
+ROLE_DEFAULT_CODES: dict[str, list[str]] = _role_default_codes()
+
+# 受「最后一个不可剥夺」保护的权限码：取消最后一个持有者 → 409 GUARD_LAST_ACCESS_ADMIN
+PROTECTED_ACCESS_CODES: tuple[str, ...] = ("access:menu_manage",)
+
+
+__all__ = [
+    "PAGES",
+    "PAGE_BY_KEY",
+    "PAGE_CODES",
+    "PAGE_GROUP_ORDER",
+    "ACTIONS",
+    "ACTION_BY_KEY",
+    "ACTION_CODE_BY_KEY",
+    "ACTION_KEYS_BY_CODE",
+    "DEFAULT_NAV",
+    "MENU_BY_KEY",
+    "MENU_CODES",
+    "PERMISSION_CODES_DEF",
+    "PERMISSION_CODE_SET",
+    "PERMISSION_DEF_BY_CODE",
+    "PERMISSION_GROUP_ORDER",
+    "ALIASES",
+    "aliases_of",
+    "ROLE_DEFAULT_CODES",
+    "PROTECTED_ACCESS_CODES",
+    "is_known_permission",
+    "menu_code",
+    "ActionDef",
+    "PageDef",
+    "MenuDef",
+]

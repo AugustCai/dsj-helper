@@ -3,6 +3,8 @@
 ROUTERS: list[tuple[str, str, str, str]] = [
     # (module path, router attr, prefix, tag)
     ("app.modules.user.router", "router", "/api/v1", "auth-user"),
+    # 三层权限：导航树 + 菜单/页面/操作目录 + 角色授权（权限配置页）
+    ("app.modules.user.access_router", "router", "/api/v1", "access"),
     ("app.modules.datasource.router", "router", "/api/v1", "datasource"),
     ("app.modules.resource.router", "router", "/api/v1", "resource"),
     ("app.modules.project.router", "router", "/api/v1", "project"),

@@ -89,6 +89,83 @@ class SysPermission(PkMixin, Base):
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="权限点名称")
     module: Mapped[str] = mapped_column(String(32), nullable=False, comment="所属模块")
     description: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="说明")
+    # ---- 三层权限（菜单 / 页面 / 操作），见 DSJ_PERMISSION_REDESIGN_PLAN.md ----
+    perm_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="action", server_default="action", comment="menu/page/action"
+    )
+    deprecated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="已下线（保留老授权，界面隐藏）"
+    )
+    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序")
+
+
+class SysMenu(PkMixin, TimestampMixin, Base):
+    """菜单（分组或叶子）。叶子通过 page_key 指向页面。
+
+    **数据来源**：`permission_def.DEFAULT_NAV`（出厂默认树，seed 首次落库）+ 管理员在界面上增删改。
+    侧栏一律由本表渲染（前端不再有 menuTree 常量）。
+    """
+
+    __tablename__ = "sys_menu"
+    __table_args__ = (
+        UniqueConstraint("menu_key", name="uk_sys_menu_key"),
+        Index("idx_sys_menu_parent", "parent_menu_key"),
+    )
+
+    menu_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="如 menu.task / menu.task.list")
+    parent_menu_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="上级分组；空=顶层")
+    title: Mapped[str] = mapped_column(String(64), nullable=False, comment="菜单文字")
+    icon: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="Element Plus 图标名")
+    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序")
+    is_group: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="1=分组")
+    page_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="叶子指向的页面")
+    perm_code: Mapped[str] = mapped_column(String(64), nullable=False, comment="menu:<menu_key>，冗余便于查询")
+    status: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="1启用 0停用")
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="code", server_default="code", comment="code/ui")
+    is_builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", comment="内置不可删")
+    is_dirty: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="管理员改过→seed 不再覆盖"
+    )
+
+
+class SysPage(PkMixin, TimestampMixin, Base):
+    """页面：被菜单指向，也是操作的宿主。"""
+
+    __tablename__ = "sys_page"
+    __table_args__ = (
+        UniqueConstraint("page_key", name="uk_sys_page_key"),
+        Index("idx_sys_page_menu", "menu_key"),
+    )
+
+    page_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="如 task.list")
+    menu_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="对应菜单；空=不进侧栏")
+    path: Mapped[str] = mapped_column(String(128), nullable=False, comment="前端路由路径，如 /task/list")
+    route_name: Mapped[str] = mapped_column(String(64), nullable=False, comment="前端路由名")
+    module_key: Mapped[str] = mapped_column(String(32), nullable=False, comment="所属模块")
+    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="页面名称")
+    icon: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="图标名")
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="说明")
+    status: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="1启用 0停用")
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="code", server_default="code", comment="code/ui")
+    is_dirty: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="管理员改过")
+
+
+class SysAction(PkMixin, TimestampMixin, Base):
+    """操作：挂在页面上的可配置功能，权限码 = code。"""
+
+    __tablename__ = "sys_action"
+    __table_args__ = (
+        UniqueConstraint("action_key", name="uk_sys_action_key"),
+        Index("idx_sys_action_page", "page_key"),
+    )
+
+    action_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="如 task.create")
+    page_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="宿主页面")
+    code: Mapped[str] = mapped_column(String(64), nullable=False, comment="权限码，如 task:create")
+    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="操作名称")
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="说明")
+    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序")
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="code", server_default="code", comment="code/ui")
 
 
 class SysRolePermission(Base):
