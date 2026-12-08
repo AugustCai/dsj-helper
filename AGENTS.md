@@ -114,7 +114,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 582 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 585 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 
@@ -387,6 +387,8 @@ dsj-helper/
       ⑧ **事务口径（踩坑）**：`answer` **先 `db.commit()` 落用户回答再调 AI**——AI 失败若整轮回滚会丢掉用户刚填的答案；`apply` 必须 `status=done` 且有 summary，否则把原文原样写回还标「已完成」（`REVIEW_NOT_DONE` 409）。
       ⑨ **不得阻塞事件循环**：这两个接口用同步 Session + 最长约 3 分钟的 AI 调用，路由必须经 `run_in_threadpool`（`_review_start_sync` / `_review_answer_sync`），否则全站请求会被一起卡住。
       ⑩ `start(force=True)` 必须把旧 active 会话置 `canceled`，保证每任务最多 1 条 active。
+    - **建单附件（v1.8）**：建单表单的「问题截图」已改为「**问题描述附件**」——不限图片（截图/日志/明细都可），**上限 10 个**（`MAX_TASK_ATTACHMENTS`，与详情页附件同口径）；处理记录里的截图仍是 5 张（`_assert_files_attachable(limit=...)` 按场景区分）。**详情接口的附件必须返回 `is_image`**，前端靠它决定「在线预览」还是「下载」。
+    - **上传后缩略图不能直连（v1.8 踩坑）**：建单页曾经用 `<el-image :src="/api/v1/files/N">` 显示刚上传的截图 → 该接口要 Bearer token、`<img>` 不带 → **401**，用户看到的就是「上传图片失败」（其实已经上传成功）。一律用 `AuthImage`（blob 预览）与 `downloadFile()`（下载）。
     - **详情基本信息字段（v1.5）**：提出人 / 提出时间 / **责任人**（=接收人，负责最终确认）/ **接收时间** / **实施人**（=被派发的 `assignee_id`，未派发显示「未派发」）/ **实际完成时间**（已闭环取 `confirmed_at`；待确认显示 `submitted_at` 并标「待确认」）/ 截止日期 / 打回次数 / 来源 / 关联资源 / 关联预警。**不展示联系方式**（`reporter_contact`）。
 
 ---

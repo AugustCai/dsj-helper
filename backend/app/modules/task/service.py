@@ -912,6 +912,8 @@ def _task_screenshots(db: Session, row: Task) -> list[dict[str, Any]]:
                 "id": f.id,
                 "name": getattr(f, "filename", None),
                 "size": getattr(f, "size", None),
+                # 前端靠 is_image 决定「在线预览」还是「下载」（v1.8 附件化后必须有）
+                "is_image": bool(getattr(f, "is_image", False)),
                 "url": f"/api/v1/files/{f.id}",
                 "created_at": as_iso(getattr(f, "created_at", None)),
             }
@@ -921,6 +923,8 @@ def _task_screenshots(db: Session, row: Task) -> list[dict[str, Any]]:
 
 # ====================================================================== 问题描述（可编辑 + 附件）
 MAX_PROBLEM_LEN = 20000
+# 建单时的「问题描述附件」上限（v1.8）：与详情页附件同口径
+MAX_TASK_ATTACHMENTS = 10
 
 
 def update_problem(
@@ -1228,8 +1232,8 @@ def create_task(
             row.content_md = problem  # 兼容只读旧字段：问题描述即纯文本，不渲染 Markdown 模板
         if assignee_id and int(assignee_id) != int(user.id):
             _insert_members(db, row.id, [int(assignee_id)], role=MEMBER_ROLE_COLLABORATOR)
-        # 问题截图（建单上传，独立于处理记录，§13.2）
-        for fid in _assert_files_attachable(db, file_ids):
+        # 问题描述附件（建单上传，独立于处理记录，§13.2 / v1.8 附件化：≤10 个，不限图片）
+        for fid in _assert_files_attachable(db, file_ids, limit=MAX_TASK_ATTACHMENTS, label="问题描述"):
             _attach_file_to_task(db, fid, row.id, user.id)
     elif not row.content_md:
         # 专项任务：模板渲染（无 AI），AI 生成在调用方异步补全
@@ -1292,13 +1296,17 @@ def create_task(
     return row
 
 
-def _assert_files_attachable(db: Session, file_ids: list[int] | None) -> list[int]:
-    """截图最多 5 张；校验 file 存在（file 模块缺失时放行，不阻断业务）。"""
+def _assert_files_attachable(db: Session, file_ids: list[int] | None, *, limit: int = 5, label: str = "单条处理记录") -> list[int]:
+    """附件数量与存在性校验（file 模块缺失时放行，不阻断业务）。
+
+    `limit` 按场景区分：处理记录仍是 5 张截图；**建单的问题描述附件是 10 个**（v1.8 附件化，
+    图片/文件均可），与详情页「问题描述附件」同口径。
+    """
     ids = [int(f) for f in (file_ids or []) if f]
     if not ids:
         return []
-    if len(ids) > 5:
-        raise validation_error("单条处理记录最多上传 5 张截图")
+    if len(ids) > limit:
+        raise validation_error(f"{label}最多上传 {limit} 个附件")
     try:
         from app.modules.file.models import FileObject
     except ImportError:  # pragma: no cover

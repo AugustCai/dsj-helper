@@ -31,7 +31,8 @@ class TaskCreateIn(BaseModel):
     reporter_user_id: int | None = Field(default=None, description="反馈人是系统用户时可选关联")
     receive_by_self: bool = Field(default=True, description="「由我负责处理」（D5）：默认勾选")
     assignee_id: int | None = Field(default=None, description="建单时直接指派处理人")
-    file_ids: list[int] = Field(default_factory=list, max_length=5, description="问题截图（最多 5 张）")
+    # 附件（v1.8）：不再只限图片，与详情页「问题描述附件」同口径（≤10）
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="问题描述附件（≤10，图片/文件均可）")
 
 
 class ImageTaskRecognizeIn(BaseModel):

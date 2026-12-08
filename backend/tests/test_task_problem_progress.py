@@ -24,17 +24,18 @@ def _create(ctx, who="alice", **payload):
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
 
-def _file(ctx, name: str = "evidence.png") -> int:
+def _file(ctx, name: str = "evidence.png", *, is_image: bool | None = None) -> int:
     from app.modules.file.models import FileObject
 
     db = ctx.fresh()
     try:
+        image = (name.lower().endswith(".png")) if is_image is None else is_image
         row = FileObject(
-            object_key=f"t/{uuid.uuid4().hex}.png",
+            object_key=f"t/{uuid.uuid4().hex}.bin",
             filename=name,
-            mime="image/png",
+            mime="image/png" if image else "text/plain",
             size=1234,
-            is_image=True,
+            is_image=image,
             uploaded_by=ctx.users["alice"]["id"],
         )
         db.add(row)
@@ -345,3 +346,32 @@ def test_progress_monotonic_through_lifecycle(b3):
 
     assert seq == [0, 10, 20, 40, 90, 100], f"进度阶梯不符：{seq}"
     assert seq == sorted(seq), "进度必须单调不减"
+
+
+# ====================================================================== 建单附件（v1.8）
+def test_create_task_accepts_up_to_10_attachments(b3):
+    """「问题截图」改为「问题描述附件」后，上限从 5 提到 10（与详情页附件同口径）。"""
+    ids = [_file(b3, f"f{i}.txt") for i in range(10)]
+    task = _create(b3, file_ids=ids)
+    detail = api_ok(b3.client().get(f"{BASE}/tasks/{task['id']}", headers=b3.headers("alice")))
+    assert {s["id"] for s in detail["screenshots"]} == set(ids)
+
+
+def test_create_task_rejects_more_than_10_attachments(b3):
+    resp = b3.client().post(
+        f"{BASE}/tasks",
+        json={"task_type": "ops", "title": "超限", "reporter_name": "张", "file_ids": list(range(1, 12))},
+        headers=b3.headers("alice"),
+    )
+    assert resp.status_code == 422, resp.text
+
+
+def test_attachments_expose_is_image(b3):
+    """详情附件必须带 `is_image`——前端靠它决定「在线预览」还是「下载」（v1.8 附件化后）。"""
+    img = _file(b3, "shot.png")
+    doc = _file(b3, "log.txt")
+    task = _create(b3, file_ids=[img, doc])
+    detail = api_ok(b3.client().get(f"{BASE}/tasks/{task['id']}", headers=b3.headers("alice")))
+    by_id = {s["id"]: s for s in detail["screenshots"]}
+    assert by_id[img]["is_image"] is True
+    assert by_id[doc]["is_image"] is False

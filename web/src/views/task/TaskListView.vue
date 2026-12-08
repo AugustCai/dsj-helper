@@ -402,25 +402,30 @@
           <el-form-item label="问题描述" prop="problem">
             <el-input v-model="createForm.problem" type="textarea" :rows="4" placeholder="纯文本描述问题现象，不需要写 Markdown" maxlength="5000" show-word-limit />
           </el-form-item>
-          <el-form-item label="问题截图">
-            <el-upload :show-file-list="false" :auto-upload="false" accept="image/*" multiple :on-change="onPickProblemImage as any">
-              <el-button size="small" :icon="Picture" :loading="uploadingProblem">
-                上传截图（最多 5 张，{{ createForm.file_ids.length }}/5）
+          <!-- 问题描述附件（v1.8）：不再只限图片，图片可预览、其它格式可下载 -->
+          <el-form-item label="问题描述附件">
+            <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickProblemFile as any">
+              <el-button size="small" :icon="Paperclip" :loading="uploadingProblem">
+                上传附件（最多 10 个，{{ createForm.file_ids.length }}/10）
               </el-button>
             </el-upload>
-            <div v-if="problemImages.length" class="thumbs">
-              <el-image
-                v-for="(img, i) in problemImages"
-                :key="img.id"
-                :src="img.url"
-                :preview-src-list="problemImages.map((x: any) => x.url)"
-                :initial-index="i"
-                fit="cover"
-                class="thumb"
-                preview-teleported
-              >
-                <template #error />
-              </el-image>
+            <div class="form-hint term-hint">截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载</div>
+            <div v-if="problemAttachments.length" class="thumbs">
+              <div v-for="(f, i) in problemAttachments" :key="f.id" class="att-item">
+                <AuthImage
+                  v-if="f.is_image"
+                  :file-id="f.id"
+                  :preview-i-ds="previewIdList"
+                  :preview-start="i"
+                  fit="cover"
+                  cls="thumb"
+                />
+                <el-icon v-else class="att-doc"><Document /></el-icon>
+                <div class="att-meta">
+                  <a class="att-name" href="javascript:void(0)" @click="onOpenAttachment(f)">{{ f.name }}</a>
+                  <el-button size="small" text type="danger" :icon="Close" @click="removeAttachment(i)" />
+                </div>
+              </div>
             </div>
           </el-form-item>
 
@@ -513,13 +518,14 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, InfoFilled, List, MagicStick, Picture, Plus, Refresh, Search, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, Close, Document, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, Refresh, Search, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { get, post, upload } from '@/api/http'
+import { get, post, upload, downloadFile } from '@/api/http'
 import { fetchUserOptions, type UserOption } from '@/api/users'
+import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
 import RelativeTime from '@/components/common/RelativeTime.vue'
@@ -997,29 +1003,60 @@ function resetCreate() {
     problem: '',
     file_ids: [],
   })
-  problemImages.value = []
+  problemAttachments.value = []
 }
 
-/* ------------------------------------------------ 问题截图上传（§13.4） */
-const problemImages = ref<Array<{ id: number; url: string }>>([])
+/* ------------------------------------------------ 问题描述附件（v1.8）
+ * ⚠️ 缩略图**不能**用 `<el-image :src="/api/v1/files/N">` 直连：文件接口要 Bearer token，
+ * 浏览器发 `<img>` 请求不带 token → 401 → 看起来就是「上传图片失败」。
+ * 统一走 `AuthImage`（axios 取 blob 再预览）与 `downloadFile()`。
+ */
+interface Attachment {
+  id: number
+  name: string
+  size?: number | null
+  is_image: boolean
+}
+const problemAttachments = ref<Attachment[]>([])
 const uploadingProblem = ref(false)
+const MAX_ATTACHMENTS = 10
+/** 可预览的图片 id 列表（供 AuthImage 左右切换） */
+const previewIdList = computed(() => problemAttachments.value.filter((f) => f.is_image).map((f) => f.id))
 
-async function onPickProblemImage(file: UploadFile) {
+async function onPickProblemFile(file: UploadFile) {
   if (!file.raw) return
-  if (createForm.file_ids.length >= 5) {
-    ElMessage.warning('最多 5 张截图')
+  if (createForm.file_ids.length >= MAX_ATTACHMENTS) {
+    ElMessage.warning(`最多 ${MAX_ATTACHMENTS} 个附件`)
     return
   }
   uploadingProblem.value = true
   try {
-    const res = await upload<{ id: number }>('/files', file.raw)
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>('/files', file.raw)
     createForm.file_ids.push(res.id)
-    problemImages.value.push({ id: res.id, url: `/api/v1/files/${res.id}` })
+    problemAttachments.value.push({
+      id: res.id,
+      name: res.filename || file.name,
+      size: res.size ?? file.size,
+      is_image: res.is_image ?? /^image\//.test(file.raw.type),
+    })
   } catch {
     // http.ts 已 toast
   } finally {
     uploadingProblem.value = false
   }
+}
+
+function removeAttachment(i: number) {
+  const f = problemAttachments.value[i]
+  if (!f) return
+  problemAttachments.value.splice(i, 1)
+  createForm.file_ids = createForm.file_ids.filter((id: number) => id !== f.id)
+}
+
+/** 图片 → 预览由 AuthImage 负责；其它格式 → 下载 */
+async function onOpenAttachment(f: Attachment) {
+  if (f.is_image) return
+  await downloadFile(f.id, f.name)
 }
 
 async function doCreate() {
@@ -1141,6 +1178,49 @@ onMounted(async () => {
   height: 64px;
   border-radius: 4px;
   border: 1px solid var(--el-border-color-lighter, #ebeef5);
+}
+
+/* 附件条目（v1.8）：图片显缩略图，其它格式显文件名 */
+.att-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 88px;
+}
+
+.att-doc {
+  width: 64px;
+  height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+  color: var(--el-text-color-secondary, #909399);
+  background: var(--el-fill-color-lighter, #fafafa);
+  border-radius: 4px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+}
+
+.att-meta {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.att-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--el-color-primary, #2f6bff);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-name:hover {
+  text-decoration: underline;
 }
 
 .assignee {
