@@ -271,8 +271,17 @@ function iconOf(name: string): Component {
   return markRaw(c || Icons.Menu)
 }
 
+/**
+ * 侧边栏高亮项。
+ *
+ * ⚠️ 只能返回**真实存在的菜单 path**。历史上这里把 `/task/*` 一并映射到 `/task/all`，
+ * 后来「我的任务 / 全部任务」合并成单入口 `/task/list`、`/task/all` 变成重定向，
+ * 于是 `parentOf('/task/all')` 匹配不到任何分组 → `syncOpened()` 拿到 undefined
+ * → **点「工作任务」下任何菜单都会把分组折叠掉**。
+ * 详情页同理映射到 `/task/list`。
+ */
 const activeMenu = computed(() => {
-  if (route.path.startsWith('/task/') && route.name !== 'task-mine') return '/task/all'
+  if (route.path.startsWith('/task/')) return '/task/list'
   if (route.path.startsWith('/resource/') && route.name === 'resource-detail') return '/resource/list'
   return route.path
 })
