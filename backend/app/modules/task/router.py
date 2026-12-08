@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import AppError
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_admin, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_admin, require_page
 from app.core.timeutil import to_utc
 from app.db.session import get_db
 from app.modules.task import flow as flow_service
@@ -90,7 +90,7 @@ def list_tasks(
     page_size: int = 20,
     sort: str = "-updated_at",
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     params = parse_page(page, page_size, sort)
     return service.list_tasks(
@@ -116,7 +116,7 @@ def list_tasks(
 
 
 @router.get("/tasks/flow-meta")
-def flow_meta(_: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def flow_meta(_: CurrentUser = Depends(require_page("task.list"))):
     """运维流程元数据（docs/18 §4.4）：状态/动作的中文名与说明，供前端按钮显隐与术语解释（F1）。"""
     return {
         "actions": [{"code": code, "label": ACTION_LABELS.get(code, code), "transitions": [{"from": f, "to": t} for f, t in rules[0]], "require_text": rules[1]} for code, rules in OPS_ACTIONS.items()],
@@ -135,7 +135,7 @@ def flow_meta(_: CurrentUser = Depends(require_perm("task:edit", "task:create"))
 async def create_task(
     payload: TaskCreateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:create")),
+    current: CurrentUser = Depends(require_action("task.list.create")),
 ):
     row = service.create_task(
         db,
@@ -202,7 +202,7 @@ async def create_task(
 async def recognize_image_task(
     payload: ImageTaskRecognizeIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:create")),
+    current: CurrentUser = Depends(require_action("task.list.create")),
 ):
     """识别图片（聊天记录/报错截图/监控截图）→ 结构化任务信息（**不落库**）。"""
     from app.modules.ai import image_recognize
@@ -218,7 +218,7 @@ async def recognize_image_task(
 async def create_task_from_image(
     payload: ImageTaskCreateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:create")),
+    current: CurrentUser = Depends(require_action("task.list.create")),
 ):
     """用识别结果（表单可人工修正）创建任务；图片挂到任务并追加到正文。"""
     info = dict(payload.info or {})
@@ -261,7 +261,7 @@ async def create_task_from_image(
 
 # ====================================================================== 详情 / 保存
 @router.get("/tasks/{task_id}")
-def get_task(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def get_task(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     return service.get_task(db, current, task_id)
 
 
@@ -271,7 +271,7 @@ def save_version(
     payload: TaskUpdateIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.save_version(
         db,
@@ -292,7 +292,7 @@ def update_task_meta(
     task_id: int,
     payload: TaskMetaIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     row = service.update_task_meta(db, current, task_id, payload.model_dump(exclude_unset=True))
     db.commit()
@@ -306,7 +306,7 @@ def autosave(
     payload: AutosaveIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.autosave(db, current, task_id, content_md=payload.content_md, lock_token=payload.lock_token, request=request)
     db.commit()
@@ -315,7 +315,7 @@ def autosave(
 
 # ====================================================================== 编辑锁
 @router.post("/tasks/{task_id}/lock")
-def acquire_lock(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def acquire_lock(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     out = service.acquire_lock(db, current, task_id)
     db.commit()
     return out
@@ -326,7 +326,7 @@ def heartbeat_lock(
     task_id: int,
     payload: LockHeartbeatIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.heartbeat_lock(db, current, task_id, payload.lock_token)
     db.commit()
@@ -338,7 +338,7 @@ def release_lock(
     task_id: int,
     lock_token: str | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.release_lock(db, current, task_id, lock_token)
     db.commit()
@@ -346,7 +346,7 @@ def release_lock(
 
 
 @router.post("/tasks/{task_id}/lock/request")
-def request_lock(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def request_lock(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     out = service.request_lock(db, current, task_id)
     db.commit()
     return out
@@ -354,7 +354,7 @@ def request_lock(task_id: int, db: Session = Depends(get_db), current: CurrentUs
 
 # ====================================================================== 版本
 @router.get("/tasks/{task_id}/versions")
-def list_versions(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def list_versions(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     return service.list_versions(db, current, task_id)
 
 
@@ -364,7 +364,7 @@ def create_version(
     request: Request,
     payload: VersionCreateIn | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.create_version(db, current, task_id, (payload.summary if payload else None), request=request)
     db.commit()
@@ -372,7 +372,7 @@ def create_version(
 
 
 @router.get("/tasks/{task_id}/versions/{v1}/diff/{v2}")
-def diff_versions(task_id: int, v1: int, v2: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def diff_versions(task_id: int, v1: int, v2: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     return service.diff_versions(db, current, task_id, v1, v2)
 
 
@@ -383,7 +383,7 @@ def restore_version(
     request: Request,
     payload: RestoreIn | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.restore_version(db, current, task_id, version, lock_token=(payload.lock_token if payload else None), request=request)
     db.commit()
@@ -399,26 +399,26 @@ def list_edit_logs(
     page_size: int = 20,
     sort: str = "-created_at",
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     params = parse_page(page, page_size, sort)
     return service.list_edit_logs(db, current, task_id, params, save_type=save_type)
 
 
 @router.get("/tasks/{task_id}/edit-logs/{log_id}")
-def get_edit_log(task_id: int, log_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def get_edit_log(task_id: int, log_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     return service.get_edit_log(db, current, task_id, log_id)
 
 
 @router.get("/tasks/{task_id}/edit-logs/{log_id}/diff")
-def edit_log_diff(task_id: int, log_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def edit_log_diff(task_id: int, log_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     return service.log_diff(db, current, task_id, log_id)
 
 
 # ====================================================================== 运维流程动作（docs/18 §6.3）
 # 每个动作固定：校验状态（非法 → 409 INVALID_TRANSITION, {from,to,allowed}）/ 权限（403）/
 # 写 task_progress / 写 task_activity / 发通知 / 写审计 —— 全部在 service.flow 里。
-_FLOW_DEPS = require_perm("task:edit", "task:create", "task:close")
+_TASK_READ = require_page("task.list")
 
 
 @router.post("/tasks/{task_id}/receive")
@@ -427,7 +427,7 @@ def flow_receive(
     payload: FlowReceiveIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:create", "task:edit")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """接收 / 接收并处理（`pending_receive → received|processing`）。"""
     out = flow_service.flow_receive(
@@ -443,7 +443,7 @@ def flow_assign(
     payload: FlowAssignIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """派发（`received → assigned`）。"""
     out = flow_service.flow_assign(
@@ -459,7 +459,7 @@ def flow_start(
     payload: FlowContentIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """开始处理（`received` 自处理 / `assigned` 处理人开始 → `processing`）。"""
     out = flow_service.flow_start(db, current, task_id, content=payload.content, file_ids=payload.file_ids, request=request)
@@ -473,7 +473,7 @@ def flow_progress(
     payload: ProgressIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """补记：不改状态，仅追加一条处理记录（docs/18 §13.3.3）。"""
     out = flow_service.flow_add_progress(db, current, task_id, content=payload.content, file_ids=payload.file_ids, request=request)
@@ -487,7 +487,7 @@ def flow_submit(
     payload: FlowSubmitIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """提交完成（`processing → resolved`），**处理说明必填**。"""
     out = flow_service.flow_submit(db, current, task_id, summary=payload.summary, file_ids=payload.file_ids, request=request)
@@ -501,7 +501,7 @@ def flow_confirm(
     payload: FlowContentIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """确认完成（`resolved → closed`）：接收人本人 / 组长 / 管理员（D1）。"""
     out = flow_service.flow_confirm(db, current, task_id, comment=payload.content, file_ids=payload.file_ids, request=request)
@@ -515,7 +515,7 @@ def flow_reject(
     payload: FlowRejectIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """打回（`resolved → processing`），**理由必填**，`rejected_count + 1`。"""
     out = flow_service.flow_reject(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
@@ -529,7 +529,7 @@ def flow_reopen(
     payload: FlowReopenIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(_FLOW_DEPS),
+    current: CurrentUser = Depends(_TASK_READ),
 ):
     """重新打开（`closed → processing`），保留原 `rejected_count`。"""
     out = flow_service.flow_reopen(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
@@ -543,7 +543,7 @@ def flow_cancel(
     payload: FlowCancelIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:create", "task:edit")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """撤销（`pending_receive → closed`）：**仅创建人**，用于误报。"""
     out = flow_service.flow_cancel(db, current, task_id, reason=payload.reason, request=request)
@@ -552,14 +552,14 @@ def flow_cancel(
 
 
 @router.get("/tasks/{task_id}/progress")
-def list_progress(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(_FLOW_DEPS)):
+def list_progress(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(_TASK_READ)):
     """处理记录时间线（docs/18 §13.3）。"""
     service.get_task_or_404(db, task_id, current)
     return {"items": service.list_progress(db, task_id)}
 
 
 @router.get("/tasks/{task_id}/flow")
-def get_flow(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(_FLOW_DEPS)):
+def get_flow(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(_TASK_READ)):
     """流程图数据（docs/18 §5.4）：判定全部由后端计算。"""
     row = service.get_task_or_404(db, task_id, current)
     return service.build_flow(db, row)
@@ -572,7 +572,7 @@ def update_problem(
     payload: ProblemUpdateIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """修改「问题描述」并管理附件（追加 / 移除）。"""
     data = payload.model_dump(exclude_unset=True)
@@ -614,7 +614,7 @@ async def problem_review_start(
     task_id: int,
     payload: ProblemReviewStartIn | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """开始 AI 评审（幂等）：已有进行中的会话直接恢复，不重复调 AI；AI 不可用 → 503 `AI_UNAVAILABLE`。
 
@@ -632,7 +632,7 @@ async def problem_review_answer(
     task_id: int,
     payload: ProblemReviewAnswerIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """提交本轮回答 → 返回下一轮问题或「已清晰」结论（不写问题描述）。
 
@@ -652,7 +652,7 @@ def problem_review_apply(
     payload: ProblemReviewApplyIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """把评审结果并入问题描述（**唯一写入 `content_md` 的路径**）。"""
     out = review_service.apply(db, current, task_id, session_id=payload.session_id, request=request)
@@ -665,7 +665,7 @@ def problem_review_cancel(
     task_id: int,
     session_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """结束/放弃评审（不改问题描述）。"""
     out = review_service.cancel(db, current, task_id, session_id=session_id)
@@ -675,7 +675,7 @@ def problem_review_cancel(
 
 # ====================================================================== 子任务 / 实施步骤（docs/19）
 @router.get("/tasks/{task_id}/subtasks")
-def list_subtasks(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def list_subtasks(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     """实施步骤列表 + 完成度。"""
     service.get_task_or_404(db, task_id, current)
     return subtask_service.subtask_summary(db, task_id)
@@ -686,7 +686,7 @@ def create_subtask(
     task_id: int,
     payload: SubtaskCreateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """手工新增一个实施步骤（接收人/组长/管理员）。"""
     out = subtask_service.create_subtask(
@@ -709,7 +709,7 @@ async def ai_split_subtasks(
     task_id: int,
     payload: SubtaskSplitIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """AI 把「问题描述」拆成实施步骤并落库（AI 不可用时规则拆分，绝不阻塞）。"""
     out = await subtask_service.split_into_subtasks(
@@ -725,7 +725,7 @@ def update_subtask(
     subtask_id: int,
     payload: SubtaskUpdateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """修改步骤（标题/说明/处理人/状态/排序）。状态可由该步骤处理人自己更新。"""
     data = payload.model_dump(exclude_unset=True)
@@ -756,7 +756,7 @@ def delete_subtask(
     task_id: int,
     subtask_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """删除实施步骤（接收人/组长/管理员）。"""
     out = subtask_service.delete_subtask(db, current, task_id, subtask_id)
@@ -771,7 +771,7 @@ def change_status(
     payload: StatusIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create", "task:close")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.change_status(db, current, task_id, payload.status, payload.note, request=request, action=payload.action)
     db.commit()
@@ -780,7 +780,7 @@ def change_status(
 
 # ====================================================================== 成员
 @router.get("/tasks/{task_id}/members")
-def list_members(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+def list_members(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("task.list"))):
     return service.list_members(db, current, task_id)
 
 
@@ -789,7 +789,7 @@ def add_members(
     task_id: int,
     payload: MembersIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.add_members(db, current, task_id, payload.user_ids)
     db.commit()
@@ -801,7 +801,7 @@ def remove_member(
     task_id: int,
     user_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.remove_member(db, current, task_id, user_id)
     db.commit()
@@ -816,7 +816,7 @@ def list_comments(
     page_size: int = 20,
     sort: str = "created_at",
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     params = parse_page(page, page_size, sort)
     return service.list_comments(db, current, task_id, params)
@@ -827,7 +827,7 @@ def add_comment(
     task_id: int,
     payload: CommentIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.add_comment(db, current, task_id, payload.content, payload.parent_id)
     db.commit()
@@ -839,7 +839,7 @@ def delete_comment(
     task_id: int,
     comment_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     """删除评论（作者本人；任务管理员 / 主责人 / 创建人亦可）。"""
     out = service.delete_comment(db, current, task_id, comment_id)
@@ -854,7 +854,7 @@ def list_activity(
     page_size: int = 50,
     sort: str = "-created_at",
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     service.get_task_or_404(db, task_id, current)
     params = parse_page(page, page_size, sort)
@@ -868,7 +868,7 @@ async def ai_generate(
     request: Request,
     payload: AiGenerateIn | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     from app.modules.ai import service as ai_service
     from app.modules.task.models import Task  # noqa: F401  - 类型提示
@@ -899,7 +899,7 @@ async def ai_polish(
     request: Request,
     payload: AiPolishIn | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     from app.modules.ai import service as ai_service
 
@@ -924,7 +924,7 @@ async def ai_summary(
     task_id: int,
     payload: AiSummaryIn | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+    current: CurrentUser = Depends(require_page("task.list")),
 ):
     from app.modules.ai import service as ai_service
 
@@ -943,7 +943,7 @@ def create_share(
     payload: ShareCreateIn,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:share", "task:edit", "task:create")),
+    current: CurrentUser = Depends(require_action("task.detail.share")),
 ):
     base = f"{request.base_url}".rstrip("/")
     out = service.create_share(
@@ -964,7 +964,7 @@ def create_share(
 
 
 @router.get("/tasks/{task_id}/shares")
-def list_shares(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:share", "task:edit", "task:create"))):
+def list_shares(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("task.detail.share"))):
     return service.list_shares(db, current, task_id)
 
 

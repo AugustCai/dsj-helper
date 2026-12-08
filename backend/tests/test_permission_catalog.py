@@ -1,32 +1,41 @@
-"""权限目录契约测试（AGENTS.md §4.1：权限点唯一事实来源在后端）。
+"""权限目录契约测试（三层模型：菜单 / 页面 / 操作）。
 
-事故背景：前端曾硬编码一份 `PERMISSION_CATALOG`，与后端 `permissions_def.PERMISSIONS`
-大面积不一致 —— 前端勾的码后端不认、后端校验的码界面上没有；新增的运维日历权限
-也没有进入角色权限配置，导致"配不了"。本测试锁死以下契约：
+事故背景（v1）：前端曾硬编码一份 `PERMISSION_CATALOG`，与后端大面积不一致 —— 前端勾的码后端不认、
+后端校验的码界面上没有；新增的运维日历权限也没有进入角色权限配置，导致"配不了"。
 
-1. 后端每个权限点都有 `group`，前端可按组渲染；
+事故背景（v2，本轮）：菜单树写死在前端 `menuTree` 常量里，与权限码两份数据靠人肉同步，
+**新增菜单必然漏配**。重构后权限分三层（见 `app/modules/user/permission_def.py`）：
+  - 菜单码 `menu:<menu_key>`：侧栏是否显示这一栏；
+  - 页面码 `menu:<page_key>`：能否进入页面 / 调它的数据接口；
+  - 操作码 `<module>:<verb>`：页面里哪个按钮能动。
+
+本测试锁死以下契约：
+1. 每个权限码都有 `group`（前端权限配置页按组渲染），且分组已在 `PERMISSION_GROUP_ORDER` 登记；
 2. `GET /roles/permissions` 返回**全部**权限点（不只是数据库里已种的）；
-3. 新增模块的权限点必须在返回里出现（用运维日历 7 个点做哨兵）。
+3. **每个页面码 / 操作码都能在权限配置里勾选**（运维日历 7 个点做哨兵，曾经配不了）；
+4. 老码 `calendar:view` / `directory:view` 仍通过别名生效（升级不破坏老授权）。
 """
 from __future__ import annotations
 
 import pytest
 
+from app.modules.user import permission_def as pd
 from app.modules.user.permissions_def import (
     PERMISSION_CODES,
     PERMISSION_GROUP_ORDER,
     PERMISSIONS,
 )
 
-# 运维日历模块的 7 个权限点（docs/17 §10）——曾因前端硬编码而无法配置
+# 运维日历模块的 7 个权限点（docs/17 §10）——曾因前端硬编码而无法配置。
+# 重构后：读靠页面码 `menu:ops.*`，写靠操作码 `calendar:manage` 等。
 OPS_PERM_CODES = [
-    "calendar:view",
-    "calendar:manage",
-    "leave:apply",
-    "leave:approve",
-    "duty:manage",
-    "directory:view",
-    "category:owner",
+    "menu:ops.calendar",       # 页面：日历总览（老码 calendar:view 走别名）
+    "calendar:manage",         # 操作：维护节假日
+    "leave:apply",             # 操作：申请休假
+    "leave:approve",           # 操作：审核休假
+    "duty:manage",             # 操作：排班
+    "menu:ops.directory",      # 页面：通讯录（老码 directory:view 走别名）
+    "category:owner",          # 操作：设置分类 A/B 角
 ]
 
 
@@ -42,11 +51,24 @@ class TestPermissionDefs:
     def test_codes_unique(self):
         assert len(PERMISSION_CODES) == len(set(PERMISSION_CODES))
 
+    def test_three_permission_types_present(self):
+        """三层都要有：菜单码、页面码、操作码，否则前端无法分层展示。"""
+        types = {p.perm_type for p in PERMISSIONS}
+        assert {"menu", "page", "action"} <= types, f"权限码缺少层类型：{types}"
+
     @pytest.mark.parametrize("code", OPS_PERM_CODES)
     def test_ops_permissions_exist_and_grouped(self, code):
         assert code in PERMISSION_CODES, f"{code} 未定义，运维日历相关功能将无法鉴权"
         p = next(x for x in PERMISSIONS if x.code == code)
         assert p.group == "运维日历"
+
+    @pytest.mark.parametrize("legacy", ["calendar:view", "directory:view"])
+    def test_legacy_ops_codes_still_work_by_alias(self, legacy):
+        """老码不在清单里了，但必须能通过别名命中新页面码（升级后老授权不失效）。"""
+        assert legacy not in PERMISSION_CODES, f"{legacy} 已是老码，不应再出现在新清单里"
+        aliases = pd.aliases_of(legacy)
+        assert aliases, f"{legacy} 缺少别名映射，老库升级后运维日历会看不到"
+        assert all(a in PERMISSION_CODES for a in aliases)
 
 
 class TestListPermissionsApi:

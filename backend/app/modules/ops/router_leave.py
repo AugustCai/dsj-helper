@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.core import cache
 from app.core.errors import conflict, not_found, validation_error
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.audit.service import record
 from app.modules.ops import leave_service
@@ -134,7 +134,7 @@ def create_leave(
     data: dict[str, Any],
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_APPLY)),
+    user: CurrentUser = Depends(require_action("ops.leave.apply")),
 ) -> dict[str, Any]:
     """提交请假 `{leave_type, start_date, start_period, end_date, end_period, reason?, emergency_contact?}`。
 
@@ -169,7 +169,7 @@ def approve_leave(
     request: Request,
     data: dict[str, Any] | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_APPROVE)),
+    user: CurrentUser = Depends(require_action("ops.leave.approve")),
 ) -> dict[str, Any]:
     """审核通过（申请人所属组组长；申请人本人是组长 → 管理员）。"""
     before = leave_service.serialize(db, leave_service.get_leave(db, leave_id))
@@ -190,7 +190,7 @@ def reject_leave(
     request: Request,
     data: dict[str, Any] | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_APPROVE)),
+    user: CurrentUser = Depends(require_action("ops.leave.approve")),
 ) -> dict[str, Any]:
     """驳回（**理由必填**）`{reason}`。"""
     body = data if isinstance(data, dict) else {}
@@ -210,7 +210,7 @@ def cancel_leave(
     leave_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_APPLY)),
+    user: CurrentUser = Depends(require_action("ops.leave.apply")),
 ) -> dict[str, Any]:
     """申请人撤回（**仅 pending**）。"""
     before = leave_service.serialize(db, leave_service.get_leave(db, leave_id))

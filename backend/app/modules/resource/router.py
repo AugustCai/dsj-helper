@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.resource import service
 from app.modules.resource.schemas import (
@@ -54,7 +54,7 @@ def _parse_ids(raw: str | None) -> list[int] | None:
 @router.get("/resources", response_model=dict)
 def list_resources(
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
     ds_id: int | None = Query(default=None),
     category_id: int | None = Query(default=None),
     update_mode: str | None = Query(default=None),
@@ -94,7 +94,7 @@ def list_resources(
 def create_resource(
     data: ResourceCreateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     resource = service.create_resource(db, data.model_dump(exclude_unset=True), user)
     db.commit()
@@ -106,7 +106,7 @@ def create_resource(
 async def import_resources(
     file: UploadFile,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:import")),
+    user: CurrentUser = Depends(require_action("res.import")),
 ) -> dict[str, Any]:
     content = await file.read()
     if not content:
@@ -130,7 +130,7 @@ def download_import_template() -> Response:
 def export_resources(
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ) -> Response:
     q = request.query_params
     ids = _parse_ids(q.get("ids"))
@@ -166,7 +166,7 @@ def export_resources(
 def get_resource(
     resource_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ) -> dict[str, Any]:
     return service.get_detail(db, resource_id, user)
 
@@ -176,7 +176,7 @@ def update_resource(
     resource_id: int,
     data: ResourceUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     resource = service.update_resource(db, resource_id, data.model_dump(exclude_unset=True), user)
     db.commit()
@@ -188,7 +188,7 @@ def update_resource(
 def delete_resource(
     resource_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:delete")),
+    user: CurrentUser = Depends(require_action("res.delete")),
 ) -> dict[str, Any]:
     service.delete_resource(db, resource_id, user)
     db.commit()
@@ -199,7 +199,7 @@ def delete_resource(
 def batch_resources(
     data: BatchResourceIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     result = service.batch(
         db,
@@ -227,7 +227,7 @@ def list_categories(
 def create_category(
     data: CategoryCreateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     item = service.create_category(db, data.model_dump(exclude_unset=True))
     db.commit()
@@ -239,7 +239,7 @@ def update_category(
     category_id: int,
     data: CategoryUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     item = service.update_category(db, category_id, data.model_dump(exclude_unset=True))
     db.commit()
@@ -250,7 +250,7 @@ def update_category(
 def delete_category(
     category_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     service.delete_category(db, category_id)
     db.commit()
@@ -267,7 +267,7 @@ def list_tags(db: Session = Depends(get_db), user: CurrentUser = Depends(get_cur
 def create_tag(
     data: TagCreateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     item = service.create_tag(db, data.model_dump(exclude_unset=True))
     db.commit()
@@ -279,7 +279,7 @@ def update_tag(
     tag_id: int,
     data: TagUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     item = service.update_tag(db, tag_id, data.model_dump(exclude_unset=True))
     db.commit()
@@ -290,7 +290,7 @@ def update_tag(
 def delete_tag(
     tag_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:write")),
+    user: CurrentUser = Depends(require_action("res.edit")),
 ) -> dict[str, Any]:
     service.delete_tag(db, tag_id)
     db.commit()

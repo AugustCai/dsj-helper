@@ -15,7 +15,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.db.session import get_db
 from app.modules.audit.service import record
 from app.modules.ops import duty_service
@@ -63,7 +63,7 @@ def list_duty_shifts(
     to: str | None = Query(default=None, description="结束日期（含），默认 from+30 天"),
     user_id: int | None = Query(default=None, description="只看某人的班"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.duty")),
 ) -> dict[str, Any]:
     """排班查询：`{items, by_date, total, from, to, warnings}`。
 
@@ -83,7 +83,7 @@ def fill_duty_shifts(
     request: Request,
     data: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.duty.manage")),
 ) -> dict[str, Any]:
     """批量填充 `{from, to, weekdays:[1..7], user_ids:[], interval:1, note?}`。
 
@@ -115,7 +115,7 @@ def create_duty_shifts(
     request: Request,
     data: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.duty.manage")),
 ) -> dict[str, Any]:
     """新增/批量排班 `{dates:[], user_ids:[], note?}`（**一整天，无班次**；同日可多人）。
 
@@ -146,7 +146,7 @@ def update_duty_shift(
     request: Request,
     data: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.duty.manage")),
 ) -> dict[str, Any]:
     """换人 / 改日期 / 改备注。换到已有排班的（同日同人）→ 409 `DUTY_CONFLICT`。"""
     before = duty_service.serialize(db, duty_service.get_shift(db, shift_id))
@@ -164,7 +164,7 @@ def delete_duty_shift(
     shift_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.duty.manage")),
 ) -> dict[str, Any]:
     """取消某条值班安排。"""
     before = duty_service.serialize(db, duty_service.get_shift(db, shift_id))

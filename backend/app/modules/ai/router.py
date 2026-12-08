@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, require_admin, require_perm
+from app.core.permissions import CurrentUser, require_action, require_admin, require_page
 from app.db.session import get_db
 from app.modules.ai import provider as ai_provider
 from app.modules.ai import service as ai_service
@@ -55,7 +55,7 @@ class AiTestIn(BaseModel):
 
 
 @router.get("/system/ai-config")
-def get_ai_config(db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("system:config"))) -> dict[str, Any]:
+def get_ai_config(db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.ai.read"))) -> dict[str, Any]:
     cfg = ai_provider.load_config(db)
     out = ai_provider.public_config(cfg)
     out["stats"] = ai_service.ai_stats(db)
@@ -113,7 +113,7 @@ async def test_ai_config(
 def ai_log_stats(
     days: int = 7,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_perm("system:config")),
+    _: CurrentUser = Depends(require_action("sys.ai.read")),
 ):
     """AI 调用统计（AI 配置页「近 N 天」卡片）——静态路径，必须先于其它 /system/ai-logs 规则声明。"""
     return ai_service.ai_log_stats(db, days=days)
@@ -129,7 +129,7 @@ def list_ai_logs(
     page_size: int = 20,
     sort: str = "-created_at",
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_perm("system:config")),
+    _: CurrentUser = Depends(require_action("sys.ai.read")),
 ):
     params = parse_page(page, page_size, sort)
     return ai_service.list_ai_logs(
@@ -138,13 +138,13 @@ def list_ai_logs(
 
 
 @router.get("/system/ai-logs/scenes")
-def ai_log_scenes(db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("system:config"))):
+def ai_log_scenes(db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.ai.read"))):
     """场景字典（筛选下拉 + 中文名），静态路径同样先于其它规则。"""
     return ai_service.scene_options(db)
 
 
 @router.get("/system/ai-logs/{log_id}")
-def get_ai_log(log_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("system:config"))):
+def get_ai_log(log_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.ai.read"))):
     """单条调用详情（含提示词全文与响应全文）。"""
     return ai_service.get_ai_log(db, log_id)
 

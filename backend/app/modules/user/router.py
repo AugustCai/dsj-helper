@@ -9,7 +9,7 @@ from app.core.config import settings
 from app.core.security import hash_password
 from app.core.pagination import make_page, parse_page
 from app.core.timeutil import now_utc
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.audit.service import record
 from app.modules.user import service
@@ -155,7 +155,7 @@ def list_users(
     page_size: int = 20,
     sort: str = "id",
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_perm("user:manage")),
+    _: CurrentUser = Depends(require_action("sys.user.manage")),
 ):
     params = parse_page(page, page_size, sort)
     items, total = service.list_users(
@@ -184,7 +184,7 @@ def user_options(
 
 
 @router.post("/users", response_model=UserCreatedOut, status_code=201)
-def create_user(payload: UserCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def create_user(payload: UserCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     user, initial_password = service.create_user(db, payload)
     db.commit()
     db.refresh(user)
@@ -195,12 +195,12 @@ def create_user(payload: UserCreateIn, db: Session = Depends(get_db), current: C
 
 
 @router.get("/users/{user_id}", response_model=UserOut)
-def get_user(user_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("user:manage"))):
+def get_user(user_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.user.manage"))):
     return service.serialize_user(db, service.get_user_or_404(db, user_id))
 
 
 @router.put("/users/{user_id}", response_model=UserOut)
-def update_user(user_id: int, payload: UserUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def update_user(user_id: int, payload: UserUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     before = service.serialize_user(db, service.get_user_or_404(db, user_id))
     user = service.update_user(db, user_id, payload, operator_id=current.id)
     db.commit()
@@ -215,7 +215,7 @@ def reset_password(
     user_id: int,
     payload: ResetPasswordIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("user:manage")),
+    current: CurrentUser = Depends(require_action("sys.user.manage")),
 ):
     """管理员重置他人密码（不要求旧密码；重置后吊销该用户所有刷新令牌）。"""
     user = service.get_user_or_404(db, user_id)
@@ -229,7 +229,7 @@ def reset_password(
 
 
 @router.delete("/users/{user_id}")
-def delete_user(user_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def delete_user(user_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     before = service.serialize_user(db, service.get_user_or_404(db, user_id))
     service.delete_user(db, user_id, operator_id=current.id)
     db.commit()
@@ -238,7 +238,7 @@ def delete_user(user_id: int, db: Session = Depends(get_db), current: CurrentUse
 
 
 @router.post("/users/{user_id}/handover", response_model=HandoverOut)
-def handover(user_id: int, payload: HandoverIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def handover(user_id: int, payload: HandoverIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     result = service.handover(
         db, user_id, payload.to_user_id, resources=payload.resources, tasks=payload.tasks, projects=payload.projects
     )
@@ -256,17 +256,17 @@ def handover(user_id: int, payload: HandoverIn, db: Session = Depends(get_db), c
 
 # ====================================================================== roles
 @router.get("/roles", response_model=list[RoleOut])
-def list_roles(db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("role:manage"))):
+def list_roles(db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.role.manage"))):
     return service.list_roles(db)
 
 
 @router.get("/roles/permissions", response_model=list[PermissionOut])
-def list_permissions(db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("role:manage"))):
+def list_permissions(db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.role.manage"))):
     return service.list_permissions(db)
 
 
 @router.post("/roles", response_model=RoleOut, status_code=201)
-def create_role(payload: RoleCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("role:manage"))):
+def create_role(payload: RoleCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.role.manage"))):
     """新建自定义角色（前端「角色与权限 → 新建」）。"""
     result = service.create_role(
         db,
@@ -283,7 +283,7 @@ def create_role(payload: RoleCreateIn, db: Session = Depends(get_db), current: C
 
 
 @router.get("/roles/{role_id}/permissions")
-def get_role_permissions(role_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("role:manage"))):
+def get_role_permissions(role_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.role.manage"))):
     """角色已分配的权限点 code 列表（前端权限矩阵回显用）。"""
     from sqlalchemy import select as _select
 
@@ -302,18 +302,43 @@ def set_role_permissions(
     role_id: int,
     payload: PermissionCodesIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("role:manage")),
+    current: CurrentUser = Depends(require_action("sys.role.manage")),
 ):
-    """整体覆盖角色权限点（前端权限矩阵保存用；等价于 PUT /roles/{id} 的 permission_codes）。"""
-    result = service.update_role(db, role_id, permission_codes=payload.permission_codes)
+    """整体覆盖角色权限点（**与 `PUT /access/roles/{id}/permissions` 等价**）。
+
+    两者都走 `access_service.set_role_permissions`：勾操作自动补「页面码 + 菜单码」、
+    取消页面/菜单级联清理下级、并带「最后一个权限管理员不可剥夺」守卫。
+    保留本接口只为兼容旧调用方；**新代码请用 `/access/roles/{id}/permissions`**，
+    它的返回体额外带 `auto_checked` / `removed` 便于提示。
+
+    响应在 `RoleOut` 之外追加 `auto_checked` / `removed` 两个字段（旧客户端会忽略）。
+    """
+    from app.modules.user import access_service
+    from app.modules.user.models import SysRole
+
+    before = {"permission_codes": sorted(access_service._role_codes(db, role_id))}
+    cascade = access_service.set_role_permissions(db, role_id, payload.permission_codes)
     db.commit()
-    record(db, user=current, action="role.permissions", target_type="role", target_id=str(role_id),
-           after={"permission_codes": payload.permission_codes})
-    return result
+    record(
+        db,
+        user=current,
+        action="role.permissions",
+        target_type="role",
+        target_id=str(role_id),
+        before=before,
+        after={"permission_codes": cascade["permission_codes"]},
+    )
+    db.commit()
+    out = service.serialize_role(db, db.get(SysRole, role_id))
+    out["auto_checked"] = cascade["auto_checked"]
+    out["removed"] = cascade["removed"]
+    if cascade.get("warning"):
+        out["warning"] = cascade["warning"]
+    return out
 
 
 @router.put("/roles/{role_id}", response_model=RoleOut)
-def update_role(role_id: int, payload: RoleUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("role:manage"))):
+def update_role(role_id: int, payload: RoleUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.role.manage"))):
     from app.modules.user.models import SysRole
 
     role = db.get(SysRole, role_id)
@@ -332,7 +357,7 @@ def update_role(role_id: int, payload: RoleUpdateIn, db: Session = Depends(get_d
 
 
 @router.delete("/roles/{role_id}", status_code=204)
-def delete_role(role_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("role:manage"))):
+def delete_role(role_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.role.manage"))):
     """删除自定义角色（内置角色 / 仍有用户绑定 → 409）。"""
     from app.modules.user.models import SysRole
 
@@ -345,7 +370,7 @@ def delete_role(role_id: int, db: Session = Depends(get_db), current: CurrentUse
 
 
 @router.get("/roles/{role_id}", response_model=RoleOut)
-def get_role(role_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("role:manage"))):
+def get_role(role_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.role.manage"))):
     from app.core.errors import not_found
     from app.modules.user.models import SysRole
 
@@ -365,7 +390,7 @@ def orgs(tree: bool = True, db: Session = Depends(get_db), _: CurrentUser = Depe
 
 
 @router.post("/orgs", response_model=OrgOut, status_code=201)
-def create_org(payload: OrgCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def create_org(payload: OrgCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     org = service.create_org(
         db,
         name=payload.name,
@@ -381,7 +406,7 @@ def create_org(payload: OrgCreateIn, db: Session = Depends(get_db), current: Cur
 
 
 @router.put("/orgs/{org_id}", response_model=OrgOut)
-def update_org(org_id: int, payload: OrgUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def update_org(org_id: int, payload: OrgUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     data = payload.model_dump(exclude_unset=True)
     org = service.update_org(
         db,
@@ -399,7 +424,7 @@ def update_org(org_id: int, payload: OrgUpdateIn, db: Session = Depends(get_db),
 
 
 @router.delete("/orgs/{org_id}")
-def delete_org(org_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("user:manage"))):
+def delete_org(org_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.user.manage"))):
     service.delete_org(db, org_id)
     db.commit()
     record(db, user=current, action="org.delete", target_type="org", target_id=str(org_id))

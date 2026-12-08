@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import conflict, not_found, not_implemented, validation_error
 from app.core.logging import get_logger
 from app.core.pagination import apply_sort, make_page, parse_page
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.core.timeutil import as_iso, local_day_start_utc, now_utc, today_local
 from app.db.session import get_db
 from app.modules.alert import batch as batch_mod
@@ -45,7 +45,7 @@ logger = get_logger(__name__)
 
 router = APIRouter()
 
-ALERT_READ = require_perm("resource:read")
+ALERT_READ = require_page("alert.list")
 SORTABLE_BATCH_FIELDS = {"id", "batch_no", "severity", "status", "first_fired_at", "last_fired_at", "alert_count", "created_at"}
 
 
@@ -387,7 +387,7 @@ def api_ack_alert_event(
     batch_id: int,
     body: BatchAckIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:ack", "alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.batch_ack")),
 ):
     result = ack_alert_event(db, batch_id, user, note=(body.note if body else None))
     db.commit()
@@ -399,7 +399,7 @@ def api_resolve_alert_event(
     batch_id: int,
     body: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.resolve")),
 ):
     result = resolve_alert_event(db, batch_id, user, str(body.get("resolution") or ""))
     db.commit()
@@ -411,7 +411,7 @@ def api_alert_event_to_task(
     batch_id: int,
     body: ToTaskIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("task:create", "alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.to_task")),
 ):
     payload = (body or ToTaskIn()).model_dump()
     result = alert_event_to_task(db, batch_id, user, payload)
@@ -428,7 +428,7 @@ def api_get_trial_mode(db: Session = Depends(get_db), _: CurrentUser = Depends(A
 def api_save_trial_mode(
     body: TrialModeIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("system:config")),
+    user: CurrentUser = Depends(require_action("alert.trial")),
 ):
     result = save_trial_mode(db, body.model_dump(), user)
     db.commit()

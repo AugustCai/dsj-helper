@@ -5,6 +5,7 @@
   create-admin     创建管理员（--username --password；缺省用 settings）
   seed             仅执行种子数据
   check            自检（数据库/Redis/存储/模型表数量）
+  access-sync      菜单/页面/操作/权限码 代码→库 同步（--dry-run / --report）
 """
 from __future__ import annotations
 
@@ -60,6 +61,50 @@ def cmd_create_admin(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_access_sync(args: argparse.Namespace) -> int:
+    """代码 → 库 同步（菜单 / 页面 / 操作 / 权限码），只增不删。
+
+    `--dry-run` 只报告差异；`--report` 额外输出各角色"现有授权 vs 默认授权"的差异，
+    用于**升级后确认哪些角色需要补授权**（配合 ACCESS_STRICT=off 过渡期使用）。
+    """
+    from sqlalchemy import select
+
+    from app.db.session import SessionLocal
+    from app.modules.user import access_service
+    from app.modules.user import permission_def as pd
+    from app.modules.user.models import SysAction, SysMenu, SysPage, SysPermission, SysRole
+
+    db = SessionLocal()
+    try:
+        if args.dry_run:
+            db_codes = set(db.execute(select(SysPermission.code)).scalars().all())
+            db_menus = set(db.execute(select(SysMenu.menu_key)).scalars().all())
+            db_pages = set(db.execute(select(SysPage.page_key)).scalars().all())
+            db_actions = set(db.execute(select(SysAction.action_key)).scalars().all())
+            print("待同步（dry-run）：")
+            print("  权限码:", sorted({p.code for p in pd.PERMISSION_CODES_DEF} - db_codes) or "无")
+            print("  菜单:  ", sorted({m.key for m in pd.DEFAULT_NAV} - db_menus) or "无")
+            print("  页面:  ", sorted({p.key for p in pd.PAGES} - db_pages) or "无")
+            print("  操作:  ", sorted({a.key for a in pd.ACTIONS} - db_actions) or "无")
+        else:
+            stats = access_service.sync_permission_codes(db)
+            catalog = access_service.sync_catalog(db)
+            db.commit()
+            print("同步完成：", stats)
+            print("目录：", catalog)
+        if args.report:
+            for role in db.execute(select(SysRole).order_by(SysRole.sort)).scalars():
+                cur = access_service._role_codes(db, role.id)
+                want = set(pd.ROLE_DEFAULT_CODES.get(role.code, []))
+                print(f"角色 {role.code}({role.name})：现有 {len(cur)} 项 | 默认应 {len(want)} 项")
+                missing = sorted(want - cur)
+                if missing:
+                    print("   ⚠️ 未授权但默认应授权：", missing[:20], "..." if len(missing) > 20 else "")
+    finally:
+        db.close()
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     from sqlalchemy import inspect as sqla_inspect, text
 
@@ -111,6 +156,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("check")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("access-sync", help="菜单/页面/操作/权限码 代码→库 同步（只增不删）")
+    p.add_argument("--dry-run", action="store_true", help="只报告差异，不写库")
+    p.add_argument("--report", action="store_true", help="输出各角色现有授权与默认授权的差异")
+    p.set_defaults(func=cmd_access_sync)
 
     args = parser.parse_args(argv)
     return args.func(args)

@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.core.timeutil import as_iso, now_utc
 from app.db.session import get_db
 from app.modules.audit import service
@@ -68,7 +68,7 @@ def list_audit_logs(
     page_size: int = 20,
     sort: str = "-created_at",
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_perm("audit:view")),
+    _: CurrentUser = Depends(require_action("sys.audit.read")),
 ):
     from app.core.timeutil import to_utc
 
@@ -92,12 +92,12 @@ def list_audit_logs(
 
 
 @router.get("/audit-logs/actions", response_model=list[str])
-def list_audit_actions(db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("audit:view"))):
+def list_audit_actions(db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.audit.read"))):
     return service.list_actions(db)
 
 
 @router.get("/audit-logs/{log_id}", response_model=AuditLogOut)
-def get_audit_log(log_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("audit:view"))):
+def get_audit_log(log_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.audit.read"))):
     from app.core.errors import not_found
 
     row = db.get(AuditLog, log_id)
@@ -166,7 +166,7 @@ def get_preferences(db: Session = Depends(get_db), _: CurrentUser = Depends(get_
 def update_preferences(
     payload: PreferencesIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("system:config")),
+    current: CurrentUser = Depends(require_action("sys.pref.write")),
 ):
     data = payload.model_dump(exclude_unset=True, exclude_none=True)
     if "timezone" in data:

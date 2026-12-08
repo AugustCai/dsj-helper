@@ -354,6 +354,20 @@ def _write_widgets(db: Any, board_id: int, widgets: list[dict[str, Any]]) -> Non
 
 
 def _has_table(db: Any, name: str) -> bool:
+    """表是否存在。
+
+    ⚠️ **不要用 `inspect(bind).has_table()`**：反射会另开一条连接，在 SQLite 内存库（`StaticPool`）
+    下这条连接结束时的 `close()` 会走 `rollback`，而 StaticPool 只有**一条**底层连接 →
+    **把调用方当前事务里尚未提交的数据（权限点 / 内置角色 / 模板）一起回滚掉**，
+    表现为"seed 报告 created=3，但查库一条都没有"。改为直接读已加载的 metadata。
+    """
+    try:
+        from app.db.base import Base
+
+        if name in Base.metadata.tables:
+            return True
+    except Exception:  # noqa: BLE001 - metadata 不可用时退回反射
+        pass
     try:
         from sqlalchemy import inspect
 

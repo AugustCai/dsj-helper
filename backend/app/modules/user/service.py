@@ -711,13 +711,10 @@ def create_role(
     db.add(role)
     db.flush()
     if permission_codes:
-        perm_rows = db.execute(select(SysPermission).where(SysPermission.code.in_(permission_codes))).scalars().all()
-        found = {p.code for p in perm_rows}
-        unknown = [c for c in permission_codes if c not in found]
-        if unknown:
-            raise validation_error(f"未知权限点：{', '.join(unknown)}")
-        for p in perm_rows:
-            db.add(SysRolePermission(role_id=role.id, permission_id=p.id))
+        # 与 update_role 同口径：授权统一走 access_service（级联补页面/菜单）
+        from app.modules.user import access_service
+
+        access_service.set_role_permissions(db, role.id, permission_codes)
         db.flush()
     return serialize_role(db, role)
 
@@ -779,6 +776,13 @@ def update_role(
     data_scope: str | None = None,
     permission_codes: list[str] | None = None,
 ) -> dict[str, Any]:
+    """更新角色信息，并可整体覆盖其权限点。
+
+    ⚠️ **授权必须统一走 `access_service.set_role_permissions`**（三层权限的级联 + 防锁死）。
+    历史实现直接写 `sys_role_permission`，不带级联 —— 结果是"勾了操作却没有对应页面码"，
+    角色能调接口但侧栏看不到菜单（正是本轮要修的 bug）。凡是写授权的路径都必须收敛到一处，
+    否则老接口/第三方脚本一调就会把级联结果冲掉。
+    """
     role = db.get(SysRole, role_id)
     if role is None:
         raise not_found("角色")
@@ -793,14 +797,9 @@ def update_role(
             raise validation_error("管理员角色数据范围必须为 ALL")
         role.data_scope = data_scope
     if permission_codes is not None:
-        rows = db.execute(select(SysPermission).where(SysPermission.code.in_(permission_codes or []))).scalars().all()
-        found = {p.code for p in rows}
-        unknown = [c for c in permission_codes if c not in found]
-        if unknown:
-            raise validation_error(f"未知权限点：{', '.join(unknown)}")
-        db.execute(delete(SysRolePermission).where(SysRolePermission.role_id == role.id))
-        for p in rows:
-            db.add(SysRolePermission(role_id=role.id, permission_id=p.id))
+        from app.modules.user import access_service
+
+        access_service.set_role_permissions(db, role.id, permission_codes)
     db.flush()
     return serialize_role(db, role)
 

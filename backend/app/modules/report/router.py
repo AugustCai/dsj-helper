@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.db.session import get_db
 from app.modules.report import service
 
@@ -34,7 +34,7 @@ def list_reports(
     page_size: int = 20,
     sort: str = "-created_at",
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("report:view:team", "report:view:all", "system:config", "task:edit")),
+    current: CurrentUser = Depends(require_page("report")),
 ):
     params = parse_page(page, page_size, sort)
     return service.list_reports(db, current, params=params, report_type=report_type, scope_type=scope_type)
@@ -44,7 +44,7 @@ def list_reports(
 async def create_report(
     payload: ReportCreateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("report:view:team", "report:view:all", "system:config", "task:edit")),
+    current: CurrentUser = Depends(require_page("report")),
 ):
     row = await service.create_report(
         db,
@@ -61,12 +61,12 @@ async def create_report(
 
 
 @router.get("/reports/{report_id}")
-def get_report(report_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("report:view:team", "report:view:all", "system:config", "task:edit"))):
+def get_report(report_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("report"))):
     return service.get_report(db, current, report_id)
 
 
 @router.delete("/reports/{report_id}")
-def delete_report(report_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("report:view:team", "report:view:all", "system:config", "task:edit"))):
+def delete_report(report_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_page("report"))):
     out = service.delete_report(db, current, report_id)
     db.commit()
     return out
@@ -77,7 +77,7 @@ def export_report(
     report_id: int,
     format: str = Query(default="md", pattern="^(md|html)$"),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("report:view:team", "report:view:all", "system:config", "task:edit")),
+    current: CurrentUser = Depends(require_page("report")),
 ):
     content, media_type, filename = service.export_report(db, current, report_id, format)
     from urllib.parse import quote
@@ -97,7 +97,7 @@ def preview_stats(
     period_start: date | None = None,
     period_end: date | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("report:view:team", "report:view:all", "system:config", "task:edit")),
+    current: CurrentUser = Depends(require_page("report")),
 ) -> dict[str, Any]:
     """生成前的统计预览（不落库）。"""
     service.check_scope_permission(current, scope_type, scope_id)

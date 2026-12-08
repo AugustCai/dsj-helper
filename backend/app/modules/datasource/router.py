@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.db.session import get_db
 from app.modules.audit.service import record
 from app.modules.datasource import service
@@ -28,13 +28,13 @@ def list_datasources(
     status: str | None = None,
     enabled: bool | None = None,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_perm("datasource:read")),
+    _: CurrentUser = Depends(require_action("sys.ds.read")),
 ):
     return service.list_ds(db, keyword=keyword, type=type, status=status, enabled=enabled)
 
 
 @router.post("/datasources", response_model=DatasourceOut, status_code=201)
-def create_datasource(payload: DatasourceCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("datasource:write"))):
+def create_datasource(payload: DatasourceCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.ds.write"))):
     ds = service.create_ds(db, payload.model_dump(), created_by=current.id)
     db.commit()
     db.refresh(ds)
@@ -51,19 +51,19 @@ def create_datasource(payload: DatasourceCreateIn, db: Session = Depends(get_db)
 
 
 @router.post("/datasources/test", response_model=ConnectionTestOut)
-def test_datasource(payload: DatasourceTestIn, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("datasource:read"))):
+def test_datasource(payload: DatasourceTestIn, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.ds.read"))):
     return service.test_unsaved(db, payload.model_dump(exclude_unset=True))
 
 
 @router.get("/datasources/{ds_id}", response_model=DatasourceOut)
-def get_datasource(ds_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("datasource:read"))):
+def get_datasource(ds_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.ds.read"))):
     ds = service.get_ds(db, ds_id)
     counts = service._resource_counts(db, [ds.id])
     return service.serialize_ds(ds, counts.get(ds.id))
 
 
 @router.put("/datasources/{ds_id}", response_model=DatasourceOut)
-def update_datasource(ds_id: int, payload: DatasourceUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("datasource:write"))):
+def update_datasource(ds_id: int, payload: DatasourceUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.ds.write"))):
     before = service.serialize_ds(service.get_ds(db, ds_id))
     ds = service.update_ds(db, ds_id, payload.model_dump(exclude_unset=True))
     db.commit()
@@ -75,7 +75,7 @@ def update_datasource(ds_id: int, payload: DatasourceUpdateIn, db: Session = Dep
 
 
 @router.delete("/datasources/{ds_id}")
-def delete_datasource(ds_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("datasource:write"))):
+def delete_datasource(ds_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.ds.write"))):
     before = service.serialize_ds(service.get_ds(db, ds_id))
     service.delete_ds(db, ds_id)
     db.commit()
@@ -85,7 +85,7 @@ def delete_datasource(ds_id: int, db: Session = Depends(get_db), current: Curren
 
 
 @router.post("/datasources/{ds_id}/test", response_model=ConnectionTestOut)
-def test_saved_datasource(ds_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("datasource:read"))):
+def test_saved_datasource(ds_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("sys.ds.read"))):
     result = service.test_saved(db, ds_id)
     record(
         db,
@@ -101,7 +101,7 @@ def test_saved_datasource(ds_id: int, db: Session = Depends(get_db), current: Cu
 
 
 @router.post("/datasources/{ds_id}/probe", response_model=ProbeOut)
-def probe_datasource(ds_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_perm("datasource:read"))):
+def probe_datasource(ds_id: int, db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.ds.read"))):
     return service.probe(db, ds_id)
 
 
@@ -110,6 +110,6 @@ def list_objects(
     ds_id: int,
     schema: str | None = Query(default=None, description="库名/schema；MySQL 不传则列出全部库"),
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_perm("datasource:read")),
+    _: CurrentUser = Depends(require_action("sys.ds.read")),
 ):
     return service.list_objects(db, ds_id, schema)

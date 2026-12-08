@@ -10,7 +10,7 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError, forbidden
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.file import service
 
@@ -26,7 +26,7 @@ async def upload_file(
     biz_type: str | None = Form(default=None),
     biz_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm("task:create", "task:edit", "resource:write", "report:view:team", "system:config")),
+    current: CurrentUser = Depends(get_current_user),
 ):
     data = await file.read()
     mime = file.content_type

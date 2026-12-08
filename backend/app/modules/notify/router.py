@@ -20,7 +20,7 @@ from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.notify import service
 from app.modules.notify.schemas import (
@@ -91,7 +91,7 @@ def get_notification(
 @router.get("/system/notify-config", response_model=NotifyConfigOut)
 def get_notify_config(
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("system:config")),
+    user: CurrentUser = Depends(require_action("sys.notify.write")),
 ):
     return NotifyConfigOut(**service.get_config(db))
 
@@ -100,7 +100,7 @@ def get_notify_config(
 def save_notify_config(
     body: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("system:config")),
+    user: CurrentUser = Depends(require_action("sys.notify.write")),
 ):
     result = service.save_config(db, body, user_id=user.id)
     db.commit()
@@ -111,7 +111,7 @@ def save_notify_config(
 def test_notify_config(
     body: NotifyTestIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("system:config")),
+    user: CurrentUser = Depends(require_action("sys.notify.write")),
 ):
     payload = body or NotifyTestIn()
     result = service.test_config(db, channel=payload.channel, target=payload.target, user_id=user.id)

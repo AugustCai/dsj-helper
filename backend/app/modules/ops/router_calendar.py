@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.core.timeutil import today_local
 from app.db.session import get_db
 from app.modules.audit.service import record
@@ -47,7 +47,7 @@ def get_calendar(
     year: int | None = Query(default=None, ge=2000, le=2100, description="年份，默认今年"),
     month: int | None = Query(default=None, ge=1, le=12, description="月份；不传则返回全年"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.calendar")),
 ) -> dict[str, Any]:
     """月视图：阳历 + 农历 + 节日 + 条目 + 休假 + 值班 + 冲突提示（docs/10 §13.1）。"""
     return calendar_service.month_view(db, _year_query(year), month)
@@ -58,7 +58,7 @@ def get_calendar(
 def get_calendar_day(
     day: str = Path(description="日期 YYYY-MM-DD"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.calendar")),
 ) -> dict[str, Any]:
     """某日详情（右侧面板）：条目、休假、值班、资源分类 A/B 角、冲突提示。"""
     return calendar_service.day_detail(db, _parse_date(day, "day"))
@@ -69,7 +69,7 @@ def get_calendar_day(
 def get_year_status(
     year: int | None = Query(default=None, ge=2000, le=2100, description="年份，默认今年"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.calendar")),
 ) -> dict[str, Any]:
     """某年节假日录入状态：`{year, holiday_count, workday_count, complete, reminder}`。
 
@@ -83,7 +83,7 @@ def get_year_status(
 def export_calendar(
     year: int | None = Query(default=None, ge=2000, le=2100, description="年份，默认今年"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.calendar")),
 ) -> Response:
     """导出某年日历（CSV，UTF-8 BOM，Excel 直接打开不乱码）。"""
     y = _year_query(year)
@@ -98,7 +98,7 @@ def export_calendar(
 # ================================================================== 读：导入模板（静态路径，前置）
 @router.get("/calendar/import/template")
 def download_import_template(
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.calendar.holiday")),
 ) -> Response:
     """下载节假日导入模板 CSV（task-5 的异步导入共用此格式）。"""
     return Response(
@@ -114,7 +114,7 @@ def list_calendar_entries(
     kind: Annotated[list[str] | None, Query(description="可重复，如 kind=holiday&kind=workday")] = None,
     include_disabled: bool = Query(default=False, description="是否包含已软删条目"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.calendar")),
 ) -> dict[str, Any]:
     """条目列表（维护节假日页用）。**静态路径，必须定义在 `{entry_id}` 之前。**"""
     rows = calendar_service.list_entries(
@@ -132,7 +132,7 @@ def create_calendar_entry(
     data: dict[str, Any],
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.calendar.holiday")),
 ) -> dict[str, Any]:
     """新增日历条目（法定节假日 / 调休补班 / 计划维护 / 月结 / 自定义）。"""
     row = calendar_service.create_entry(db, data or {}, user)
@@ -158,7 +158,7 @@ def update_calendar_entry(
     data: dict[str, Any],
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.calendar.holiday")),
 ) -> dict[str, Any]:
     """修改条目（审计记录前后值）。"""
     before = calendar_service.entry_snapshot(calendar_service.get_entry(db, entry_id))
@@ -185,7 +185,7 @@ def delete_calendar_entry(
     entry_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_MANAGE)),
+    user: CurrentUser = Depends(require_action("ops.calendar.holiday")),
 ) -> dict[str, Any]:
     """删除条目（**软删** `enabled=0`，保留审计与历史，docs/17 §3.4）。"""
     before = calendar_service.entry_snapshot(calendar_service.get_entry(db, entry_id))

@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
 from app.core.pagination import PageParams, make_page, parse_page
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.core.timeutil import now_utc
 from app.db.session import get_db
 from app.modules.inspect import service
@@ -73,7 +73,7 @@ def list_plans(
     page_size: int = 20,
     sort: str = "-id",
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ):
     params = _params(page, page_size, sort)
     items, total = service.list_plans(
@@ -86,7 +86,7 @@ def list_plans(
 def create_plan(
     body: PlanCreate,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("inspect:plan", "resource:write")),
+    user: CurrentUser = Depends(require_action("res.plan.write")),
 ):
     plan = service.create_plan(db, body.model_dump(), user)
     db.commit()
@@ -99,7 +99,7 @@ def update_plan(
     plan_id: int,
     body: PlanUpdate,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("inspect:plan", "resource:write")),
+    user: CurrentUser = Depends(require_action("res.plan.write")),
 ):
     plan = service.update_plan(db, plan_id, body.model_dump(exclude_unset=True), user)
     db.commit()
@@ -111,7 +111,7 @@ def update_plan(
 def delete_plan(
     plan_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("inspect:plan", "resource:write")),
+    user: CurrentUser = Depends(require_action("res.plan.write")),
 ):
     service.delete_plan(db, plan_id, user)
     db.commit()
@@ -122,7 +122,7 @@ def delete_plan(
 def run_plan(
     plan_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("inspect:run_now", "resource:read")),
+    user: CurrentUser = Depends(require_action("res.run_now")),
 ):
     job = service.run_plan_now(db, plan_id, user)
     db.commit()
@@ -143,7 +143,7 @@ def list_jobs(
     page_size: int = 20,
     sort: str = "-due_at",
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ):
     params = _params(page, page_size, sort)
     items, total = service.list_jobs(
@@ -166,7 +166,7 @@ def inspect_overview(
     hours: int = 24,
     ds_id: int | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ):
     data = service.overview(db, user=user, hours=hours, ds_id=ds_id)
     data = dict(data)
@@ -177,7 +177,7 @@ def inspect_overview(
 @router.post("/inspect/cron-preview")
 def cron_preview(
     body: CronPreviewIn,
-    _: CurrentUser = Depends(require_perm("inspect:plan")),
+    _: CurrentUser = Depends(require_action("res.plan.write")),
 ):
     """cron 下次执行时间预览（前端计划编辑用；不落库、不访问数据源）。"""
     times = []
@@ -199,7 +199,7 @@ def resource_timeline(
     page_size: int = 20,
     sort: str = "-checked_at",
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ):
     params = _params(page, page_size, sort)
     items, total = service.get_timeline(
@@ -216,7 +216,7 @@ def resource_series(
     resource_id: int,
     days: int = 30,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ):
     return SeriesOut(**service.get_series(db, resource_id, days=days, user=user))
 
@@ -226,7 +226,7 @@ def resource_partitions(
     resource_id: int,
     date: str | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("res.list")),
 ):
     return PartitionsOut(**service.get_partitions(db, resource_id, user=user, day=_parse_date(date)))
 
@@ -235,7 +235,7 @@ def resource_partitions(
 def resource_check_now(
     resource_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("inspect:run_now", "resource:read")),
+    user: CurrentUser = Depends(require_action("res.run_now")),
 ):
     """立即巡检一次（入队 queued 任务，由 worker 执行；同资源已有排队任务时复用）。"""
     job = service.check_now(db, resource_id, user)

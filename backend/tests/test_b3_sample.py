@@ -120,17 +120,50 @@ def _token_for(user_id: int) -> str:
 
 
 # backend-3 测试所需的最小权限集合（task / board / report / ai / file）
+# 权限重构后新增了**页面码**（进入页面的门槛）与细化的**操作码**；
+# 这里把 B3 测试用到的页面/操作码一并授予，保持原有行为不变。
 B3_PERMS = [
+    # 页面码（进入页面/详情）
+    "menu:task.list",
+    "menu:task.detail",
+    "menu:board.mine",
+    "menu:board.project",
+    "menu:board.global",
+    "menu:report",
+    # 任务操作
     "task:create",
     "task:edit",
     "task:share",
     "task:close",
-    "board:personal",
-    "board:global:edit",
+    "task:receive",
+    "task:assign",
+    "task:start",
+    "task:progress",
+    "task:submit",
+    "task:confirm",
+    "task:reject",
+    "task:reopen",
+    "task:cancel",
+    "task:comment",
+    "task:follow",
+    "task:problem_edit",
+    "task:subtask_manage",
+    "task:subtask_status",
+    "task:meta_edit",
+    "task:ai_split",
+    "task:ai_review",
+    # 看板 / 报告
+    "board:create",
+    "board:layout",
+    "board:delete",
+    "board:global_edit",
     "report:view:team",
     "report:view:all",
+    # 其他
     "system:config",
     "resource:read",
+    "resource:write",
+    "resource:edit",
 ]
 
 

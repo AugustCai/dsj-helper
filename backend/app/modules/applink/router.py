@@ -7,7 +7,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page, require_any_page
 from app.db.session import get_db
 from app.modules.applink import service
 from app.modules.applink.schemas import AppLinkIn, AppLinkOut, AppLinkUpdateIn
@@ -19,8 +19,10 @@ router = APIRouter()
 def list_app_links(
     mount: str | None = Query(default=None, description="nav/resource/task"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_any_page("app.home", "proj.list")),
 ) -> list[dict]:
+    # 顶栏「应用」下拉与专项/资源页的"相关系统"入口都会调这个接口：
+    # 任意具备应用导航或专项页面权限即可读（前端顶栏请求是 silent 的，无权限不弹错）
     return service.list_links(db, user, mount=mount)
 
 
@@ -28,7 +30,7 @@ def list_app_links(
 def create_app_link(
     data: AppLinkIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("applink:manage")),
+    user: CurrentUser = Depends(require_action("app.manage")),
 ) -> dict:
     link = service.create_link(db, data.model_dump(), user)
     db.commit()
@@ -40,7 +42,7 @@ def update_app_link(
     link_id: int,
     data: AppLinkUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("applink:manage")),
+    user: CurrentUser = Depends(require_action("app.manage")),
 ) -> dict:
     link = service.update_link(db, link_id, data.model_dump(exclude_unset=True))
     db.commit()
@@ -51,7 +53,7 @@ def update_app_link(
 def delete_app_link(
     link_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("applink:manage")),
+    user: CurrentUser = Depends(require_action("app.manage")),
 ) -> dict:
     service.delete_link(db, link_id)
     db.commit()

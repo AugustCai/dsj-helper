@@ -28,7 +28,7 @@ from app.core.config import settings
 from app.core.errors import AppError, validation_error
 from app.core.logging import get_logger
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.db.session import get_db
 from app.modules.importer import service
 from app.modules.importer.models import BIZ_RESOURCE, IMPORT_STATUSES
@@ -56,7 +56,7 @@ async def upload_resource_import(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:import")),
+    user: CurrentUser = Depends(require_action("res.import")),
 ) -> dict[str, Any]:
     """上传台账并创建异步导入任务（**立即返回，不在请求内解析**）。"""
     limit = int(settings.MAX_IMPORT_BYTES)
@@ -122,7 +122,7 @@ def list_imports(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:import")),
+    user: CurrentUser = Depends(require_action("res.import")),
 ) -> dict[str, Any]:
     params = parse_page(page=page, page_size=page_size, sort="-created_at")
     items, total = service.list_jobs(
@@ -141,7 +141,7 @@ def list_imports(
 def get_import(
     job_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:import")),
+    user: CurrentUser = Depends(require_action("res.import")),
 ) -> dict[str, Any]:
     return service.serialize(service.get_job(db, job_id, user))
 
@@ -150,7 +150,7 @@ def get_import(
 def download_import_errors(
     job_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:import")),
+    user: CurrentUser = Depends(require_action("res.import")),
 ) -> Response:
     """下载失败行明细（xlsx，含 Excel 行号 + 失败原因）。"""
     content, filename = service.read_result_file(db, job_id, user)
@@ -168,7 +168,7 @@ def download_import_errors(
 def cancel_import(
     job_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:import")),
+    user: CurrentUser = Depends(require_action("res.import")),
 ) -> dict[str, Any]:
     job = service.request_cancel(db, job_id, user)
     db.commit()

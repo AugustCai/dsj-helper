@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.project import service
 from app.modules.project.schemas import (
@@ -45,7 +45,7 @@ def _one(db: Session, project, user: CurrentUser) -> dict[str, Any]:
 @router.get("/projects")
 def list_projects(
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_page("proj.list")),
     keyword: str | None = Query(default=None),
     status: str | None = Query(default=None),
     owner_id: int | None = Query(default=None),
@@ -66,7 +66,7 @@ def list_projects(
 def create_project(
     data: ProjectCreateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> dict[str, Any]:
     project = service.create_project(db, data.model_dump(exclude_unset=True), user)
     if data.member_ids:
@@ -79,7 +79,7 @@ def create_project(
 def get_project(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_page("proj.list")),
 ) -> dict[str, Any]:
     project = service.get_project(db, project_id, user)
     data = _one(db, project, user)
@@ -92,7 +92,7 @@ def update_project(
     project_id: int,
     data: ProjectUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> dict[str, Any]:
     project = service.update_project(db, project_id, data.model_dump(exclude_unset=True), user)
     db.commit()
@@ -103,7 +103,7 @@ def update_project(
 def delete_project(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> dict[str, Any]:
     service.delete_project(db, project_id, user)
     db.commit()
@@ -115,7 +115,7 @@ def delete_project(
 def list_members(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_page("proj.list")),
 ) -> list[dict]:
     return service.list_members(db, project_id, user)
 
@@ -125,7 +125,7 @@ def add_members(
     project_id: int,
     data: MemberAddIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> list[dict]:
     result = service.add_members(db, project_id, data.user_ids, user, role=data.role)
     db.commit()
@@ -137,7 +137,7 @@ def remove_member(
     project_id: int,
     user_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> dict[str, Any]:
     service.remove_member(db, project_id, user_id, user)
     db.commit()
@@ -149,7 +149,7 @@ def remove_member(
 def list_project_resources(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_page("proj.list")),
 ) -> list[dict]:
     return service.list_project_resources(db, project_id, user)
 
@@ -159,7 +159,7 @@ def add_project_resources(
     project_id: int,
     data: ResourceIdsIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> dict[str, Any]:
     result = service.add_resources(db, project_id, data.resource_ids, user)
     db.commit()
@@ -175,7 +175,7 @@ def remove_project_resources(
         description="CSV 形式的资源 id（如 12,13）；DELETE 不便带 body 时使用，优先取 body",
     ),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("project:write")),
+    user: CurrentUser = Depends(require_action("proj.write")),
 ) -> dict[str, Any]:
     """移出专项资源。支持 JSON body `{"resource_ids":[...]}` 或查询参数 `?resource_ids=1,2`。"""
     ids: list[int] = list(data.resource_ids) if data is not None else []

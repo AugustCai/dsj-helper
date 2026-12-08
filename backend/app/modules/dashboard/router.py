@@ -7,14 +7,14 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_any_page, require_page
 from app.db.session import get_db
 from app.modules.dashboard import datasets, service
 from app.modules.dashboard.registry import list_widget_types
 
 router = APIRouter()
 
-BOARD_PERMS = ("board:personal", "board:global:edit", "board:read")
+BOARD_PERMS = ("board.mine.layout", "board.mine.create", "board.mine.delete", "board.global.edit")
 
 
 class BoardCreateIn(BaseModel):
@@ -78,13 +78,13 @@ def list_boards(
     board_type: str | None = None,
     scope_id: int | None = None,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm(*BOARD_PERMS)),
+    current: CurrentUser = Depends(require_action(*BOARD_PERMS)),
 ):
     return service.list_boards(db, current, board_type=board_type, scope_id=scope_id)
 
 
 @router.post("/boards", status_code=201)
-def create_board(payload: BoardCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def create_board(payload: BoardCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     board = service.create_board(
         db,
         current,
@@ -102,17 +102,24 @@ def create_board(payload: BoardCreateIn, db: Session = Depends(get_db), current:
 
 
 @router.get("/boards/widget-types")
-def widget_types(_: CurrentUser = Depends(get_current_user)):
+def widget_types(_: CurrentUser = Depends(require_any_page("board.mine", "board.project", "board.global"))):
     return list_widget_types()
 
 
 @router.get("/boards/templates")
-def board_templates(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
+def board_templates(
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_any_page("board.mine", "board.project", "board.global")),
+):
     return service.list_templates(db, current)
 
 
 @router.post("/boards/widgets/query")
-def query_widget(payload: WidgetQueryIn, db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
+def query_widget(
+    payload: WidgetQueryIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_any_page("board.mine", "board.project", "board.global")),
+):
     return datasets.query_widget(
         db,
         current,
@@ -124,33 +131,37 @@ def query_widget(payload: WidgetQueryIn, db: Session = Depends(get_db), current:
 
 
 @router.get("/boards/ensure-default")
-def ensure_default(db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def ensure_default(db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     board = service.ensure_default_board(db, current)
     db.commit()
     return service.get_board(db, current, board.id)
 
 
 @router.get("/boards/{board_id}")
-def get_board(board_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
+def get_board(
+    board_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_any_page("board.mine", "board.project", "board.global")),
+):
     return service.get_board(db, current, board_id)
 
 
 @router.put("/boards/{board_id}")
-def update_board(board_id: int, payload: BoardUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def update_board(board_id: int, payload: BoardUpdateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     out = service.update_board(db, current, board_id, name=payload.name, visibility=payload.visibility, collapse=payload.collapse)
     db.commit()
     return out
 
 
 @router.delete("/boards/{board_id}")
-def delete_board(board_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def delete_board(board_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     out = service.delete_board(db, current, board_id)
     db.commit()
     return out
 
 
 @router.put("/boards/{board_id}/layout")
-def save_layout(board_id: int, payload: LayoutIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def save_layout(board_id: int, payload: LayoutIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     out = service.save_layout(db, current, board_id, [item.model_dump() for item in payload.widgets])
     db.commit()
     return out
@@ -158,7 +169,7 @@ def save_layout(board_id: int, payload: LayoutIn, db: Session = Depends(get_db),
 
 # ====================================================================== 组件 CRUD
 @router.post("/boards/{board_id}/widgets", status_code=201)
-def create_widget(board_id: int, payload: WidgetCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def create_widget(board_id: int, payload: WidgetCreateIn, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     widget = service.create_widget(
         db,
         current,
@@ -180,7 +191,7 @@ def update_widget(
     widget_id: int,
     payload: WidgetUpdateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_perm(*BOARD_PERMS)),
+    current: CurrentUser = Depends(require_action(*BOARD_PERMS)),
 ):
     widget = service.update_widget(
         db,
@@ -198,7 +209,7 @@ def update_widget(
 
 
 @router.delete("/boards/{board_id}/widgets/{widget_id}")
-def delete_widget(board_id: int, widget_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm(*BOARD_PERMS))):
+def delete_widget(board_id: int, widget_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action(*BOARD_PERMS))):
     out = service.delete_widget(db, current, board_id, widget_id)
     db.commit()
     return out

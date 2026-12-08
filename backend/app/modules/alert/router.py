@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, get_current_user, require_perm
+from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
 from app.db.session import get_db
 from app.modules.alert import service
 from app.modules.alert.schemas import (
@@ -51,7 +51,7 @@ from app.modules.alert.schemas import (
 
 router = APIRouter()
 
-ALERT_READ = require_perm("resource:read")
+ALERT_READ = require_page("alert.list")
 
 
 def _parse_dt(value: str | None, what: str = "时间") -> datetime | None:
@@ -139,7 +139,7 @@ def ack_alert(
     alert_id: int,
     body: AckIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:ack", "alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.ack", "alert.resolve")),
 ):
     result = service.ack_alert(db, alert_id, user, note=(body.note if body else None))
     db.commit()
@@ -151,7 +151,7 @@ def unack_alert(
     alert_id: int,
     body: AckIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:ack", "alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.ack", "alert.resolve")),
 ):
     """撤销认领（误点「认领」后的回退）：acknowledged → open，可指定新处理人。"""
     result = service.unack_alert(db, alert_id, user, note=(body.note if body else None))
@@ -164,7 +164,7 @@ def resolve_alert(
     alert_id: int,
     body: ResolveIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.resolve")),
 ):
     result = service.resolve_alert(db, alert_id, user, body.resolution)
     db.commit()
@@ -176,7 +176,7 @@ def silence_alert(
     alert_id: int,
     body: SilenceIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:silence")),
+    user: CurrentUser = Depends(require_action("alert.silence")),
 ):
     result = service.silence_alert(db, alert_id, user, body.hours, body.reason)
     db.commit()
@@ -188,7 +188,7 @@ def comment_alert(
     alert_id: int,
     content: str = Body(..., embed=True, max_length=2000),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert:ack", "alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.ack", "alert.resolve")),
 ):
     result = service.add_comment(db, alert_id, user, content)
     db.commit()
@@ -225,7 +225,7 @@ def alert_to_task(
     alert_id: int,
     body: ToTaskIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("task:create", "alert:resolve")),
+    user: CurrentUser = Depends(require_action("alert.to_task")),
 ):
     """预警 → 运维任务（本模块只编排，任务写入由 task 模块 service 完成）。"""
     payload = (body or ToTaskIn()).model_dump()
@@ -240,7 +240,7 @@ def list_rule_templates(
     scope: str | None = None,
     enabled: bool | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("alert.list")),
 ):
     """规则模板列表（前端 `RuleTemplateView.vue` 直接渲染数组）。"""
     return service.list_templates(db, scope=scope, enabled=enabled)
@@ -250,7 +250,7 @@ def list_rule_templates(
 def create_rule_template(
     body: RuleTemplateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert_rule:write")),
+    user: CurrentUser = Depends(require_action("alert.rule.write")),
 ):
     row = service.create_template(db, body.model_dump(), user)
     db.commit()
@@ -262,7 +262,7 @@ def update_rule_template(
     template_id: int,
     body: RuleTemplateUpdate,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert_rule:write")),
+    user: CurrentUser = Depends(require_action("alert.rule.write")),
 ):
     row = service.update_template(db, template_id, body.model_dump(exclude_unset=True), user)
     db.commit()
@@ -273,7 +273,7 @@ def update_rule_template(
 def delete_rule_template(
     template_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert_rule:write")),
+    user: CurrentUser = Depends(require_action("alert.rule.write")),
 ):
     service.delete_template(db, template_id)
     db.commit()
@@ -285,7 +285,7 @@ def delete_rule_template(
 def get_resource_rule(
     resource_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("alert.list")),
 ):
     return ResourceRuleOut(**service.get_resource_rule(db, resource_id, user))
 
@@ -295,7 +295,7 @@ def save_resource_rule(
     resource_id: int,
     body: ResourceRuleIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("alert_rule:write", "resource:write")),
+    user: CurrentUser = Depends(require_action("alert.rule.write")),
 ):
     """保存资源规则（`rulespec.validate_spec` 归一化校验）并**重置学习期**。"""
     data = service.save_resource_rule(db, resource_id, body.rules_spec, user, enabled=body.enabled)
@@ -308,7 +308,7 @@ def simulate_resource_rule(
     resource_id: int,
     body: SimulateIn | None = Body(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm("resource:read")),
+    user: CurrentUser = Depends(require_page("alert.list")),
 ):
     """用历史日指标回放规则，返回 `{days, hits, samples:[str]}`。"""
     payload = body or SimulateIn()

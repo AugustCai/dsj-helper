@@ -871,9 +871,11 @@ class TestRoutes:
         assert log.before_json["name"] == "自定义"
 
     def test_create_requires_manage_perm(self, db, api):
-        """无 calendar:manage 的运维人员不能写；但可以看。
+        """无「维护节假日」操作权限的运维人员不能写；但可以看（页面码 + 操作码三层）。
 
         直接建角色+绑定（不用 `seed_all`，原因见 `auth` fixture 注释）。
+        权限重构后：读依赖页面码 `menu:ops.calendar`（老码 `calendar:view` 走别名），
+        写依赖操作码 `calendar:manage`。
         """
         from app.core.security import hash_password
         from app.modules.user.models import SysPermission, SysRole, SysRolePermission, SysUser, SysUserRole
@@ -892,7 +894,7 @@ class TestRoutes:
 
         _login(api, "cal_op", "Op@12345")
 
-        # 读：calendar:view 有
+        # 读：calendar:view（老码）通过别名满足页面码 menu:ops.calendar
         assert api.get("/api/v1/calendar", params={"year": 2026, "month": 1}).status_code == 200
         # 写：应 403
         resp = api.post(

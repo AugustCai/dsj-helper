@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, require_perm
+from app.core.permissions import CurrentUser, require_action, require_page
 from app.db.session import get_db
 from app.modules.audit.service import record
 from app.modules.ops import directory_service
@@ -48,7 +48,7 @@ def _client_ip(request: Request) -> str | None:
 def directory_on_duty(
     date_: str | None = Query(default=None, alias="date", description="日期 YYYY-MM-DD，默认今天"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.directory")),
 ) -> dict[str, Any]:
     """某日值班人 + 当日休假人 + 冲突提示（日历右侧面板用）。"""
     return directory_service.on_duty_panel(db, _parse_date(date_, "date"))
@@ -64,7 +64,7 @@ def list_directory(
     page_size: int = Query(default=20, ge=1, le=200),
     sort: str = Query(default="display_name"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.directory")),
 ) -> dict[str, Any]:
     """部门通讯录：**全员可见、含手机号、分页 + 搜索、禁用账号不返回**、**不提供导出**。"""
     return directory_service.directory(
@@ -82,7 +82,7 @@ def list_directory(
 def list_category_owners(
     only_incomplete: bool = Query(default=False, description="只看未配置完整的分类"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.directory")),
 ) -> dict[str, Any]:
     """全部分类的 A/B 角（管理页表格）。**静态路径必须在 `/categories/{category_id}/...` 之前定义。**"""
     items = directory_service.categories_with_owners(db, only_incomplete=only_incomplete)
@@ -93,7 +93,7 @@ def list_category_owners(
 def get_category_owners(
     category_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_VIEW)),
+    user: CurrentUser = Depends(require_page("ops.directory")),
 ) -> dict[str, Any]:
     """分类 A/B 角 `{category_id, category_name, a, b, complete, issue}`。"""
     return directory_service.owner_snapshot(db, category_id)
@@ -105,7 +105,7 @@ def set_category_owners(
     request: Request,
     data: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_perm(_OWNER)),
+    user: CurrentUser = Depends(require_action("ops.directory.owner")),
 ) -> dict[str, Any]:
     """设置 A/B 角 `{a_user_id, b_user_id}`（也可用 `{a: id, b: id}`）。
 
