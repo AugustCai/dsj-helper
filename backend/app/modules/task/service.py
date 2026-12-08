@@ -142,7 +142,42 @@ def scope_clause(db: Session, user: CurrentUser):
         return None
     ids = team_user_ids(db, user) or [user.id]
     member_task_ids = select(TaskMember.task_id).where(TaskMember.user_id.in_(ids))
-    return or_(Task.owner_id.in_(ids), Task.id.in_(member_task_ids), Task.created_by.in_(ids))
+    return or_(
+        Task.owner_id.in_(ids),
+        Task.id.in_(member_task_ids),
+        Task.created_by.in_(ids),
+        Task.received_by.in_(ids),
+        Task.assignee_id.in_(ids),
+    )
+
+
+def my_tasks_clause(user_id: int):
+    """「我的任务」条件（docs/18 §6.4 / R1）：接收人 / 处理人 / 创建人 / 负责人 / 协作者 五者并集。
+
+    **所有「我的待办」口径都必须用它**（工作台 KPI、`/home/overview`、`/tasks?mine=true`），
+    否则会出现"卡片说 3 个待办、列表一条都没有"这类前后矛盾。
+    """
+    member_ids = select(TaskMember.task_id).where(TaskMember.user_id == user_id)
+    return or_(
+        Task.received_by == user_id,
+        Task.assignee_id == user_id,
+        Task.created_by == user_id,
+        Task.owner_id == user_id,
+        Task.reporter_user_id == user_id,
+        Task.id.in_(member_ids),
+    )
+
+
+def my_active_tasks_clause(user_id: int):
+    """「我的待办」= 我的任务 ∧ 未闭环（`TASK_STATUS_ACTIVE`）。
+
+    工作台 KPI 的 `my_open_tasks` 用它计算；列表页 `/tasks?mine=true&status=<未闭环>` 必须得到同一个数字。
+    注意不要用 `owner_id = 我` 单独判断——运维任务普遍没有 `owner_id`（责任人记在 `received_by`），
+    过去工作台按 `owner_id` 统计，导致管理员/处理人的待办恒为 0。
+    """
+    from app.modules.task.models import TASK_STATUS_ACTIVE
+
+    return and_(Task.status.in_(TASK_STATUS_ACTIVE), my_tasks_clause(user_id))
 
 
 def can_view(row: Task, db: Session, user: CurrentUser, member_ids: set[int] | None = None) -> bool:
@@ -323,7 +358,7 @@ def list_tasks(
         like = f"%{keyword.strip()}%"
         stmt = stmt.where(or_(Task.title.like(like), Task.task_no.like(like), Task.content_md.like(like)))
     if mine:
-        stmt = stmt.where(or_(Task.owner_id == user.id, Task.id.in_(select(TaskMember.task_id).where(TaskMember.user_id == user.id))))
+        stmt = stmt.where(my_tasks_clause(user.id))
     elif member:
         stmt = stmt.where(Task.id.in_(select(TaskMember.task_id).where(TaskMember.user_id == user.id)))
     elif member is False:

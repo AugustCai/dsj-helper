@@ -187,7 +187,11 @@ def _apply_resource_filter(stmt, db: Session, user: CurrentUser, config: dict, c
 
 # ====================================================================== 数据集实现
 def _ds_kpi(db: Session, user: CurrentUser, config: dict, start: date, end: date) -> dict[str, Any]:
-    metrics = config.get("metrics") or default_config("kpi")["metrics"]
+    metrics = list(config.get("metrics") or default_config("kpi")["metrics"])
+    # 首页概览（home_overview）要取「今日检查次数」，即使模板没勾选也要算出来（不影响看板展示）
+    for extra in ("check_count_today", "my_todo_tasks", "my_overdue_tasks", "team_open_tasks", "team_overdue_tasks", "team_today_alert", "team_open_alert"):
+        if extra not in metrics:
+            metrics.append(extra)
     values: dict[str, Any] = {}
     scope = resource_scope_ids(db, user)
 
@@ -248,35 +252,67 @@ def _ds_kpi(db: Session, user: CurrentUser, config: dict, start: date, end: date
             row = db.execute(sql, {"start": start_utc}).first()
             ok, total = int(row[0] or 0), int(row[1] or 0) if row else 0
             success_rate = round(ok / total, 4) if total else None
+            check_total = total
         except Exception as exc:  # noqa: BLE001
             logger.debug("kpi check quality failed: %s", exc)
     values["check_success_rate"] = {"label": "巡检成功率", "value": success_rate, "unit": "%", "pct": True}
+    values["check_count_today"] = {"label": "今日检查次数", "value": check_total, "unit": "次"}
 
-    todo = overdue = None
+    todo = overdue = my_todo = my_overdue = None
     if has_table(db, "task"):
         try:
-            from app.modules.task.models import Task
-            from app.modules.task.service import scope_clause
+            from app.modules.task.models import TASK_STATUS_ACTIVE, Task
+            from app.modules.task.service import my_active_tasks_clause, scope_clause
 
-            stmt = select(func.count()).select_from(Task).where(Task.status.in_(["open", "in_progress", "pending"]))
+            # 「有无任务」只做一次 COUNT（避免主查询影响性能），再用同一口径做具体条件判断
+            total_all = int(
+                db.execute(select(func.count()).select_from(Task).where(Task.status.in_(TASK_STATUS_ACTIVE))).scalar() or 0
+            )
+            todo = total_all
             clause = scope_clause(db, user)
             if clause is not None:
-                stmt = stmt.where(clause)
-            todo = int(db.execute(stmt).scalar() or 0)
-            if not (user.is_admin or user.data_scope == SCOPE_ALL):
-                stmt_mine = select(func.count()).select_from(Task).where(
-                    Task.status.in_(["open", "in_progress", "pending"]), Task.owner_id == user.id
+                todo = int(
+                    db.execute(
+                        select(func.count()).select_from(Task).where(Task.status.in_(TASK_STATUS_ACTIVE), clause)
+                    ).scalar()
+                    or 0
                 )
-                todo = int(db.execute(stmt_mine).scalar() or 0)
-            om = select(func.count()).select_from(Task).where(
-                Task.status.in_(["open", "in_progress", "pending"]), Task.due_at.isnot(None), Task.due_at < now_utc()
+            overdue_stmt = select(func.count()).select_from(Task).where(
+                Task.status.in_(TASK_STATUS_ACTIVE), Task.due_at.isnot(None), Task.due_at < now_utc()
             )
-            if not (user.is_admin or user.data_scope == SCOPE_ALL):
-                om = om.where(Task.owner_id == user.id)
-            overdue = int(db.execute(om).scalar() or 0)
+            if clause is not None:
+                overdue_stmt = overdue_stmt.where(clause)
+            overdue = int(db.execute(overdue_stmt).scalar() or 0)
+
+            # 我的待办：与 `/tasks?mine=true&status=<未闭环>` 同一口径（见 my_active_tasks_clause）
+            mine_clause = my_active_tasks_clause(user.id)
+            my_todo = int(
+                db.execute(select(func.count()).select_from(Task).where(Task.status.in_(TASK_STATUS_ACTIVE), mine_clause)).scalar()
+                or 0
+            )
+            my_overdue = int(
+                db.execute(
+                    select(func.count())
+                    .select_from(Task)
+                    .where(
+                        Task.status.in_(TASK_STATUS_ACTIVE),
+                        Task.due_at.isnot(None),
+                        Task.due_at < now_utc(),
+                        mine_clause,
+                    )
+                ).scalar()
+                or 0
+            )
         except Exception as exc:  # noqa: BLE001
             logger.debug("kpi task failed: %s", exc)
+    values["team_today_alert"] = {"label": "团队今日异常资源", "value": today_alert, "unit": "个"}
+    values["team_open_alert"] = {"label": "团队未闭环预警", "value": open_alert, "unit": "条"}
     values["todo_tasks"] = {"label": "待办任务", "value": todo, "unit": "个"}
+    values["my_todo_tasks"] = {"label": "我的待办任务", "value": my_todo, "unit": "个"}
+    values["my_overdue_tasks"] = {"label": "我的超期任务", "value": my_overdue, "unit": "个"}
+    # 团队待办 = 本组可见范围内的未闭环任务（管理员/ALL 即全量）
+    values["team_open_tasks"] = {"label": "团队待办任务", "value": todo, "unit": "个"}
+    values["team_overdue_tasks"] = {"label": "团队超期任务", "value": overdue, "unit": "个"}
     values["overdue_tasks"] = {"label": "超期任务", "value": overdue, "unit": "个"}
 
     items = []

@@ -379,22 +379,151 @@ def ensure_default_board(db: Session, user: CurrentUser) -> Board:
 
 # ====================================================================== 首页概览 / 趋势
 def home_overview(db: Session, user: CurrentUser) -> dict[str, Any]:
-    """首页 KPI（一次请求）：与看板 kpi/dist.state 口径一致。"""
+    """首页概览（一次请求）：「我的」KPI + 团队概览 + 今日提示。
+
+    **前端字段约定**（`web/src/views/workbench/WorkbenchView.vue`）：
+    - 我的：`resource_total / my_resource_total / today_alert / open_alert / check_success_rate / check_count_today /
+      my_open_tasks / my_overdue_tasks`；
+    - 团队（组长/管理员才会有值）：`team_resource_total / team_today_alert / team_open_alert / team_open_tasks /
+      team_overdue_tasks / team_load`；
+    - 提示条：`p1_open / check_failed_today / stale_unknown`。
+
+    **任务口径（本轮修正）**：`my_open_tasks` 取「我在任务里的任一角色 ∧ 未闭环」，与 `/tasks?mine=true&status=<未闭环>`
+    同一条件（`task.service.my_active_tasks_clause`）。历史实现只按 `owner_id = 我` 统计，而运维任务普遍不写 `owner_id`
+    （责任人记在 `received_by`）→ 工作台「我的待办任务」恒为 0，而任务列表却有数据。
+    """
     kpi = datasets.query_widget(db, user, widget_type="kpi", config={}, use_cache=False)
     dist = datasets.query_widget(db, user, widget_type="dist.state", config={}, use_cache=False)
     items = {i["key"]: i.get("value") for i in kpi.get("items") or []}
-    return {
+    is_all = bool(user.is_admin or user.data_scope == SCOPE_ALL)
+
+    my_open_tasks = int(items.get("my_todo_tasks") or 0)
+    my_overdue = int(items.get("my_overdue_tasks") or 0)
+    scoped_open = int(items.get("todo_tasks") or 0)
+    scoped_overdue = int(items.get("overdue_tasks") or 0)
+
+    out: dict[str, Any] = {
         "resource_total": items.get("resource_total") or 0,
+        "my_resource_total": items.get("resource_total") or 0,
         "important_total": items.get("important_total") or 0,
         "today_alert": items.get("today_alert") or 0,
         "open_alert": items.get("open_alert") or 0,
         "today_new_alert": items.get("today_alert_new") or 0,
         "check_success_rate": items.get("check_success_rate"),
-        "my_open_tasks": items.get("todo_tasks") or 0,
-        "my_overdue_tasks": items.get("overdue_tasks") or 0,
+        "check_count_today": items.get("check_count_today"),
+        "my_open_tasks": my_open_tasks,
+        "my_overdue_tasks": my_overdue,
+        # 团队维度：管理员/ALL 口径即全量；组长口径由 KPI 的 `team_*` 给出（组内可见范围）
+        "team_open_tasks": items.get("team_open_tasks", scoped_open) or 0,
+        "team_overdue_tasks": items.get("team_overdue_tasks", scoped_overdue) or 0,
+        "team_resource_total": items.get("resource_total") or 0,
+        "team_today_alert": items.get("team_today_alert", items.get("today_alert")) or 0,
+        "team_open_alert": items.get("team_open_alert", items.get("open_alert")) or 0,
+        "owner_count": None,
         "state_dist": dist.get("data") or [],
         "updated_at": as_iso(now_utc()),
     }
+    out.update(_home_tips(db, user))
+    team_load = _team_load(db, user) if is_all or user.data_scope != "SELF" else []
+    out["team_load"] = team_load
+    out["owner_count"] = len(team_load) or None
+    return out
+
+
+def _home_tips(db: Session, user: CurrentUser) -> dict[str, Any]:
+    """今日提示条用的三个数字：P1 未处理 / 今日采集失败 / 首次采集未成功的资源。"""
+    p1_open = check_failed_today = stale_unknown = 0
+    try:
+        from app.modules.dashboard.datasets import has_table
+        from app.core.permissions import apply_resource_scope
+        from sqlalchemy import func as _func, select as _select
+
+        if has_table(db, "alert"):
+            from app.modules.alert.models import Alert
+
+            stmt = _select(_func.count()).select_from(Alert).where(
+                Alert.status.in_(["open", "acknowledged"]), Alert.severity == "P1"
+            )
+            stmt = apply_resource_scope(stmt, db, user, Alert.resource_id)
+            p1_open = int(db.execute(stmt).scalar() or 0)
+        if has_table(db, "inspect_job"):
+            from app.modules.inspect.models import InspectJob
+
+            start_utc = local_day_start_utc(today_local())
+            check_failed_today = int(
+                db.execute(
+                    _select(_func.count()).select_from(InspectJob).where(InspectJob.status == "failed", InspectJob.due_at >= start_utc)
+                ).scalar()
+                or 0
+            )
+        if has_table(db, "resource"):
+            from app.modules.resource.models import Resource
+
+            stmt = _select(_func.count()).select_from(Resource).where(Resource.state == "unknown")
+            stmt = apply_resource_scope(stmt, db, user, Resource.id)
+            stale_unknown = int(db.execute(stmt).scalar() or 0)
+    except Exception as exc:  # noqa: BLE001 - 首页提示条失败不影响主指标
+        logger.debug("home tips failed: %s", exc)
+    return {"p1_open": p1_open, "check_failed_today": check_failed_today, "stale_unknown": stale_unknown}
+
+
+def _team_load(db: Session, user: CurrentUser, limit: int = 12) -> list[dict[str, Any]]:
+    """人员负载（工作台「团队概览」）：每人未闭环任务数 / 超期数。按未闭环降序。"""
+    try:
+        from sqlalchemy import and_, func as _func, select as _select
+
+        from app.core.permissions import team_user_ids
+        from app.modules.task.models import TASK_STATUS_ACTIVE, Task
+        from app.modules.user.models import SysUser
+
+        # team_user_ids 对管理员/ALL 返回 None（= 不过滤），不要用 `or [user.id]` —— 那样会把团队缩成自己一个人
+        ids = team_user_ids(db, user)
+        stmt = (
+            _select(
+                SysUser.id,
+                SysUser.display_name,
+                SysUser.username,
+                _func.count(Task.id),
+            )
+            .select_from(SysUser)
+            .outerjoin(
+                Task,
+                and_(
+                    Task.status.in_(TASK_STATUS_ACTIVE),
+                    or_(Task.received_by == SysUser.id, Task.assignee_id == SysUser.id, Task.owner_id == SysUser.id),
+                ),
+            )
+            .group_by(SysUser.id, SysUser.display_name, SysUser.username)
+        )
+        if ids is not None:
+            stmt = stmt.where(SysUser.id.in_(ids))
+        rows = db.execute(stmt).all()
+        overdue = dict(
+            db.execute(
+                _select(Task.received_by, _func.count())
+                .where(
+                    Task.status.in_(TASK_STATUS_ACTIVE),
+                    Task.due_at.isnot(None),
+                    Task.due_at < now_utc(),
+                    Task.received_by.isnot(None),
+                )
+                .group_by(Task.received_by)
+            ).all()
+        )
+        out = [
+            {
+                "id": uid,
+                "name": name or uname,
+                "open": int(cnt or 0),
+                "overdue": int(overdue.get(uid) or 0),
+            }
+            for uid, name, uname, cnt in rows
+        ]
+        out.sort(key=lambda m: (-m["open"], -m["overdue"], m["name"]))
+        return out[:limit]
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("team load failed: %s", exc)
+        return []
 
 
 def home_trend(db: Session, user: CurrentUser, days: int = 30) -> dict[str, Any]:
