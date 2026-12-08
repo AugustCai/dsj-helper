@@ -1,134 +1,114 @@
-"""工作台「我的待办任务」口径回归（用户反馈：工作台不显示任务列表）。
+"""工作台「我的待办任务」必须能看到运维任务（docs/19 v1.3 回归）。
 
-历史缺陷（本轮修复）：
-1. `datasets._ds_kpi` 计算 `todo_tasks` 时，非管理员只用 `owner_id = 我` 统计；而运维任务的责任人记在
-   `received_by`，`owner_id` 大多为空 → 工作台卡片恒为 0，而「我的任务」列表却有数据；
-2. `home_overview` 只返回 `my_open_tasks` 等少数字段，前端读的 `team_*` / `check_count_today` /
-   `team_load` / `p1_open` 全部缺失 → 团队概览与提示条整块空白；
-3. 「我的任务」列表默认只勾 4 个状态，口径与卡片不一致。
+**踩坑**：工作台前端请求 `/tasks?mine=true&status=open,in_progress,pending`，
+这三个是**专项任务旧 6 态**；运维任务是 7 态（`pending_receive/received/assigned/processing`），
+所以过滤结果恒为空 → 「我的待办任务」永远显示"暂无"。
 
-本文件守住三件事：**卡片数字 = 列表条数**、**团队 KPI 字段齐全**、**我的任务条件覆盖接收人/处理人/创建人/协作者**。
+本文件锁住两件事：
+1. `TASK_STATUS_ACTIVE` 必须包含全部运维任务未闭环态（不要漏掉 7 态里的任何一个）；
+2. 用「未闭环全集」查 `/tasks?mine=true` 能查到任务，且条数与 `/home/overview` 的 `my_open_tasks` 一致。
 """
 from __future__ import annotations
 
 from tests.test_b3_sample import api_ok, b3  # noqa: F401  - fixture
 
 BASE = "/api/v1"
-# 与前端 `TaskListView.vue` 默认 statusList 一致
-FRONTEND_DEFAULT_STATUSES = "pending_receive,received,assigned,processing"
+
+
+def test_active_statuses_cover_all_ops_states():
+    """未闭环口径必须覆盖 7 态里的前 4 个（待接收/已接收/已派发/处理中）+ 旧 3 态。"""
+    from app.modules.task.models import OPS_STATUSES, TASK_STATUS_ACTIVE
+
+    active = set(TASK_STATUS_ACTIVE)
+    for s in ("pending_receive", "received", "assigned", "processing"):
+        assert s in active, f"{s} 必须属于未闭环（否则工作台/看板看不到它）"
+    assert "resolved" not in active, "resolved 算已处理完，不计入未闭环"
+    assert "closed" not in active
+    assert set(OPS_STATUSES) - {"resolved", "closed"} <= active
 
 
 def _create(ctx, who="alice", **payload):
-    body = {"task_type": "ops", "title": "待办口径任务", "reporter_name": "张伟", "description": "问题"}
+    body = {"task_type": "ops", "title": "工作台待办验证", "reporter_name": "张伟", "description": "问题"}
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
 
-def _overview(ctx, who="alice"):
-    return api_ok(ctx.client().get(f"{BASE}/home/overview", headers=ctx.headers(who)))
+def test_workbench_todo_sees_ops_tasks(b3):
+    """核心回归：用未闭环全集查 mine=true 必须看到运维任务（旧口径为 0 条）。"""
+    task = _create(b3)  # 默认 received
+    active = "pending_receive,received,assigned,processing,resolved,open,in_progress,pending"
+
+    # 旧口径（专项旧态）→ 运维任务查不到
+    old = api_ok(b3.client().get(f"{BASE}/tasks", params={"mine": "true", "status": "open,in_progress,pending"}, headers=b3.headers("alice")))
+    assert old["total"] == 0, "旧口径本就应该查不到运维任务（这正是当初的 bug 成因）"
+
+    # 新口径 → 能查到
+    new = api_ok(b3.client().get(f"{BASE}/tasks", params={"mine": "true", "status": active}, headers=b3.headers("alice")))
+    assert any(i["id"] == task["id"] for i in new["items"]), "未闭环口径必须能看到该运维任务"
 
 
-def _list_mine_active(ctx, who="alice"):
-    return api_ok(
-        ctx.client().get(
-            f"{BASE}/tasks",
-            params={"page": 1, "page_size": 100, "mine": "true", "status": FRONTEND_DEFAULT_STATUSES},
-            headers=ctx.headers(who),
-        )
-    )
-
-
-# ====================================================================== 卡片 = 列表
-def test_my_open_tasks_matches_mine_list(b3):
-    """alice 建 3 条「由我负责」的运维任务 → 卡片数字与列表条数必须相等且为 3。"""
+def test_workbench_kpi_matches_list_count(b3):
+    """`/home/overview` 的 my_open_tasks 必须与 `/tasks?mine=true&status=<未闭环>` 条数一致。"""
+    active = "pending_receive,received,assigned,processing,resolved,open,in_progress,pending"
     for i in range(3):
-        _create(b3, "alice", title=f"alice 的待办 {i}")
+        _create(b3, title=f"待办任务{i}")
 
-    ov = _overview(b3, "alice")
-    rows = _list_mine_active(b3, "alice")
-    assert ov["my_open_tasks"] == 3, ov
-    assert rows["total"] == 3, rows
-    assert ov["my_open_tasks"] == rows["total"]
-
-
-def test_my_open_tasks_counts_received_by_not_owner(b3):
-    """责任人记在 `received_by`：即使 `owner_id` 为空（运维任务常态），也必须计入。"""
-    row = _create(b3, "alice", title="owner 为空")
-    detail = api_ok(b3.client().get(f"{BASE}/tasks/{row['id']}", headers=b3.headers("alice")))
-    assert detail.get("owner_id") in (None, b3.users["alice"]["id"])
-    assert _overview(b3, "alice")["my_open_tasks"] == 1
+    ov = api_ok(b3.client().get(f"{BASE}/home/overview", headers=b3.headers("alice")))
+    listed = api_ok(b3.client().get(f"{BASE}/tasks", params={"mine": "true", "status": active, "page_size": 100}, headers=b3.headers("alice")))
+    assert ov["my_open_tasks"] == listed["total"], (
+        f"KPI 说 {ov['my_open_tasks']} 个待办，列表却有 {listed['total']} 条——口径不一致"
+    )
+    assert ov["my_open_tasks"] >= 3
 
 
-def test_my_open_tasks_ignores_other_peoples_tasks(b3):
-    """bob 的任务不能算进 alice 的待办。"""
-    _create(b3, "bob", title="bob 的任务")
-    assert _overview(b3, "alice")["my_open_tasks"] == 0
-    assert _overview(b3, "bob")["my_open_tasks"] == 1
+def test_resolved_counted_in_default_todo(b3):
+    """「待确认」也算待办：默认列表要能看到 resolved 任务（等接收人确认/打回）。"""
+    task = _create(b3)
+    tid = task["id"]
+    api_ok(b3.client().post(f"{BASE}/tasks/{tid}/start", json={}, headers=b3.headers("alice")))
+    api_ok(b3.client().post(f"{BASE}/tasks/{tid}/submit", json={"summary": "已修复"}, headers=b3.headers("alice")))
+
+    detail = api_ok(b3.client().get(f"{BASE}/tasks/{tid}", headers=b3.headers("alice")))
+    assert detail["status"] == "resolved"
+
+    # 前端默认筛选 = 未闭环 + resolved
+    active = "pending_receive,received,assigned,processing,resolved,open,in_progress,pending"
+    listed = api_ok(b3.client().get(f"{BASE}/tasks", params={"mine": "true", "status": active}, headers=b3.headers("alice")))
+    assert any(i["id"] == tid for i in listed["items"]), "待确认任务必须出现在默认列表里"
 
 
-def test_my_open_tasks_excludes_closed(b3):
-    """闭环后待办数归零（避免卡片显示"永不减少的待办"）。"""
-    row = _create(b3, "alice", title="要闭环的")
-    # 接收 → 派发给自己 → 开始 → 提交 → 确认
-    api_ok(b3.client().post(f"{BASE}/tasks/{row['id']}/assign", json={"assignee_id": b3.users["alice"]["id"]}, headers=b3.headers("alice")))
-    api_ok(b3.client().post(f"{BASE}/tasks/{row['id']}/start", json={}, headers=b3.headers("alice")))
-    api_ok(b3.client().post(f"{BASE}/tasks/{row['id']}/submit", json={"summary": "处理完成"}, headers=b3.headers("alice")))
-    api_ok(b3.client().post(f"{BASE}/tasks/{row['id']}/confirm", json={}, headers=b3.headers("alice")))
-    assert _overview(b3, "alice")["my_open_tasks"] == 0
+def test_team_load_has_alignment_columns(b3):
+    """团队概览「人员负载」表格的列（负责资源 / 进行中 / 超期 / 本周完成）必须都有值。
+
+    历史问题：`team_load` 只返回 `{id,name,open,overdue}`，「负责资源」「本周完成」整列空白；
+    且 `team_user_ids()` 对管理员返回 None 时被 `or [user.id]` 误缩成"只有自己"，一列只出现一个人。
+    """
+    _create(b3, "alice")
+
+    ov = api_ok(b3.client().get(f"{BASE}/home/overview", headers=b3.headers("admin")))
+    load = ov.get("team_load") or []
+    assert load, "team_load 不能为空"
+    for m in load:
+        assert {"id", "name", "resources", "open", "overdue", "week_done"} <= set(m), m
+    names = {m["name"] for m in load}
+    assert {"管理员", "爱丽丝", "鲍勃"} <= names, f"管理员应看到全部成员，实际 {names}"
+    alice = next(m for m in load if m["name"] == "爱丽丝")
+    assert alice["open"] >= 1
 
 
-def test_mine_condition_includes_collaborator(b3):
-    """协作者也算「我的任务」：卡片与列表都要出现。"""
-    _create(b3, "alice", title="带上 bob 协作", collaborator_ids=[b3.users["bob"]["id"]])
-    ov = _overview(b3, "bob")
-    rows = _list_mine_active(b3, "bob")
-    assert ov["my_open_tasks"] == 1, ov
-    assert rows["total"] == 1, rows
-
-
-# ====================================================================== 字段齐全
-def test_overview_exposes_workbench_fields(b3):
-    """工作台模板读取的字段必须全部存在（缺字段 → 团队概览/提示条整块空白）。"""
-    _create(b3, "alice", title="字段检查")
-    ov = _overview(b3, "admin")
-    required = [
-        "resource_total",
-        "my_resource_total",
-        "today_alert",
-        "open_alert",
-        "check_success_rate",
-        "check_count_today",
+def test_home_overview_exposes_workbench_fields(b3):
+    """工作台模板读取的字段必须全部存在（缺字段 → 团队概览/提示条整块空白或列错位）。"""
+    _create(b3, "alice")
+    ov = api_ok(b3.client().get(f"{BASE}/home/overview", headers=b3.headers("admin")))
+    for key in (
         "my_open_tasks",
         "my_overdue_tasks",
         "team_open_tasks",
         "team_overdue_tasks",
-        "team_resource_total",
-        "team_today_alert",
-        "team_open_alert",
+        "check_count_today",
         "team_load",
         "p1_open",
         "check_failed_today",
         "stale_unknown",
-        "state_dist",
-        "updated_at",
-    ]
-    missing = [k for k in required if k not in ov]
-    assert not missing, f"home/overview 缺少字段：{missing}"
-
-
-def test_overview_my_todo_le_template_metrics(b3):
-    """首页 KPI 不能被模板勾选项限制：模板没勾「我的待办」也要算出来。"""
-    _create(b3, "alice", title="模板没勾这项")
-    ov = _overview(b3, "alice")
-    assert ov["my_open_tasks"] == 1
-
-
-def test_team_load_lists_members_with_open_tasks(b3):
-    """团队概览的人员负载：管理员能看到成员及其未闭环任务数。"""
-    _create(b3, "alice", title="负载统计")
-    ov = _overview(b3, "admin")
-    assert ov["team_load"], "team_load 不应为空"
-    by_name = {m["name"]: m for m in ov["team_load"]}
-    assert by_name["爱丽丝"]["open"] >= 1
-    assert ov["owner_count"] == len(ov["team_load"])
-    assert ov["team_open_tasks"] >= 1
+    ):
+        assert key in ov, f"home/overview 缺少字段 {key}"

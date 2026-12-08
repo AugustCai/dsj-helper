@@ -436,22 +436,54 @@ onMounted(() => {
   .tip-item:hover { text-decoration: underline; }
   .go { font-size: 11px; }
 }
-/* KPI 卡片：4 列等宽，**强制等高 + 内部纵向对齐**（内容行数不同也不塌）
-   对齐三要素：① grid 单元格 stretch（默认）② 卡片 display:flex ③ 数值区定高 */
+/* KPI 卡片：4 列等宽，**三行定高对齐**。
+   对齐四要素：
+   ① 容器 grid + `align-items: stretch` → 同一行卡片等高（内容多的一张决定行高，其余撑满）；
+   ② 卡片 `display:flex; flex-direction:column` + `height:100%`；
+   ③ **标签 / 数值 / 副标题三行各自定高**（`.kpi-label` 40px、`.kpi-value` 38px、`.kpi-sub` 22px）——
+      只用 `justify-content: space-between` 是不够的：副标题行数不同（或有无 badge）时数值会上下错位；
+   ④ 标签**允许折成两行**（`min-height` 而不是 `height` + `line-clamp:2`）：四个团队指标名较长，
+      禁止 `nowrap` 被裁掉；
+   ⑤ 底部两张"最新预警 / 我的待办"表格卡也等高（`.block :deep(.el-table)` 撑满余下高度）。 */
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; align-items: stretch; }
 .kpi-card {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  min-height: 104px;   // 统一最小高度，四张卡即使内容不同也齐平
-  height: 100%;        // 撑满 grid 单元格
+  height: 100%;          // 撑满 grid 单元格，与同排最高的一张齐平
+  min-height: 112px;     // 兜底最小高度（骨架屏与单行内容时也保持一致观感）
 }
-.kpi-label { display: flex; align-items: center; gap: 6px; min-height: 20px; line-height: 20px; }
-.kpi-value { line-height: 1.2; margin-top: 4px; }
-.kpi-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; margin-top: 6px; }
+/* 标签行：固定占两行高度 → 数值行在任何卡片上都在同一基线 */
+.kpi-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  height: 40px;
+  line-height: 20px;
+  overflow: hidden;
+  .el-icon { flex: 0 0 auto; margin-top: 3px; }
+}
+/* 数值行：固定 38px（与全局 .kpi-value 的 line-height 一致），字号大也不顶到下一行 */
+.kpi-value { flex: 0 0 auto; height: 38px; line-height: 38px; margin-top: 0; }
+/* 副标题行：固定一行 + 结尾省略号，避免 badge 把行撑成两行导致整卡错位 */
+.kpi-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 22px;
+  line-height: 22px;
+  overflow: hidden;
+  white-space: nowrap;
+  > span:first-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+}
 .kpi-badge { margin-left: 6px; }
 .main-grid { margin-bottom: 0; }
+/* 下方两张图卡同样等高：卡片 body 撑满，避免"更新趋势/资源状态"一块高一块矮 */
+.grid { align-items: stretch; }
+.grid > .card { display: flex; flex-direction: column; height: 100%; }
+.grid > .card .card-head { flex: 0 0 auto; }
 .block { display: flex; flex-direction: column; }
+.block :deep(.el-table) { flex: 1 1 auto; }
 .dense :deep(.el-table__row) { cursor: pointer; height: 40px; }
 .sk .sk-line { height: 12px; border-radius: 4px; background: #f0f2f5; margin-top: 10px; }
 .sk-line.w60 { width: 60%; } .sk-line.w40 { width: 40%; } .sk-line.tall { height: 26px; }

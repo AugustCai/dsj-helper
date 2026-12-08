@@ -5,12 +5,12 @@ import json
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import forbidden, not_found, validation_error
 from app.core.logging import get_logger
-from app.core.timeutil import as_iso, local_date_of, now_utc, today_local
+from app.core.timeutil import as_iso, local_date_of, local_day_start_utc, now_utc, today_local
 from app.core.permissions import CurrentUser, SCOPE_ALL
 from app.db.seed_templates import BOARD_TEMPLATES
 from app.modules.dashboard import datasets
@@ -510,12 +510,17 @@ def _team_load(db: Session, user: CurrentUser, limit: int = 12) -> list[dict[str
                 .group_by(Task.received_by)
             ).all()
         )
+        # 负责资源数 / 近 7 天完成数：前端「人员负载」表格的列，缺失会整列空白
+        resource_counts = _resource_counts(db, user)
+        done_counts = _task_done_counts(db, user)
         out = [
             {
                 "id": uid,
                 "name": name or uname,
+                "resources": int(resource_counts.get(uid) or 0),
                 "open": int(cnt or 0),
                 "overdue": int(overdue.get(uid) or 0),
+                "week_done": int(done_counts.get(uid) or 0),
             }
             for uid, name, uname, cnt in rows
         ]
@@ -524,6 +529,60 @@ def _team_load(db: Session, user: CurrentUser, limit: int = 12) -> list[dict[str
     except Exception as exc:  # noqa: BLE001
         logger.debug("team load failed: %s", exc)
         return []
+
+
+def _resource_counts(db: Session, user: CurrentUser) -> dict[int, int]:
+    """每人「负责资源」数：`resource_owner` 里 owner_id → 资源数（表不存在返回 {}）。"""
+    try:
+        from sqlalchemy import func as _func, select as _select
+
+        from app.modules.dashboard.datasets import has_table, resource_scope_ids
+
+        if not has_table(db, "resource_owner"):
+            return {}
+        from app.modules.resource.models import ResourceOwner
+
+        stmt = _select(ResourceOwner.user_id, _func.count(_func.distinct(ResourceOwner.resource_id))).group_by(
+            ResourceOwner.user_id
+        )
+        # 数据范围：组长只看本组可见资源（管理员/ALL 不过滤）
+        scope = resource_scope_ids(db, user)
+        if scope is not None:
+            stmt = stmt.where(ResourceOwner.resource_id.in_(scope)) if scope else stmt.where(ResourceOwner.resource_id.is_(None))
+        return dict(db.execute(stmt).all())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("resource counts failed: %s", exc)
+        return {}
+
+
+def _task_done_counts(db: Session, user: CurrentUser, days: int = 7) -> dict[int, int]:
+    """每人「近 N 天完成」数：以接收人 `received_by` 归集 `closed` 且 `confirmed_at` 在窗口内。"""
+    try:
+        from datetime import timedelta
+
+        from sqlalchemy import func as _func, select as _select
+
+        from app.modules.dashboard.datasets import has_table
+
+        if not has_table(db, "task"):
+            return {}
+        from app.modules.task.models import TASK_STATUS_CLOSED, Task
+
+        since = now_utc() - timedelta(days=days)
+        return dict(
+            db.execute(
+                _select(Task.received_by, _func.count())
+                .where(
+                    Task.status == TASK_STATUS_CLOSED,
+                    Task.received_by.isnot(None),
+                    or_(Task.confirmed_at.is_(None), Task.confirmed_at >= since),
+                )
+                .group_by(Task.received_by)
+            ).all()
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("task done counts failed: %s", exc)
+        return {}
 
 
 def home_trend(db: Session, user: CurrentUser, days: int = 30) -> dict[str, Any]:
