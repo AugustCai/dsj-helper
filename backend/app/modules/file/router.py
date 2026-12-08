@@ -1,6 +1,8 @@
 """文件路由（docs/10 §8）：`/api/v1/files*`、`/api/v1/public/shares/{token}/files/{fid}`。"""
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
@@ -62,9 +64,27 @@ def get_file(
     data, mime, row = service.read_content(db, file_id)
     headers: dict[str, str] = {"Cache-Control": "private, max-age=600", "X-Content-Type-Options": "nosniff"}
     if download or mime not in CONTENT_DISPOSITION_INLINE:
-        filename = (row.filename or f"file-{row.id}").replace('"', "")
-        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        headers["Content-Disposition"] = _content_disposition(row.filename or f"file-{row.id}")
     return Response(content=data, media_type=mime, headers=headers)
+
+
+def _content_disposition(filename: str) -> str:
+    """构造 Content-Disposition，**必须兼容非 ASCII 文件名**（中文名是常态）。
+
+    ⚠️ HTTP 头只能是 latin-1，历史上直接写 `filename="测试.txt"` 会在 Starlette
+    编码响应头时抛 `UnicodeEncodeError: 'latin-1' codec can't encode` → 下载接口 **500**，
+    表现为"附件下载报错"（只要文件名带中文就必挂）。
+
+    按 RFC 6266 / RFC 5987 双写：
+    - `filename=` 给 ASCII 兜底名（非 ASCII 字符替换为 `_`，防老旧客户端乱码）；
+    - `filename*=UTF-8''<percent-encoded>` 给现代浏览器还原成正确中文名。
+    """
+    name = (filename or "download").replace("\r", "").replace("\n", "")
+    # 纯 ASCII 兜底名：去掉引号/路径分隔符等会破坏头部的字符，非 ASCII 一律换成 _
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\/' else "_" for ch in name) or "download"
+    # RFC 5987 编码（quote 保留 . - _ ~，其余全部百分号编码）
+    encoded = quote(name, safe="")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
 
 
 @router.delete("/files/{file_id}")
