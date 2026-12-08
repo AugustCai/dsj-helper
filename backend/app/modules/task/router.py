@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import AppError
 from app.core.pagination import parse_page
@@ -16,6 +17,7 @@ from app.core.permissions import CurrentUser, get_current_user, require_admin, r
 from app.core.timeutil import to_utc
 from app.db.session import get_db
 from app.modules.task import flow as flow_service
+from app.modules.task import problem_review as review_service
 from app.modules.task import subtasks as subtask_service
 from app.modules.task import service
 from app.modules.task.schemas import (
@@ -35,6 +37,9 @@ from app.modules.task.schemas import (
     CommentIn,
     LockHeartbeatIn,
     MembersIn,
+    ProblemReviewAnswerIn,
+    ProblemReviewApplyIn,
+    ProblemReviewStartIn,
     ProblemUpdateIn,
     ProgressIn,
     RestoreIn,
@@ -581,6 +586,89 @@ def update_problem(
         remove_file_ids=data.get("remove_file_ids"),
         request=request,
     )
+    db.commit()
+    return out
+
+
+# ====================================================================== AI 评审问题描述（docs/19 §3.7.1）
+# ⚠️ 路由顺序：`/problem-ai/review/start|answer|apply` 必须写在 `/problem-ai/review/{session_id}` 之前
+def _run_coro_in_thread(coro_factory):
+    """在线程池里跑一个协程：线程内调用 asyncio.run（该线程没有事件循环）。"""
+    import asyncio
+
+    return asyncio.run(coro_factory())
+
+
+def _review_start_sync(db: Session, current: CurrentUser, task_id: int, force: bool):
+    return _run_coro_in_thread(lambda: review_service.start(db, current, task_id, force=force))
+
+
+def _review_answer_sync(db: Session, current: CurrentUser, task_id: int, session_id: int, answers: list[dict]):
+    return _run_coro_in_thread(
+        lambda: review_service.answer(db, current, task_id, session_id=session_id, answers=answers)
+    )
+
+
+@router.post("/tasks/{task_id}/problem-ai/review/start")
+async def problem_review_start(
+    task_id: int,
+    payload: ProblemReviewStartIn | None = None,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """开始 AI 评审（幂等）：已有进行中的会话直接恢复，不重复调 AI；AI 不可用 → 503 `AI_UNAVAILABLE`。
+
+    ⚠️ 必须走 `run_in_threadpool`：这里用的是**同步** Session + 最长约 3 分钟的 AI 调用，
+    直接在事件循环里 await 会把整个 worker 的其它请求全部卡住（违反「AI 评审不阻塞其他功能」）。
+    """
+    payload = payload or ProblemReviewStartIn()
+    out = await run_in_threadpool(_review_start_sync, db, current, task_id, bool(payload.force))
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/problem-ai/review/answer")
+async def problem_review_answer(
+    task_id: int,
+    payload: ProblemReviewAnswerIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """提交本轮回答 → 返回下一轮问题或「已清晰」结论（不写问题描述）。
+
+    同 `start`：走线程池，避免同步 Session 与 AI 调用阻塞事件循环；`answer` 内部会先提交一次
+    用户回答（AI 失败也不丢答案），失败时此处抛错不再重复 commit。
+    """
+    out = await run_in_threadpool(
+        _review_answer_sync, db, current, task_id, payload.session_id, [a.model_dump() for a in payload.answers]
+    )
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/problem-ai/review/apply")
+def problem_review_apply(
+    task_id: int,
+    payload: ProblemReviewApplyIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """把评审结果并入问题描述（**唯一写入 `content_md` 的路径**）。"""
+    out = review_service.apply(db, current, task_id, session_id=payload.session_id, request=request)
+    db.commit()
+    return out
+
+
+@router.delete("/tasks/{task_id}/problem-ai/review/{session_id}")
+def problem_review_cancel(
+    task_id: int,
+    session_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """结束/放弃评审（不改问题描述）。"""
+    out = review_service.cancel(db, current, task_id, session_id=session_id)
     db.commit()
     return out
 

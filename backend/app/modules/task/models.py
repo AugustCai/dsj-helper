@@ -89,6 +89,17 @@ SUBTASK_STATUSES = [SUBTASK_STATUS_TODO, SUBTASK_STATUS_DOING, SUBTASK_STATUS_DO
 SUBTASK_SOURCE_AI = "ai"       # AI 从「问题描述」拆解生成
 SUBTASK_SOURCE_MANUAL = "manual"  # 接收人手工添加
 
+# ---------------------------------------------------------------- AI 评审问题描述（docs/19 §3.7.1）
+# 澄清状态落在 `task.problem_review_status`：评审是**可选的辅助**，未评审不影响任何流程。
+PROBLEM_REVIEW_STATUS_NONE = "none"
+PROBLEM_REVIEW_STATUS_COMPLETED = "completed"
+
+# 评审会话状态
+REVIEW_SESSION_ACTIVE = "active"      # 正在问答
+REVIEW_SESSION_DONE = "done"          # AI 判定清晰（或达轮次上限），待用户决定是否并入
+REVIEW_SESSION_APPLIED = "applied"    # 已并入问题描述（唯一写入 content_md 的路径）
+REVIEW_SESSION_CANCELED = "canceled"  # 用户放弃
+
 # 运维流程动作名词（docs/18 §4.4 / §6.3）
 ACT_RECEIVE = "receive"
 ACT_ASSIGN = "assign"
@@ -195,6 +206,14 @@ class Task(PkMixin, TimestampMixin, Base):
     rejected_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="被打回次数")
     reminder_sent_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, comment="超期兜底提醒已发送时间（D6，幂等用，只发一次）"
+    )
+
+    # ------------------------------------------------ docs/19 §3.7.1 AI 评审问题描述
+    problem_review_status: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment="问题描述澄清状态 none/completed（空=历史数据，视同 none）"
+    )
+    problem_review_applied_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="最近一次把评审结果并入问题描述的时间(UTC)"
     )
 
     def __repr__(self) -> str:  # pragma: no cover
@@ -390,3 +409,43 @@ class TaskTemplate(PkMixin, TimestampMixin, Base):
     is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="内置模板")
     sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", comment="启用")
+
+
+class TaskProblemReview(PkMixin, TimestampMixin, Base):
+    """AI 评审「问题描述」的问答会话（docs/19 §3.7.1）。
+
+    设计要点：
+    - **每任务同时最多 1 条 active**（`start` 幂等复用，避免重复调 AI）；
+    - `turns` 存整段问答（JSON），供面板回放；全量 prompt/响应另有 `ai_call_log` 可查；
+    - 唯一写入 `task.content_md` 的路径是 `apply`（`status=applied`），问答过程**绝不改任务**；
+    - `original_text` 快照评审前的问题描述，便于追溯「AI 补了什么」。
+    """
+
+    __tablename__ = "task_problem_review"
+    __table_args__ = (
+        Index("idx_problem_review_task", "task_id", "created_at"),
+        Index("idx_problem_review_status", "task_id", "status"),
+    )
+
+    task_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="主任务 id")
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=REVIEW_SESSION_ACTIVE,
+        server_default=REVIEW_SESSION_ACTIVE,
+        comment="active/done/applied/canceled",
+    )
+    turn: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已完成的问答轮次")
+    original_text: Mapped[str | None] = mapped_column(Text, nullable=True, comment="评审开始时的 content_md 快照")
+    turns: Mapped[list | None] = mapped_column(
+        JSON, nullable=True, comment="问答记录 [{turn, questions:[{id,text,why,options,allow_text}], answers:{qid:{choices,text}}, at}]"
+    )
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True, comment="AI 给出的澄清摘要（done 时）")
+    merged_text: Mapped[str | None] = mapped_column(Text, nullable=True, comment="建议的新问题描述全文（done 时，供「一键并入」预览）")
+    ai_model: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="最后一次调用的模型")
+    degraded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="是否曾降级")
+    created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="发起人")
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="结束时间(UTC)")
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<TaskProblemReview {self.id} task={self.task_id} {self.status} turn={self.turn}>"

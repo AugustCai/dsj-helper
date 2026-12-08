@@ -152,6 +152,28 @@ class ProblemUpdateIn(BaseModel):
     remove_file_ids: list[int] | None = Field(default=None, max_length=20, description="要移除的附件 file_id")
 
 
+# ====================================================================== AI 评审问题描述（docs/19 §3.7.1）
+class ProblemReviewStartIn(BaseModel):
+    """开始评审：已有 active 会话时默认**幂等恢复**（不重复调 AI）。"""
+
+    force: bool = Field(default=False, description="true=放弃现有会话重新开始（会重新调 AI）")
+
+
+class ReviewAnswerItemIn(BaseModel):
+    question_id: str = Field(min_length=1, max_length=16, description="问题 id（来自上一轮 questions[].id）")
+    choices: list[str] = Field(default_factory=list, max_length=6, description="选中的可选项")
+    text: str = Field(default="", max_length=2000, description="自由作答（补充说明）")
+
+
+class ProblemReviewAnswerIn(BaseModel):
+    session_id: int
+    answers: list[ReviewAnswerItemIn] = Field(default_factory=list, max_length=3, description="本轮回答（每题一条）")
+
+
+class ProblemReviewApplyIn(BaseModel):
+    session_id: int
+
+
 # ====================================================================== 子任务 / 实施步骤（docs/19）
 class SubtaskCreateIn(BaseModel):
     title: str = Field(min_length=2, max_length=255, description="步骤标题（动词开头）")

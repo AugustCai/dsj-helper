@@ -38,6 +38,7 @@
 - **单部门单租户**：只服务一个运维部门，**只有一张部门级运维日历**（管理员与组长维护同一张表，不存在多组口径冲突）
 - **运维日历与排班**（第 2 轮）：农历重大节日展示 + 法定节假日/调休维护 + 请假审核 + 值班排班 + 资源分类 A/B 角与通讯录，见 `docs/17`
 - **运维任务实施步骤**（第 4 轮）：接收人可把「问题描述」交给 **AI 拆解**成可指派的实施步骤（AI 不可用时规则降级）；指派后处理人**自动加入主任务协作者**并收通知；接收人可增删改指派。见 `docs/19`
+- **AI 评审问题描述**（第 5 轮）：在「问题描述」卡片右上角提供**可选**的「AI 评审」——AI 逐条反问、用户逐条作答，直到 AI 判定清晰（或 6 轮上限），用户点「一键并入问题描述」才写回；**不推进状态机、不改流程**。见 `docs/19 §3.7.1`
 - **运维任务流程改造**（第 3 轮）：任务分 `ops`（7 态工单闭环）/`project`（旧 6 态）两类；**反馈人结构化**（支持三方人员自由输入）；**流程图**（后端算好、前端只渲染，含「提出·接收」合并帧）；**节点处理记录** `task_progress` 取代运维任务的 Markdown 正文；D6 超期 7 天兜底提醒组长；报告统计口径修正（新建 ∪ 关闭 ∪ 有处理动作）。见 `docs/18`
 
 ---
@@ -113,7 +114,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 555 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 582 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 
@@ -162,6 +163,7 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_task_problem_progress.py`（24）问题描述可改/附件增删/权限；子任务备注与附件；**进度阶梯 0→10→20→40→80→90→100 单调不减**、拆分不倒退、列表带进度；**步骤处理人可改自己备注/附件但不能改标题/改派**
 - `test_task_subtask.py` 追加：多实施人、主任务实施人自动汇总（改人/删步骤）、AI 拆分不改问题描述
 - `test_task_taskflow_perms.py`（15）**细粒度权限**：首/末子任务实施人可完成、中间步骤不可、负责人/被指派人可完成、无关组员不可；只有负责人可确认/打回、被指派人即便有 task:edit 也不可、打回理由必填；实施人只能改自己的子任务、可加备注附件、不能改标题/改派、多实施人任一人可改
+- `test_task_problem_review.py`（27）**AI 评审问题描述**：权限（非接收人 403 / 管理员可评审未接收任务 / 专项 409）、每轮 ≤3 问、回答进下一轮、**AI 判定 done 但任务内容不变**、**第 6 轮后端强制 done**、会话不可跨任务、AI 关闭/调用失败/返回不可解析 → **503 且不建会话**、`review.can_review` 判定、`start` 幂等与 `force` 重建、**apply 写 content_md + 处理记录且不推进状态**、重复 apply 409、取消后不能并入、`/review/start` 不被 `/{sid}` 抢占、历史空值兼容；**回归**：`apply` 必须先 done（未结束 409 `REVIEW_NOT_DONE`）、**`answer` 时 AI 失败仍保留用户回答**、`start(force)` 结束旧 active、非选项 choices 被丢弃、超 2 万字**不静默截断**而是拒绝并入
 - `test_workbench_todo.py`（4）**工作台待办口径**：未闭环覆盖 7 态、旧口径查不到（bug 成因）、KPI 条数==列表条数、resolved 计入默认列表
 - `test_task_taskflow_auto.py`（9）**子任务自动推进主任务**：派发→assigned、doing→processing、不倒退/不越级/不动 closed、写自动流转记录、通知相关人
 
@@ -194,7 +196,7 @@ dsj-helper/
 │   │   ├── modules/              # 业务模块（每个含 models/schemas/service/router），路由注册表 registry.py
 │   │   ├── worker/               # 后台进程：scheduler/runner/evaluator/retention/importer/task_reminder
 │   │   └── cli/                  # 命令行：init-db / seed / create-admin / check
-│   ├── migrations/               # Alembic（env.py + versions/0001_initial.py：全量建表）
+│   ├── migrations/               # Alembic（env.py；0001 全量建表 + 0002~0009 增量迁移）
 │   ├── scripts/                  # 构建机辅助脚本：download-wheels.sh（离线 wheel）、build-frontend-dist.sh
 │   ├── tests/                    # pytest（conftest 提供 sqlite_engine/db/mysql_engine/mysql_db/client）
 │   ├── requirements.txt          # 运行依赖（版本锁定）
@@ -234,7 +236,7 @@ dsj-helper/
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日） |
-| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_template/task_progress/**task_subtask**` | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`）, `/shares/{id}`, `/task-templates`（`GET/POST/PUT/DELETE` + `POST /{code}/reset`）, `/public/shares/*`<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`） |
+| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_template/task_progress/**task_subtask**/**task_problem_review**` | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`）, `/shares/{id}`, `/task-templates`（`GET/POST/PUT/DELETE` + `POST /{code}/reset`）, `/public/shares/*`<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`） |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` | `/reports*` |
@@ -284,7 +286,7 @@ dsj-helper/
 - `utils/format.ts`（fmtTime/fromNow/fmtNumber/fmtCompact/pct）、`utils/constants.ts`（资源状态/预警类型/任务状态等枚举与 `labelOf/typeOf`）
 - 组件：`PageContainer/StateTag/EmptyState/DeltaNumber/RelativeTime/EChart/MarkdownView/DiffView/BoardShell/GridBoard/WidgetCard/WidgetRenderer/AddWidgetDialog/ConfigFieldForm`
   + **任务流程图相关**（docs/18）：`components/task/TaskFlowChart.vue`（**纯展示**，不内置业务判定）、`TaskOpsDetail.vue`（运维任务详情）、`TaskProgressList.vue`（处理记录时间线）、`AddProgressDialog.vue`（补记/提交/打回共用）
-  + **实施步骤**（docs/19）：`components/task/TaskSubtaskPanel.vue`（AI 拆解 / 增删改 / 指派 / 状态·备注·附件）、`components/task/TaskProblemCard.vue`（问题描述可编辑 + 附件）、`components/common/AuthImage.vue`（**带鉴权的图片预览**，禁止直接用 `<img src=/api/v1/files/N>`）
+  + **实施步骤**（docs/19）：`components/task/TaskSubtaskPanel.vue`（AI 拆解 / 增删改 / 指派 / 状态·备注·附件）、`components/task/TaskProblemCard.vue`（问题描述可编辑 + 附件 + **AI 评审入口/已澄清徽标**）、`components/task/TaskProblemReview.vue`（**AI 评审澄清问答弹窗**）、`components/common/AuthImage.vue`（**带鉴权的图片预览**，禁止直接用 `<img src=/api/v1/files/N>`）
 - `api/http.ts` 提供 `get/post/put/patch/del`（`patch` 用于元信息与实施步骤的局部更新）
 - `api/board.ts` / `api/applink.ts`：看板（board/widget/types/query/home）与外部系统跳转的类型化封装；看板查询返回结构：`kpi{items}` / `line{x_axis,series}` / `bar{categories,series}` / `pie{data}` / `table{columns,rows}` / `grid{cells}` / `heatmap{heatmap,calendar,max}`
 - 设计令牌 `styles/tokens.scss`：主色 `#2F6BFF`、背景 `#F5F7FA`、卡片圆角 8、正文 13px；状态语义色（正常绿/预警橙/严重红/未知灰）
@@ -374,6 +376,17 @@ dsj-helper/
     - **AI 拆分绝不改问题描述（v1.4）**：`split_into_subtasks` 只读 `content_md`，**不写回**；有回归用例守。**注意区分"真改"和"显示串了"**（v1.6 踩坑）：详情页 `problemText` 一度写成"先取首条 `process` 处理记录、没有再回退 `content_md`"，而 AI 拆分/编辑描述都会写入 process 记录 → 问题描述**显示成那条记录的内容**（DB 没变），用户看到的就是"AI 拆分把描述改了"。**铁律：问题描述只认 `task.content_md`**，只有它为空时才回退处理记录。
     - **列表「最近进展」要批量查询（v1.4）**：`_last_progress_map()` 一次查完（`ORDER BY id DESC` 后按任务分组），禁止逐行查。图片附件**在线查看**、其他格式**下载**，都走鉴权方案。
     - **细粒度权限（v1.5）**：① **点完成（提交）**只允许「首/末子任务实施人 + 负责人 + 被指派人 + 组长/管理员」（`flow._may_submit`）；② **确认/打回只有负责人**（+组长/管理员兜底），**处理人/实施人永远不可**——`_may_confirm` 必须**显式排除 `assignee_id`**，**不能用 `_can_manage` 兜底**（那会因"是任务处理人"命中组长口径，是历史漏洞）；③ 子任务实施人**只能改自己被指派的那条**（`_assignee_ids_of(row)` 判定），但可自由加**备注/附件**。`tests/test_task_taskflow_perms.py`（15 例）守回归。
+    - **AI 评审问题描述（v1.7 / 迁移 `0009`，docs/19 §3.7.1）**：入口在「问题描述」卡片右上角，**可选**。
+      ① **不改变流程**——不推进 7 态、不发通知、不动子任务，唯一副作用是并入时写一条 `task_progress`；
+      ② **AI 判定清晰即完成**，不做「未评审禁止 AI 拆解/提交」的联动，`problem_review_status=completed` 只是徽标；
+      ③ **仅 `POST .../review/apply` 写 `content_md`**，问答只落 `task_problem_review.turns`，原文存 `original_text`；
+      ④ **没有 AI 就不提供功能**：`AI_ENABLED=false`/调用失败/返回不可解析 → `503 AI_UNAVAILABLE`（`start` 失败**不建会话**；`answer` 先落库用户回答再调 AI，失败不丢答案），`call_ai(fallback=None)`，**绝不用规则编造问题**；
+      ⑤ 每轮 ≤3 问、最多 **6 轮**（首轮由 `start` 发起、之后最多 5 次 `answer`；`turn>=6` 由后端强制 done，不采信模型自述）；`start` **幂等**（已有 active 会话直接恢复，不重复调 AI）；
+      ⑥ 权限与 `update_problem` 同口径；`project` → 409；路由 `/review/start|answer|apply` 必须排在 `/review/{session_id}` 之前；
+      ⑦ 详情返回 `review{status,applied_at,can_review,can_review_reason,session}`，**入口可用性由后端判定**。
+      ⑧ **事务口径（踩坑）**：`answer` **先 `db.commit()` 落用户回答再调 AI**——AI 失败若整轮回滚会丢掉用户刚填的答案；`apply` 必须 `status=done` 且有 summary，否则把原文原样写回还标「已完成」（`REVIEW_NOT_DONE` 409）。
+      ⑨ **不得阻塞事件循环**：这两个接口用同步 Session + 最长约 3 分钟的 AI 调用，路由必须经 `run_in_threadpool`（`_review_start_sync` / `_review_answer_sync`），否则全站请求会被一起卡住。
+      ⑩ `start(force=True)` 必须把旧 active 会话置 `canceled`，保证每任务最多 1 条 active。
     - **详情基本信息字段（v1.5）**：提出人 / 提出时间 / **责任人**（=接收人，负责最终确认）/ **接收时间** / **实施人**（=被派发的 `assignee_id`，未派发显示「未派发」）/ **实际完成时间**（已闭环取 `confirmed_at`；待确认显示 `submitted_at` 并标「待确认」）/ 截止日期 / 打回次数 / 来源 / 关联资源 / 关联预警。**不展示联系方式**（`reporter_contact`）。
 
 ---
@@ -463,6 +476,7 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 | 扩展图片识别字段 | `app/modules/ai/image_recognize.py` 的 `SYSTEM_PROMPT_IMAGE` + `_normalize()` → 前端 `views/task/ImageTaskDialog.vue` 表单 → 更新 `docs/10 §8.1` 与本文件 |
 | 改日历判定（节假日/月结/请假/值班） | `ops` 模块（`calendar/service.py` 的 `effective_hours` / `is_holiday`）+ `alert/engine.py` 调用点 + `docs/17` + 本文件 §5.13 |
 | 改通知接收人 | `alert/service.py:_notify_recipients`（四层链）+ `ops` 的休假/值班缓存 + `docs/06 §5.2` + 本文件 §5.12 |
+| 改 AI 评审问题描述 | `task/problem_review.py`（`SYSTEM_PROMPT_REVIEW` / 检查清单 / `MAX_TURNS`）+ 前端 `TaskProblemReview.vue` + `docs/19 §3.7.1` + 本文件 §5.19 |
 | 改 Nginx 或上传上限 | `deploy/nginx.conf` 的 `client_max_body_size` + `core/config.py` 的 `MAX_IMAGE_BYTES/MAX_IMPORT_BYTES` + `docs/13 §4.1` |
 
 ---

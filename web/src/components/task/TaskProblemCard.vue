@@ -8,8 +8,22 @@
   <div class="problem-card">
     <div class="head">
       <span class="title">问题描述</span>
+      <!-- AI 已澄清徽标（docs/19 §3.7.1）：仅提示，不阻塞任何操作 -->
+      <el-tooltip v-if="reviewStatus === 'completed'" :content="`AI 评审于 ${appliedText} 补充澄清了问题描述`" placement="top">
+        <el-tag size="small" type="success" effect="plain" class="cleared-tag">
+          <el-icon style="margin-right: 3px"><MagicStick /></el-icon>AI 已澄清
+        </el-tag>
+      </el-tooltip>
       <span class="spacer" />
       <template v-if="!editing">
+        <!-- AI 评审入口（可选）：是否可用由后端 review.can_review 判定，前端不自行猜 -->
+        <el-tooltip :content="reviewInfo.can_review ? '让 AI 反问几个问题，把问题描述补清楚（可选）' : reviewInfo.can_review_reason || 'AI 评审不可用'" placement="top">
+          <span class="btn-wrap">
+            <el-button size="small" text type="primary" :icon="ChatDotRound" :disabled="!reviewInfo.can_review" @click="openReview">
+              AI 评审
+            </el-button>
+          </span>
+        </el-tooltip>
         <el-button v-if="canEdit" size="small" text type="primary" :icon="EditPen" @click="startEdit">编辑</el-button>
       </template>
       <template v-else>
@@ -78,18 +92,23 @@
         </div>
       </div>
     </div>
+
+    <!-- AI 评审弹窗（docs/19 §3.7.1）：仅「一键并入」才会写问题描述 -->
+    <TaskProblemReview v-model="reviewVisible" :task-id="taskId" @applied="onReviewApplied" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { Delete, Document, Download, EditPen, Paperclip, View } from '@element-plus/icons-vue'
+import { ChatDotRound, Delete, Document, Download, EditPen, MagicStick, Paperclip, View } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import type { UploadFile } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 
 import { downloadFile, patch, upload } from '@/api/http'
+import { fmtDate } from '@/utils/format'
 import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import TaskProblemReview from '@/components/task/TaskProblemReview.vue'
 
 export interface TaskFile {
   id: number
@@ -99,14 +118,51 @@ export interface TaskFile {
   url: string
 }
 
+export interface ProblemReviewInfo {
+  status?: 'none' | 'completed'
+  applied_at?: string | null
+  can_review?: boolean
+  can_review_reason?: string | null
+  session?: { session_id: number; status: string; turn: number; updated_at?: string | null } | null
+  max_turns?: number
+}
+
 const props = defineProps<{
   taskId: number
   content: string
   files: TaskFile[]
   canEdit: boolean
+  /** 详情接口返回的 `review` 块（docs/19 §3.7.1）；缺省视为不可评审 */
+  review?: ProblemReviewInfo | null
 }>()
 
 const emit = defineEmits<{ (e: 'changed', payload?: unknown): void }>()
+
+/**
+ * `review` 是可空 prop（详情接口缺省时没有该字段），直接用 `|| {}` 会让可选字段仍是
+ * `undefined`，模板里点 `.can_review` 过不了类型检查。这里统一兜底成"不可评审"，
+ * **前端不自行猜可用性**（能不能评审由后端 `can_review` 决定）。
+ */
+const reviewInfo = computed<ProblemReviewInfo>(
+  () => props.review || { status: 'none' as const, can_review: false, can_review_reason: null },
+)
+
+const reviewStatus = computed(() => reviewInfo.value.status || 'none')
+const appliedText = computed(() => (reviewInfo.value.applied_at ? fmtDate(reviewInfo.value.applied_at) : ''))
+const reviewVisible = ref(false)
+
+function openReview() {
+  if (!reviewInfo.value.can_review) {
+    ElMessage.info(reviewInfo.value.can_review_reason || 'AI 评审暂不可用')
+    return
+  }
+  reviewVisible.value = true
+}
+
+function onReviewApplied() {
+  // 并入后由父级静默刷新详情（问题描述 + review 状态一起更新）
+  emit('changed')
+}
 
 const editing = ref(false)
 const saving = ref(false)
@@ -243,6 +299,14 @@ function fmtSize(size?: number | null) {
 
 .spacer {
   flex: 1;
+}
+
+.btn-wrap {
+  display: inline-flex;
+}
+
+.cleared-tag {
+  margin-left: 2px;
 }
 
 .desc-text {

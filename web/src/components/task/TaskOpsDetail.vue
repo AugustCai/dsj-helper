@@ -97,6 +97,7 @@
           :content="problemText"
           :files="task.screenshots || []"
           :can-edit="canManageSubtasks"
+          :review="task.review"
           @changed="emit('updated', { reason: 'silent' })"
         />
       </div>

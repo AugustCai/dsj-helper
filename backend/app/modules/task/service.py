@@ -446,11 +446,24 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
             "progress": list_progress(db, row.id),
             "screenshots": _task_screenshots(db, row),
             "subtasks": _subtask_summary(db, row),
+            # AI 评审问题描述（docs/19 §3.7.1）：是否可评审由后端判定，前端不自行猜
+            "review": _problem_review(db, row, user),
         }
     )
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
     base["progress_info"] = compute_progress(row, (base.get("subtasks") or {}).get("stats"))
     return base
+
+
+def _problem_review(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:
+    """详情页 `review` 块（失败一律降级成"不可评审"，绝不让详情接口 500）。"""
+    try:
+        from app.modules.task import problem_review as review_service
+
+        return review_service.review_brief(db, row, user)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("problem review brief failed: %s", exc)
+        return {"status": "none", "can_review": False, "can_review_reason": "评审状态读取失败", "session": None, "max_turns": 6}
 
 
 def _task_alerts(db: Session, task_id: int) -> list[dict[str, Any]]:

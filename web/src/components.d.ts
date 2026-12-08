@@ -100,6 +100,7 @@ declare module 'vue' {
     TaskFlowChart: typeof import('./components/task/TaskFlowChart.vue')['default']
     TaskOpsDetail: typeof import('./components/task/TaskOpsDetail.vue')['default']
     TaskProblemCard: typeof import('./components/task/TaskProblemCard.vue')['default']
+    TaskProblemReview: typeof import('./components/task/TaskProblemReview.vue')['default']
     TaskProgressList: typeof import('./components/task/TaskProgressList.vue')['default']
     TaskStatusTag: typeof import('./components/common/TaskStatusTag.vue')['default']
     TaskSubtaskPanel: typeof import('./components/task/TaskSubtaskPanel.vue')['default']
