@@ -16,13 +16,22 @@ class TaskCreateIn(BaseModel):
     project_id: int | None = None
     owner_id: int | None = None
     collaborator_ids: list[int] = Field(default_factory=list)
-    due_at: datetime | None = None
-    description: str | None = Field(default=None, description="补充说明（写入概述章节）")
-    status: str = "open"
+    due_at: datetime | None = Field(default=None, description="截止时间；运维任务必填，不传默认当日 23:59")
+    description: str | None = Field(default=None, description="补充说明 / 运维任务的「问题描述」")
+    status: str | None = Field(default=None, description="仅专项任务可指定；运维任务由 receive_by_self 决定")
     from_alert_id: int | None = None
     ai_generate: bool = False
     content_md: str | None = None
     source: str = "manual"
+    # ---------------- docs/18 流程改造入参
+    task_type: str = Field(default="ops", description="ops=运维任务 / project=专项任务")
+    reporter_name: str = Field(default="", max_length=64, description="反馈人姓名（必填，三方人员直接输入）")
+    reporter_org: str | None = Field(default=None, max_length=128, description="反馈人所属")
+    reporter_contact: str | None = Field(default=None, max_length=128, description="联系方式")
+    reporter_user_id: int | None = Field(default=None, description="反馈人是系统用户时可选关联")
+    receive_by_self: bool = Field(default=True, description="「由我负责处理」（D5）：默认勾选")
+    assignee_id: int | None = Field(default=None, description="建单时直接指派处理人")
+    file_ids: list[int] = Field(default_factory=list, max_length=5, description="问题截图（最多 5 张）")
 
 
 class ImageTaskRecognizeIn(BaseModel):
@@ -45,6 +54,11 @@ class ImageTaskCreateIn(BaseModel):
     collaborator_ids: list[int] = Field(default_factory=list)
     due_at: datetime | None = None
     ai_polish: bool = Field(default=True, description="是否用 AI 把识别结果润色为定式正文（AI 不可用时自动降级）")
+    # docs/18 §6.5 / §6.7：图片识别建任务默认建成运维任务（操作人即接收人）
+    task_type: str = Field(default="ops", description="ops / project")
+    receive_by_self: bool = Field(default=True, description="「由我负责处理」（D5）")
+    reporter_org: str | None = Field(default=None, max_length=128, description="反馈人所属")
+    reporter_contact: str | None = Field(default=None, max_length=128, description="反馈人联系方式")
 
 
 class TaskUpdateIn(BaseModel):
@@ -79,6 +93,101 @@ class LockHeartbeatIn(BaseModel):
 class StatusIn(BaseModel):
     status: str
     note: str | None = None
+    action: str | None = Field(default=None, description="运维任务必填其一：receive/assign/start/submit/confirm/reject/reopen/cancel")
+
+
+# ====================================================================== 运维流程动作（docs/18 §6.3）
+class FlowReceiveIn(BaseModel):
+    receive_and_start: bool = Field(default=False, description="接收并直接开始处理")
+    content: str | None = Field(default=None, max_length=5000)
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+class FlowAssignIn(BaseModel):
+    assignee_id: int = Field(description="处理人")
+    due_at: datetime | None = None
+    content: str | None = Field(default=None, max_length=5000)
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+class FlowContentIn(BaseModel):
+    """start / confirm / reopen 等「说明可选」的动作。"""
+
+    content: str | None = Field(default=None, max_length=5000)
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+class FlowSubmitIn(BaseModel):
+    summary: str = Field(min_length=1, max_length=5000, description="处理说明（必填）")
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+class FlowRejectIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000, description="打回理由（必填）")
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+class FlowReopenIn(BaseModel):
+    reason: str | None = Field(default=None, max_length=2000)
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+class FlowCancelIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000, description="撤销理由（必填）")
+
+
+class ProgressIn(BaseModel):
+    """补记：不改状态，仅追加一条处理记录（docs/18 §13.3.3）。"""
+
+    content: str = Field(min_length=1, max_length=5000, description="处理说明")
+    file_ids: list[int] = Field(default_factory=list, max_length=5)
+
+
+# ====================================================================== 问题描述（可编辑 + 附件，docs/19 v1.1）
+class ProblemUpdateIn(BaseModel):
+    """修改问题描述 / 追加附件 / 删除附件。字段均可选，至少传一个。"""
+
+    content: str | None = Field(default=None, max_length=20000, description="问题描述全文（纯文本）")
+    file_ids: list[int] | None = Field(default=None, max_length=20, description="要追加的附件 file_id")
+    remove_file_ids: list[int] | None = Field(default=None, max_length=20, description="要移除的附件 file_id")
+
+
+# ====================================================================== 子任务 / 实施步骤（docs/19）
+class SubtaskCreateIn(BaseModel):
+    title: str = Field(min_length=2, max_length=255, description="步骤标题（动词开头）")
+    detail: str | None = Field(default=None, max_length=2000, description="步骤说明 / 验收标准")
+    note: str | None = Field(default=None, max_length=5000, description="备注（处理过程补充说明）")
+    file_ids: list[int] | None = Field(default=None, max_length=10, description="附件 file_id（≤10）")
+    assignee_id: int | None = Field(default=None, description="处理人（单个，兼容旧调用；多选请用 assignee_ids）")
+    assignee_ids: list[int] | None = Field(default=None, max_length=10, description="实施人（多选，≤10）；为空表示未指派")
+
+
+class SubtaskUpdateIn(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=255)
+    detail: str | None = Field(default=None, max_length=2000)
+    note: str | None = Field(default=None, max_length=5000, description="备注")
+    file_ids: list[int] | None = Field(default=None, max_length=10, description="附件（整体覆盖，传 [] 清空）")
+    assignee_id: int | None = Field(default=None, description="传 null 表示取消指派（单个）")
+    assignee_ids: list[int] | None = Field(default=None, max_length=10, description="实施人（整体覆盖，传 [] 清空）")
+    status: str | None = Field(default=None, description="todo/doing/done/canceled")
+    sort: int | None = None
+
+
+class SubtaskSplitIn(BaseModel):
+    """AI 从「问题描述」拆解实施步骤。"""
+
+    replace: bool = Field(default=False, description="替换尚未开始的步骤（避免重复拆分堆叠）")
+    assignee_id: int | None = Field(default=None, description="可选：把所有新步骤统一指派给该用户（单个）")
+    assignee_ids: list[int] | None = Field(default=None, max_length=10, description="可选：统一指派给这几位实施人")
+
+
+class TemplateCreateIn(BaseModel):
+    code: str = Field(min_length=1, max_length=32, pattern=r"^[a-z0-9_]+$", description="编码（小写字母/数字/下划线，创建后不可改）")
+    name: str = Field(min_length=1, max_length=64)
+    task_type: str = Field(default="project", description="ops/project（模板主要服务专项任务）")
+    content_md: str = Field(default="", description="Jinja2 正文模板")
+    variables_json: list[dict[str, Any]] | None = Field(default=None, description="[{name,label,type,required}]")
+    enabled: bool = True
 
 
 class MembersIn(BaseModel):
@@ -131,6 +240,8 @@ class TemplateUpdateIn(BaseModel):
     name: str | None = None
     content_md: str | None = None
     enabled: bool | None = None
+    task_type: str | None = Field(default=None, description="ops/project")
+    variables_json: list[dict[str, Any]] | None = Field(default=None, description="[{name,label,type,required}]")
 
 
 class ShareVerifyIn(BaseModel):

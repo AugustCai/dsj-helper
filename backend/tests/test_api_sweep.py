@@ -201,7 +201,7 @@ class TestApiSweep:
         assert api.delete(f"/api/v1/projects/{pid}").status_code == 200
 
     def test_05_task_full_lifecycle(self, api):
-        r = api.post("/api/v1/tasks", json={"title": f"SWEEP任务{uuid.uuid4().hex[:4]}", "priority": "P2"})
+        r = api.post("/api/v1/tasks", json={"title": f"SWEEP任务{uuid.uuid4().hex[:4]}", "priority": "P2", "task_type": "project"})
         assert r.status_code == 201, r.text
         task = r.json()
         tid = task["id"]
@@ -343,7 +343,10 @@ class TestApiSweep:
         assert all(x["id"] != new_role["id"] for x in api.get("/api/v1/roles").json())
 
         # 评论删除（回归：前端「评论」页签删除按钮调 DELETE /tasks/{id}/comments/{cid} 曾 404）
-        r = api.post("/api/v1/tasks", json={"title": f"评论任务{uuid.uuid4().hex[:4]}", "priority": "P3", "content": "正文"})
+        r = api.post(
+            "/api/v1/tasks",
+            json={"title": f"评论任务{uuid.uuid4().hex[:4]}", "priority": "P3", "task_type": "project"},
+        )
         assert r.status_code in (200, 201), r.text
         ctid = r.json()["id"]
         r = api.post(f"/api/v1/tasks/{ctid}/comments", json={"content": "要删掉的评论"})

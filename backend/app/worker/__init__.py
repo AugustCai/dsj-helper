@@ -6,6 +6,7 @@
 - `evaluator`    预警评估：日指标 → 规则 → engine → 去重落库 → 通知
 - `retention`    数据清理：inspect_job / notify_log / alert 归档
 - `importer`     异步导入：消费 `import_job` 队列（500MB 台账，全局并发 1，见 docs/10 §14）
+- `task_reminder` 运维任务超期兜底：`resolved` 超 N 天未确认 → 通知组长/管理员（docs/18 §4.8）
 
 启动：`python -m app.worker`（见 `__main__.py`）。
 
@@ -55,7 +56,7 @@ class WorkerRuntime:
         self.tick_seconds = max(1, int(getattr(settings, "SCHEDULER_TICK_SECONDS", 30) or 30))
         self._pool: ThreadPoolExecutor | None = None
         self._threads: list[threading.Thread] = []
-        self.stats: dict[str, Any] = {"scheduler": {}, "runner": {}, "evaluator": {}, "retention": {}, "importer": {}}
+        self.stats: dict[str, Any] = {"scheduler": {}, "runner": {}, "evaluator": {}, "retention": {}, "importer": {}, "task_reminder": {}}
 
     # ---- 线程池（采集任务：每数据源 4 / 全局 16，见 docs/05 §4 保护措施 1） ----
     @property

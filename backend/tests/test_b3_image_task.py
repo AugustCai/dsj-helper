@@ -109,8 +109,9 @@ def test_create_task_from_recognized(db):
         "related_tables": ["dws.dws_order_daily"],
         "expected": "10 点前恢复",
     }
+    # docs/18 D13：运维任务不再生成 Markdown 正文，编辑器/正文链路属于专项任务
     row = task_service.create_task_from_recognized(
-        db, user, title="【图片反馈】订单表没数据", info=info, file_ids=[f["id"]]
+        db, user, title="【图片反馈】订单表没数据", info=info, file_ids=[f["id"]], task_type="project"
     )
     db.commit()
 

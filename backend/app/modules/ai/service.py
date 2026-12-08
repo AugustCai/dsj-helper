@@ -467,6 +467,7 @@ SCENE_LABELS: dict[str, str] = {
     BIZ_TASK_GENERATE: "任务生成",
     BIZ_TASK_POLISH: "任务润色",
     BIZ_TASK_SUMMARY: "任务摘要",
+    "task_subtask_split": "步骤拆解",
     "image_recognize": "图片识别",
     "image_task_generate": "图片建任务",
     BIZ_REPORT: "报告叙述",

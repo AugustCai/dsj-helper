@@ -123,6 +123,45 @@
                 <div class="v num">{{ s.value }}</div>
               </div>
             </div>
+
+            <!-- 运维任务专项（docs/18 §16.4）：口径已修正为「本期有过工作发生的任务」并集 -->
+            <div v-if="opsCard" class="ops-panel">
+              <div class="ops-title">
+                运维任务专项
+                <el-tooltip placement="top">
+                  <template #content>
+                    统计口径：本期新建 ∪ 本期关闭（跨期也算）∪ 本期有处理动作的任务，
+                    不再是"只统计本期创建"，避免周报出现「本周完成 0 单」
+                  </template>
+                  <el-icon class="text-3"><InfoFilled /></el-icon>
+                </el-tooltip>
+              </div>
+              <div class="ops-grid">
+                <div v-for="i in opsCard.items" :key="i.label" class="ops-item">
+                  <div class="k">{{ i.label }}</div>
+                  <div class="v num">{{ i.value }}</div>
+                </div>
+              </div>
+              <div v-if="opsCard.byOrg.length" class="ops-sub">
+                <div class="ops-sub-title">按反馈来源</div>
+                <el-table :data="opsCard.byOrg" size="small" style="max-width: 460px">
+                  <el-table-column prop="org" label="反馈人所属" />
+                  <el-table-column prop="count" label="数量" width="90" align="right" />
+                  <el-table-column label="占比" width="90" align="right">
+                    <template #default="{ row }">{{ (row.ratio * 100).toFixed(0) }}%</template>
+                  </el-table-column>
+                </el-table>
+              </div>
+              <div v-if="opsCard.overdue.length" class="ops-sub">
+                <div class="ops-sub-title">超期未关闭（需关注）</div>
+                <el-table :data="opsCard.overdue" size="small">
+                  <el-table-column prop="task_no" label="单号" width="170" />
+                  <el-table-column prop="title" label="标题" show-overflow-tooltip />
+                  <el-table-column prop="status" label="状态" width="90" />
+                  <el-table-column prop="hours" label="已超期(h)" width="100" align="right" />
+                </el-table>
+              </div>
+            </div>
             <article class="md-preview" v-html="renderedHtml" />
           </div>
         </template>
@@ -179,7 +218,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, Download, Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowDown, Download, Plus, Refresh, InfoFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
@@ -241,6 +280,26 @@ const scopeOptions = computed(() => {
 const renderedHtml = computed(() => {
   if (current.value?.content_html) return current.value.content_html
   return simpleMarkdown(current.value?.content_md || '')
+})
+
+/** 运维任务专项卡片（docs/18 §16.4，字段来自后端 stats_json.ops_task） */
+const opsCard = computed(() => {
+  const ops = current.value?.stats_json?.ops_task
+  if (!ops || typeof ops !== 'object') return null
+  if (!(ops.reported || ops.closed || ops.open)) return null
+  const h = (v: any) => (v == null ? '-' : `${Number(v).toFixed(1)} 小时`)
+  return {
+    items: [
+      { label: '本期新提出', value: String(ops.reported ?? 0) },
+      { label: '本期已关闭', value: String(ops.closed ?? 0) },
+      { label: '期末未关闭', value: String(ops.open ?? 0) },
+      { label: '平均响应时长', value: h(ops.avg_response_hours) },
+      { label: '平均处理时长', value: h(ops.avg_handle_hours) },
+      { label: '打回率', value: `${((ops.reject_rate || 0) * 100).toFixed(1)}%` },
+    ],
+    byOrg: ops.by_reporter_org || [],
+    overdue: ops.overdue_list || [],
+  }
 })
 
 const statsCards = computed(() => {
@@ -578,5 +637,56 @@ onMounted(async () => {
 @media (max-width: 1100px) {
   .report-layout { grid-template-columns: 1fr; }
   .list-panel { position: static; max-height: 360px; }
+}
+
+.ops-panel {
+  margin: 12px 0 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 8px;
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+.ops-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.ops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.ops-item {
+  background: var(--el-bg-color, #fff);
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.ops-item .k {
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.ops-item .v {
+  font-size: 16px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.ops-sub {
+  margin-top: 12px;
+}
+
+.ops-sub-title {
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  margin-bottom: 6px;
 }
 </style>

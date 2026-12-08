@@ -69,13 +69,62 @@ export const ALERT_STATUS = [
   { value: 'silenced', label: '已静默', type: 'info' },
 ]
 
+/**
+ * 任务状态（docs/18 §4.1）——**运维任务 7 态** + **专项任务旧 6 态**。
+ * 遵守 AGENTS.md §4.0 F1：代号必须配中文名 + 一句话说明（`help`）。
+ */
 export const TASK_STATUS = [
-  { value: 'draft', label: '草稿', type: 'info' },
-  { value: 'open', label: '待处理', type: 'primary' },
-  { value: 'in_progress', label: '进行中', type: 'primary' },
-  { value: 'pending', label: '等待中', type: 'warning' },
-  { value: 'resolved', label: '已解决', type: 'success' },
-  { value: 'closed', label: '已关闭', type: 'info' },
+  // ---- 运维任务 7 态（pending_receive ~ closed）
+  { value: 'pending_receive', label: '待接收', type: 'warning', help: '已反馈，等运维接单' },
+  { value: 'received', label: '已接收', type: 'primary', help: '有人认领，待决定谁处理' },
+  { value: 'assigned', label: '已派发', type: 'primary', help: '已指派给处理人，等待开始' },
+  { value: 'processing', label: '处理中', type: 'primary', help: '处理人正在处理' },
+  { value: 'resolved', label: '待确认', type: 'success', help: '处理人已提交结果，等接收人确认' },
+  { value: 'closed', label: '已关闭', type: 'info', help: '确认通过，闭环结束（可重新打开）' },
+  // ---- 专项任务旧 6 态（draft / open / in_progress / pending）
+  { value: 'draft', label: '草稿', type: 'info', help: '专项任务草稿' },
+  { value: 'open', label: '待处理', type: 'primary', help: '专项任务：待开始' },
+  { value: 'in_progress', label: '进行中', type: 'primary', help: '专项任务：正在推进' },
+  { value: 'pending', label: '等待中', type: 'warning', help: '专项任务：等待外部条件' },
+]
+
+/** 状态说明（代号 → 一句话解释；表单/列表 tooltip 用） */
+export const TASK_STATUS_HELP: Record<string, string> = Object.fromEntries(
+  TASK_STATUS.filter((i) => i.help).map((i) => [i.value, i.help]),
+)
+
+/** 任务类型（docs/18 §3）：本期只做 ops，project 下期上线后自动出现 */
+export const TASK_TYPES = [
+  { value: 'ops', label: '运维任务', type: 'primary', help: '工单闭环：提出 → 接收 → 派发 → 处理 → 确认 → 关闭' },
+  { value: 'project', label: '专项任务', type: 'warning', help: '长文档协作：Markdown 正文 + 编辑锁 + 版本记录' },
+]
+
+/** 运维流程动作（docs/18 §4.4）——日志/处理记录里显示中文名 */
+export const FLOW_ACTIONS = [
+  { value: 'receive', label: '接收' },
+  { value: 'assign', label: '派发' },
+  { value: 'start', label: '开始处理' },
+  { value: 'process', label: '处理记录' },
+  { value: 'submit', label: '提交完成' },
+  { value: 'confirm', label: '确认完成' },
+  { value: 'reject', label: '打回' },
+  { value: 'reopen', label: '重新打开' },
+  { value: 'cancel', label: '撤销' },
+]
+
+export const FLOW_ACTION_LABELS: Record<string, string> = Object.fromEntries(
+  FLOW_ACTIONS.map((i) => [i.value, i.label]),
+)
+
+/** 运维任务「未闭环」状态（看板/待办口径，与后端 TASK_STATUS_ACTIVE 对齐） */
+export const TASK_ACTIVE_STATUSES = [
+  'pending_receive',
+  'received',
+  'assigned',
+  'processing',
+  'open',
+  'in_progress',
+  'pending',
 ]
 
 /** 检查任务（采集记录）状态 */

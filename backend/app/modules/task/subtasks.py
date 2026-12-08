@@ -1,0 +1,872 @@
+"""运维任务子任务 / 实施步骤（docs/19）。
+
+能力：
+- **AI 拆解**：接收人一键把「问题描述」拆成 3~8 个可执行步骤（AI 不可用时用规则拆分，绝不阻塞）；
+- **增删改指派**：接收人（或组长/管理员）可添加、编辑、删除、指派子任务；
+- **指派联动主任务**：被指派的人自动加入主任务协作者（能看、能收通知），并写处理记录 + 通知；
+- **完成度**：子任务自身有 todo/doing/done/canceled，不直接驱动主任务 7 态。
+
+权限口径（与主任务一致）：
+- **可管理**（增删改）：接收人本人 / 组长 / 管理员（`_can_manage_subtasks`）；
+- **可更新状态**：子任务处理人本人 + 上述管理者。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.errors import forbidden, not_found, validation_error
+from app.core.logging import get_logger
+from app.core.permissions import CurrentUser, team_user_ids
+from app.core.timeutil import as_iso, now_utc
+from app.modules.task import service as task_service
+from app.modules.task.models import (
+    MEMBER_ROLE_COLLABORATOR,
+    SUBTASK_SOURCE_AI,
+    SUBTASK_SOURCE_MANUAL,
+    SUBTASK_STATUS_CANCELED,
+    SUBTASK_STATUS_DOING,
+    SUBTASK_STATUS_DONE,
+    SUBTASK_STATUS_TODO,
+    SUBTASK_STATUSES,
+    TASK_STATUS_PENDING_RECEIVE,
+    TASK_TYPE_OPS,
+    Task,
+    TaskProgress,
+    TaskSubtask,
+)
+
+logger = get_logger(__name__)
+
+BIZ_SUBTASK_SPLIT = "task_subtask_split"
+
+MAX_SUBTASKS = 20
+MIN_TITLE = 2
+MAX_TITLE = 255
+MAX_DETAIL = 2000
+MAX_NOTE = 5000
+MAX_FILES = 10
+MAX_ASSIGNEES = 10
+
+
+# ====================================================================== 序列化
+def edge_assignee_names(db: Session, task_id: int) -> list[str]:
+    """首/末子任务实施人的姓名（拼错误提示用，让用户知道现在该谁点完成）。"""
+    from app.modules.task.models import SUBTASK_STATUS_CANCELED, TaskSubtask
+
+    rows = (
+        db.execute(select(TaskSubtask).where(TaskSubtask.task_id == task_id).order_by(TaskSubtask.sort.asc(), TaskSubtask.id.asc()))
+        .scalars()
+        .all()
+    )
+    rows = [r for r in rows if r.status != SUBTASK_STATUS_CANCELED]
+    if not rows:
+        return []
+    ids: list[int] = []
+    for r in (rows[0], rows[-1]):
+        for i in _assignee_ids_of(r):
+            if i not in ids:
+                ids.append(i)
+    return list(task_service.user_name_map(db, ids).values())
+
+
+def _assignee_ids_of(row: TaskSubtask) -> list[int]:
+    """取子任务实施人列表：优先 assignee_ids，回退兼容旧的单个 assignee_id。"""
+    ids = [int(i) for i in (getattr(row, "assignee_ids", None) or []) if i]
+    if ids:
+        return ids
+    return [int(row.assignee_id)] if row.assignee_id else []
+
+
+def _normalize_assignees(db: Session, assignee_ids: list[int] | None) -> list[int]:
+    """校验并去重实施人（最多 10 人，必须真实存在）。"""
+    ids: list[int] = []
+    for i in assignee_ids or []:
+        if i is None:
+            continue
+        n = int(i)
+        if n not in ids:
+            ids.append(n)
+    if len(ids) > MAX_ASSIGNEES:
+        raise validation_error(f"单个子任务最多 {MAX_ASSIGNEES} 个实施人")
+    for n in ids:
+        task_service._ensure_user(db, n)
+    return ids
+
+
+def _set_assignees(db: Session, row: TaskSubtask, ids: list[int]) -> None:
+    """双写：assignee_ids 权威 + assignee_id 取首个（兼容旧口径）。"""
+    row.assignee_ids = ids or None
+    row.assignee_id = ids[0] if ids else None
+
+
+def serialize_subtask(row: TaskSubtask, name_map: dict[int, str] | None = None) -> dict[str, Any]:
+    names = name_map or {}
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "title": row.title,
+        "detail": row.detail,
+        "note": row.note,
+        "file_ids": row.file_ids or [],
+        "assignee_id": row.assignee_id,
+        "assignee_name": names.get(row.assignee_id) if row.assignee_id else None,
+        # 多实施人（v1.4）：assignee_ids 是权威字段，assignee_id 只是第一个
+        "assignee_ids": _assignee_ids_of(row),
+        "assignee_names": [names.get(i) or f"#{i}" for i in _assignee_ids_of(row)],
+        "status": row.status,
+        "sort": row.sort,
+        "source": row.source,
+        "created_by": row.created_by,
+        "created_by_name": names.get(row.created_by) if row.created_by else None,
+        "finished_at": as_iso(row.finished_at),
+        "created_at": as_iso(row.created_at),
+        "updated_at": as_iso(row.updated_at),
+    }
+
+
+def file_brief(db: Session, file_ids: list[int] | None) -> list[dict[str, Any]]:
+    """把 file_id 列表解析成前端可直接渲染的附件信息（缺失的文件自动跳过）。"""
+    ids = [int(f) for f in (file_ids or []) if f]
+    if not ids:
+        return []
+    try:
+        from app.modules.file.models import FileObject
+    except ImportError:  # pragma: no cover
+        return [{"id": i, "name": f"#{i}", "size": None, "is_image": False, "url": f"/api/v1/files/{i}"} for i in ids]
+    try:
+        rows = db.execute(select(FileObject).where(FileObject.id.in_(ids))).scalars().all()
+    except Exception:  # noqa: BLE001
+        return []
+    by_id = {f.id: f for f in rows}
+    out: list[dict[str, Any]] = []
+    for fid in ids:  # 保持用户上传顺序
+        f = by_id.get(fid)
+        if f is None:
+            continue
+        out.append(
+            {
+                "id": f.id,
+                "name": getattr(f, "filename", None) or f"#{f.id}",
+                "size": getattr(f, "size", None),
+                "is_image": bool(getattr(f, "is_image", False)),
+                "mime": getattr(f, "mime", None),
+                "url": f"/api/v1/files/{f.id}",
+                "created_at": as_iso(getattr(f, "created_at", None)),
+            }
+        )
+    return out
+
+
+def _one(db: Session, subtask_id: int) -> dict[str, Any]:
+    """取单条（含 files 解析），复用 list_subtasks 以保证返回结构一致。"""
+    row = db.get(TaskSubtask, int(subtask_id))
+    if row is None:
+        raise not_found("实施步骤")
+    for item in list_subtasks(db, row.task_id):
+        if item["id"] == row.id:
+            return item
+    raise not_found("实施步骤")
+
+
+def list_subtasks(db: Session, task_id: int) -> list[dict[str, Any]]:
+    rows = list(
+        db.execute(
+            select(TaskSubtask).where(TaskSubtask.task_id == task_id).order_by(TaskSubtask.sort.asc(), TaskSubtask.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    # 名字映射必须覆盖**全部**实施人（多人时 assignee_id 只是第一个），否则会显示 #1
+    ids = {r.created_by for r in rows}
+    for r in rows:
+        ids.update(_assignee_ids_of(r))
+    names = task_service.user_name_map(db, [i for i in ids if i])
+    items = []
+    for r in rows:
+        item = serialize_subtask(r, names)
+        item["files"] = file_brief(db, r.file_ids)
+        items.append(item)
+    return items
+
+
+def subtask_stats(items: list[dict[str, Any]]) -> dict[str, int]:
+    """完成度统计（详情页/流程图展示用）。已取消的步骤不计入总数。"""
+    active = [i for i in items if i["status"] != SUBTASK_STATUS_CANCELED]
+    done = [i for i in active if i["status"] == SUBTASK_STATUS_DONE]
+    return {
+        "total": len(active),
+        "done": len(done),
+        "doing": len([i for i in active if i["status"] == SUBTASK_STATUS_DOING]),
+        "todo": len([i for i in active if i["status"] == SUBTASK_STATUS_TODO]),
+        "canceled": len([i for i in items if i["status"] == SUBTASK_STATUS_CANCELED]),
+        "percent": round(len(done) / len(active) * 100) if active else 0,
+    }
+
+
+# ====================================================================== 权限
+def _can_manage_subtasks(db: Session, user: CurrentUser, row: Task) -> bool:
+    """增删改 + 指派：接收人本人 / 组长 / 管理员（与「确认完成」同口径，D1）。"""
+    from app.modules.task import flow as flow_service
+
+    if user.is_admin:
+        return True
+    if row.received_by is not None and int(row.received_by) == int(user.id):
+        return True
+    # 尚未接收时（理论上不应出现），创建人先兜住
+    if row.received_by is None and row.created_by is not None and int(row.created_by) == int(user.id):
+        return True
+    # 组长：必须有 task:edit 且属于同组（**不能**用「是该任务处理人」冒充组长——
+    # 处理人只是被指派干活的人，不该拿到改标题/改指派的结构性权限）
+    if not user.has("task:edit"):
+        return False
+    ids = set(team_user_ids(db, user) or [])
+    if not ids:
+        return False
+    return bool({row.owner_id, row.created_by, row.received_by} & ids)
+
+
+def _assert_ops(row: Task) -> None:
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
+        from app.core.errors import conflict
+
+        raise conflict("NOT_OPS_TASK", "只有运维任务有实施步骤", {"task_type": row.task_type})
+
+
+def _assert_can_manage(db: Session, user: CurrentUser, row: Task) -> None:
+    if not _can_manage_subtasks(db, user, row):
+        raise forbidden("仅接收人、组长或管理员可管理实施步骤")
+
+
+def _assert_received(row: Task) -> None:
+    """任务必须已被接收（待接收时还没有责任人，不允许拆步骤）。"""
+    if row.status == TASK_STATUS_PENDING_RECEIVE:
+        raise validation_error("任务尚未被接收，请先「接收」再拆分实施步骤")
+
+
+def _get_subtask_or_404(db: Session, task_id: int, subtask_id: int) -> TaskSubtask:
+    row = db.get(TaskSubtask, int(subtask_id))
+    if row is None or int(row.task_id) != int(task_id):
+        raise not_found("实施步骤")
+    return row
+
+
+def _clean_text(value: str | None, *, field: str, limit: int, required: bool = True) -> str | None:
+    text = (value or "").strip()
+    if not text:
+        if required:
+            raise validation_error(f"{field}不能为空")
+        return None
+    if len(text) > limit:
+        raise validation_error(f"{field}不能超过 {limit} 字")
+    return text
+
+
+def _clean_files(db: Session, file_ids: list[int] | None) -> list[int] | None:
+    """校验附件：最多 10 个，必须真实存在。空列表存 None。"""
+    ids = [int(f) for f in (file_ids or []) if f]
+    if not ids:
+        return None
+    if len(ids) > MAX_FILES:
+        raise validation_error(f"单个子任务最多 {MAX_FILES} 个附件")
+    try:
+        from app.modules.file.models import FileObject
+
+        found = set(db.execute(select(FileObject.id).where(FileObject.id.in_(ids))).scalars().all())
+    except Exception:  # noqa: BLE001 - 表缺失时放行，不阻断业务
+        return ids
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise validation_error(f"附件不存在：{missing}")
+    return ids
+
+
+def _next_sort(db: Session, task_id: int) -> int:
+    current = db.execute(select(TaskSubtask.sort).where(TaskSubtask.task_id == task_id).order_by(TaskSubtask.sort.desc()).limit(1)).scalar()
+    return int(current or 0) + 10
+
+
+def _assert_capacity(db: Session, task_id: int) -> None:
+    count = len(db.execute(select(TaskSubtask.id).where(TaskSubtask.task_id == task_id)).scalars().all())
+    if count >= MAX_SUBTASKS:
+        raise validation_error(f"单个任务最多 {MAX_SUBTASKS} 个实施步骤")
+
+
+# ====================================================================== 指派联动
+def _touch_task(main: Task) -> None:
+    """子任务变了，主任务也算「有更新」：刷新列表排序/详情"已刷新"时间都要跟着动。"""
+    main.updated_at = now_utc()
+
+
+def _sync_main_assignees(db: Session, main: Task) -> None:
+    """主任务「实施人」自动跟随子任务实施人（v1.4 / 需求 4）。
+
+    - 主任务 `assignee_id` = **所有子任务实施人中的第一个**（保持老字段语义"主责处理人"）；
+    - 所有子任务实施人都加入主任务协作者（否则看不到任务）；
+    - **人工派发优先**：若主任务已被动作接口（`flow_assign`）显式派给某人，且该人仍是某个子任务的实施人，
+      就保持不动；否则跟随子任务重新计算。
+    - 子任务被删/改实施人后同样调用本函数 → 自动更新。
+    """
+    from app.modules.task.models import TaskSubtask
+
+    rows = db.execute(select(TaskSubtask).where(TaskSubtask.task_id == main.id)).scalars().all()
+    all_ids: list[int] = []
+    for r in rows:
+        for i in _assignee_ids_of(r):
+            if i not in all_ids:
+                all_ids.append(i)
+    if not all_ids:
+        return
+    # 全部加入协作者（能看任务 + 收通知）
+    task_service._insert_members(db, main.id, all_ids, role=MEMBER_ROLE_COLLABORATOR)
+    # 主任务实施人：首选保持人工派发的值（若仍有效），否则取第一个
+    current = main.assignee_id
+    if current and int(current) in all_ids:
+        return
+    if current is None or int(current) not in all_ids:
+        main.assignee_id = all_ids[0]
+        main.assigned_at = main.assigned_at or now_utc()
+    main.updated_at = now_utc()
+    db.flush()
+
+
+def _auto_advance_main(db: Session, user: CurrentUser, main: Task, sub: TaskSubtask, *, reason: str) -> None:
+    """子任务被**派发**或**开始处理**时，自动推进主任务状态（docs/19 v1.2 / 需求 3）。
+
+    规则（只在主任务"还停留在前段"时推进，**绝不回退、绝不越过处理中**）：
+    - 子任务被指派给人：主任务 `received → assigned`（已有个主责处理人 = 已派发）；
+    - 子任务进入 `doing`（进行中）：主任务 `received/assigned → processing`（已经开干了）；
+    - 主任务已是 `processing`/`resolved`/`closed` 时**不动**（respect 7 态，不倒退）；
+    - `pending_receive` 不动（还没人接单，责任未落）。
+    状态变更走与手工动作**同一套副作用**：写 task_progress + task_activity + 审计 + 通知。
+    """
+    from app.modules.task.models import (
+        ACT_ASSIGN,
+        ACT_START,
+        TASK_STATUS_ASSIGNED,
+        TASK_STATUS_PENDING_RECEIVE,
+        TASK_STATUS_PROCESSING,
+        TASK_STATUS_RECEIVED,
+        TASK_STATUS_RESOLVED,
+        TASK_STATUS_CLOSED,
+    )
+
+    cur = main.status
+    if cur in (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED):
+        return  # 不接管：待接收无人负责 / 已在处理或更后段
+
+    target = None
+    if reason == "assigned" and sub.assignee_id and cur == TASK_STATUS_RECEIVED:
+        target = TASK_STATUS_ASSIGNED
+    elif reason == "doing" and cur in (TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED):
+        target = TASK_STATUS_PROCESSING
+    if target is None:
+        return
+
+    now = now_utc()
+    old = main.status
+    main.status = target
+    main.updated_at = now
+    main.received_by = main.received_by or user.id
+    main.received_at = main.received_at or now
+    if target == TASK_STATUS_ASSIGNED:
+        main.assignee_id = sub.assignee_id
+        main.assigned_at = now
+    else:  # processing
+        main.assignee_id = main.assignee_id or sub.assignee_id or user.id
+        main.assigned_at = main.assigned_at or now
+
+    action = ACT_ASSIGN if target == TASK_STATUS_ASSIGNED else ACT_START
+    label = "派发" if target == TASK_STATUS_ASSIGNED else "开始处理"
+    task_service.add_activity(
+        db, main.id, user.id, "status", {"from": old, "to": target, "action": action, "auto": True, "by_subtask": sub.id}
+    )
+    task_service._audit(
+        db,
+        user,
+        f"task.{action}",
+        "task",
+        main.id,
+        after={"from": old, "to": target, "auto_by_subtask": sub.id},
+    )
+    db.add(
+        TaskProgress(
+            task_id=main.id,
+            actor_id=user.id,
+            action=action,
+            from_status=old,
+            to_status=target,
+            content=f"【自动流转】子任务「{sub.title}」{label}，主任务随之进入「{label}」",
+            created_at=now,
+        )
+    )
+    db.flush()
+    # 通知：接收人 + 处理人 + 创建人（排除操作人）
+    targets = {main.received_by, main.created_by, main.assignee_id, sub.assignee_id}
+    targets = sorted({int(t) for t in targets if t} - {int(user.id)})
+    if targets:
+        task_service._notify(
+            db,
+            user_ids=targets,
+            title=f"任务状态自动更新：{main.task_no}",
+            content=f"子任务「{sub.title}」{label}，主任务已自动进入「{label}」。",
+            biz_id=main.id,
+            link=f"/task/{main.id}",
+        )
+
+
+def _assign_side_effects(
+    db: Session, user: CurrentUser, main: Task, sub: TaskSubtask, *, notify: bool = True, extra_uids: list[int] | None = None
+) -> None:
+    """指派后：把实施人加入主任务协作者 + 写处理记录 + 通知。
+
+    `extra_uids` 增量传入本次**新增加**的实施人（改派/多人时只处理新增的，避免重复通知）。
+    """
+    uids = list(extra_uids) if extra_uids is not None else _assignee_ids_of(sub)
+    if not uids:
+        return
+    uid = int(uids[0])
+    # 主任务自动添加该成员（否则他看不到主任务、也收不到后续通知）
+    task_service._insert_members(db, main.id, uids, role=MEMBER_ROLE_COLLABORATOR)
+    names = task_service.user_name_map(db, uids)
+    db.add(
+        TaskProgress(
+            task_id=main.id,
+            actor_id=user.id,
+            action="process",
+            from_status=main.status,
+            to_status=main.status,
+            content=f"【实施步骤】「{sub.title}」指派给 {'、'.join(names.get(u) or f'#{u}' for u in uids)}",
+            file_ids=None,
+            created_at=now_utc(),
+        )
+    )
+    db.flush()
+    if notify:
+        task_service._notify(
+            db,
+            user_ids=uids,
+            title=f"任务步骤指派给你：{main.task_no}",
+            content=f"{user.display_name} 在任务「{main.title}」里给你指派了步骤：{sub.title}",
+            biz_id=main.id,
+            link=f"/task/{main.id}",
+        )
+    # 子任务派发 → 主任务自动进入「已派发」
+    _auto_advance_main(db, user, main, sub, reason="assigned")
+
+
+# ====================================================================== 增删改
+def create_subtask(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    title: str,
+    detail: str | None = None,
+    note: str | None = None,
+    file_ids: list[int] | None = None,
+    assignee_id: int | None = None,
+    assignee_ids: list[int] | None = None,
+    source: str = SUBTASK_SOURCE_MANUAL,
+) -> dict[str, Any]:
+    """新增一个实施步骤（接收人手工添加）。`assignee_ids` 优先于 `assignee_id`。"""
+    main = task_service.get_task_or_404(db, task_id, user)
+    _assert_ops(main)
+    _assert_received(main)
+    _assert_can_manage(db, user, main)
+    _assert_capacity(db, task_id)
+
+    clean_title = _clean_text(title, field="步骤标题", limit=MAX_TITLE)
+    if len(clean_title) < MIN_TITLE:  # type: ignore[arg-type]
+        raise validation_error(f"步骤标题至少 {MIN_TITLE} 个字")
+    # 多实施人（v1.4）：assignee_ids 优先，兼容只传 assignee_id 的老调用
+    wanted = list(assignee_ids) if assignee_ids is not None else ([assignee_id] if assignee_id else [])
+    final_ids = _normalize_assignees(db, wanted)
+
+    row = TaskSubtask(
+        task_id=main.id,
+        title=clean_title,
+        detail=_clean_text(detail, field="步骤说明", limit=MAX_DETAIL, required=False),
+        note=_clean_text(note, field="备注", limit=MAX_NOTE, required=False),
+        file_ids=_clean_files(db, file_ids),
+        assignee_id=final_ids[0] if final_ids else None,
+        assignee_ids=final_ids or None,
+        status=SUBTASK_STATUS_TODO,
+        sort=_next_sort(db, main.id),
+        source=source if source in (SUBTASK_SOURCE_AI, SUBTASK_SOURCE_MANUAL) else SUBTASK_SOURCE_MANUAL,
+        created_by=user.id,
+    )
+    db.add(row)
+    db.flush()
+    _assign_side_effects(db, user, main, row)
+    _sync_main_assignees(db, main)
+    _touch_task(main)
+    task_service._audit(db, user, "task.subtask_create", "task", main.id, after={"subtask_id": row.id, "title": clean_title})
+    db.flush()
+    return _one(db, row.id)
+
+
+def update_subtask(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    subtask_id: int,
+    *,
+    title: str | None = None,
+    detail: str | None = None,
+    note: str | None = None,
+    note_provided: bool = False,
+    file_ids: list[int] | None = None,
+    files_provided: bool = False,
+    assignee_id: int | None = None,
+    assignee_provided: bool = False,
+    assignee_ids: list[int] | None = None,
+    assignees_provided: bool = False,
+    status: str | None = None,
+    sort: int | None = None,
+) -> dict[str, Any]:
+    """修改步骤（标题/说明/实施人/状态/排序）。"""
+    main = task_service.get_task_or_404(db, task_id, user)
+    _assert_ops(main)
+    row = _get_subtask_or_404(db, task_id, subtask_id)
+
+    # 状态更新允许处理人本人；其它字段只允许管理者
+    # 权限分三档（docs/19 v1.2）：
+    # ① 该步骤处理人本人：可改**状态 / 备注 / 附件**（干这活的人要能记录进展、传证据）
+    # ② 接收人 / 组长 / 管理员：全部字段（含标题、说明、指派、排序）
+    # 实施人（多人任一人）才能改这条：**只能改自己被指派的部分**（docs/19 v1.5）
+    is_step_assignee = int(user.id) in _assignee_ids_of(row)
+    structural = title is not None or detail is not None or assignee_provided or assignees_provided or sort is not None
+    if structural:
+        _assert_can_manage(db, user, main)
+    elif not (is_step_assignee or _can_manage_subtasks(db, user, main)):
+        raise forbidden("仅该步骤的处理人、接收人、组长或管理员可更新状态、备注与附件")
+
+    if title is not None:
+        clean = _clean_text(title, field="步骤标题", limit=MAX_TITLE)
+        if len(clean) < MIN_TITLE:  # type: ignore[arg-type]
+            raise validation_error(f"步骤标题至少 {MIN_TITLE} 个字")
+        row.title = clean
+    if detail is not None:
+        row.detail = _clean_text(detail, field="步骤说明", limit=MAX_DETAIL, required=False)
+    if note_provided:
+        row.note = _clean_text(note, field="备注", limit=MAX_NOTE, required=False)
+    if files_provided:
+        row.file_ids = _clean_files(db, file_ids)
+    status_became_doing = False
+    if status is not None:
+        if status not in SUBTASK_STATUSES:
+            raise validation_error(f"非法步骤状态：{status}")
+        if status != row.status:
+            row.status = status
+            row.finished_at = now_utc() if status == SUBTASK_STATUS_DONE else None
+            status_became_doing = status == SUBTASK_STATUS_DOING
+    if sort is not None:
+        row.sort = int(sort)
+    if assignees_provided or assignee_provided:
+        old_ids = _assignee_ids_of(row)
+        if assignees_provided:
+            wanted = list(assignee_ids or [])
+        else:  # 兼容老接口：只传 assignee_id
+            wanted = [assignee_id] if assignee_id else []
+        new_ids = _normalize_assignees(db, wanted)
+        _set_assignees(db, row, new_ids)
+        added = [i for i in new_ids if i not in old_ids]
+        if added:
+            _assign_side_effects(db, user, main, row, extra_uids=added)
+    row.updated_at = now_utc()
+    _sync_main_assignees(db, main)
+    _touch_task(main)
+    db.flush()
+    # 子任务开始处理 → 主任务自动进入「处理中」
+    if status_became_doing:
+        _auto_advance_main(db, user, main, row, reason="doing")
+    task_service._audit(db, user, "task.subtask_update", "task", main.id, after={"subtask_id": row.id})
+    db.flush()
+    return _one(db, row.id)
+
+
+def delete_subtask(db: Session, user: CurrentUser, task_id: int, subtask_id: int) -> dict[str, Any]:
+    """删除步骤（物理删除；想保留痕迹可改状态为 canceled）。"""
+    main = task_service.get_task_or_404(db, task_id, user)
+    _assert_ops(main)
+    _assert_can_manage(db, user, main)
+    row = _get_subtask_or_404(db, task_id, subtask_id)
+    title = row.title
+    db.delete(row)
+    db.flush()
+    _sync_main_assignees(db, main)
+    _touch_task(main)
+    db.flush()
+    task_service._audit(db, user, "task.subtask_delete", "task", main.id, after={"subtask_id": subtask_id, "title": title})
+    db.flush()
+    return {"ok": True, "id": subtask_id}
+
+
+# ====================================================================== AI 拆解
+SYSTEM_PROMPT_SPLIT = """你是运维工单的实施步骤拆解助手。用户会给你一个运维任务的标题和「问题描述」。
+请把它拆成 3~8 个**可执行、可指派**的实施步骤，每个步骤是运维人员真正能做的动作（例如"确认源表最新分区"、"联系 DBA 开放权限"、"重跑下游调度"）。
+
+严格输出 JSON（不要任何解释、不要代码块）：
+{"steps": [{"title": "短标题，不超过 30 字", "detail": "怎么做/验收标准，一句话"}]}
+
+要求：
+1. 步骤之间**有先后顺序**，先定位再处理再验证；
+2. 不要臆造问题里没有的信息，不要编造具体人名、IP、表名；
+3. title 用动词开头（确认/排查/联系/重启/重跑/验证…）；
+4. 最多 8 个步骤，最少 3 个。"""
+
+
+def _rule_split(main: Task, problem: str) -> list[dict[str, str]]:
+    """AI 不可用时的规则拆分（兜底，绝不阻塞）。
+
+    策略（比"每句话套一个确认"更有用）：
+    1. 「问题描述」里若出现**明确的待办诉求**（联系/开通/重跑/重启/补齐/核对…），提取成独立步骤；
+    2. 其余描述**合并**成一条「确认问题现象」，不逐句堆「确认：xxx」；
+    3. 再补上标准运维闭环：定位 → 处置 → 验证 → 回访，凑到至少 3 步；
+    4. 总步骤控制在 3~8 个。
+    """
+    import re
+
+    text = " ".join((problem or "").split()).strip()
+    steps: list[dict[str, str]] = []
+
+    # ---- 1) 显式动作诉求 → 独立步骤（动词开头，直接可执行）
+    ACTION_PATTERNS = [
+        (r"联系|对接|沟通|通知", "联系相关方", "联系问题相关方（业务/DBA/上游系统）并同步进展"),
+        (r"开通|申请|授权|权限|白名单", "申请所需权限", "提交权限/资源申请并跟进审批进度"),
+        (r"重跑|补数|补跑|回补|刷新", "重跑数据", "确认补数范围后重跑对应任务，核对产出"),
+        (r"重启|重启节点|重启服务", "重启相关服务", "在低峰窗口重启异常节点/服务并观察指标"),
+        (r"扩容|加资源|提配额", "扩容/调整资源", "按评估结果扩容或调整配额，观察资源水位"),
+        (r"核对|比对|校验", "核对数据", "与源端/上游比对口径与总量，确认差异范围"),
+        (r"升级|补丁|修复代码|发版", "修复并发布", "修复问题（代码/配置/补丁）并按流程发布验证"),
+    ]
+    used_titles: set[str] = set()
+    for pattern, title, detail in ACTION_PATTERNS:
+        m = re.search(pattern, text)
+        if not m or title in used_titles:
+            continue
+        used_titles.add(title)
+        # 把诉求附近的片段作为说明，增强可读性
+        snippet = text[max(0, m.start() - 12) : m.start() + 24].strip()
+        steps.append({"title": title, "detail": f"{detail}（依据：…{snippet}…）"})
+        if len(steps) >= 4:
+            break
+
+    # ---- 2) 其余描述合并为一条「确认问题现象」（不逐句堆砌）
+    headline = text[:40].strip(" 　，。；;")
+    if headline:
+        steps.insert(
+            0,
+            {
+                "title": "确认问题现象" if len(headline) > 20 else f"确认：{headline}",
+                "detail": f"核实问题是否如描述一致，记录影响范围与起始时间 —— {text[:120]}",
+            },
+        )
+
+    # ---- 3) 补标准运维闭环，凑够至少 3 步
+    standard = [
+        ("排查根因", "定位问题发生的环节（数据源、调度、下游依赖或权限）并记录结论"),
+        ("执行修复", "按排查结论实施修复（重跑/重配/提单），并记录操作与结果"),
+        ("验证结果", "确认问题现象消失（数据已更新 / 指标恢复正常），留存截图或查询结果"),
+        ("回访反馈人", "向提出人确认问题已解决，必要时说明后续改进措施"),
+    ]
+    for title, detail in standard:
+        if len(steps) >= 3:
+            break
+        if title in {x["title"] for x in steps}:
+            continue
+        steps.append({"title": title, "detail": detail})
+
+    # ---- 4) 去重 + 限长
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for st in steps:
+        if st["title"] in seen:
+            continue
+        seen.add(st["title"])
+        out.append({"title": st["title"][:255], "detail": st["detail"][:2000]})
+    return out[:8]
+
+
+def _normalize_steps(raw: Any) -> list[dict[str, str]]:
+    """把 AI 返回的 steps 归一成 [{title, detail}]，容错各种形状。"""
+    if isinstance(raw, dict):
+        raw = raw.get("steps") or raw.get("items") or raw.get("subtasks") or []
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, str):
+            title, detail = item, ""
+        elif isinstance(item, dict):
+            title = item.get("title") or item.get("name") or item.get("step") or ""
+            detail = item.get("detail") or item.get("description") or item.get("content") or ""
+        else:
+            continue
+        title = str(title).strip()[:300]
+        if len(title) < 2:
+            continue
+        out.append({"title": title[:255], "detail": str(detail).strip()[:2000]})
+    return out[:8]
+
+
+async def ai_split_steps(db: Session, main: Task, *, user_id: int | None = None) -> dict[str, Any]:
+    """AI 拆解「问题描述」为实施步骤；AI 不可用/失败时用规则拆分（degraded=true）。"""
+    from app.modules.ai import provider as ai_provider
+
+    problem = (main.content_md or "").strip()
+    # 问题描述也可能只在首条处理记录里
+    if not problem:
+        first = db.execute(
+            select(TaskProgress.content)
+            .where(TaskProgress.task_id == main.id, TaskProgress.action == "process")
+            .order_by(TaskProgress.created_at.asc())
+            .limit(1)
+        ).scalar()
+        problem = (first or "").strip()
+
+    fallback_steps = _rule_split(main, problem)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT_SPLIT},
+        {"role": "user", "content": f"任务标题：{main.title}\n问题描述：{problem[:4000] or '（未填写）'}"},
+    ]
+    import json
+
+    result = await ai_provider.call_ai(
+        db,
+        biz_type=BIZ_SUBTASK_SPLIT,
+        biz_id=main.id,
+        user_id=user_id,
+        messages=messages,
+        temperature=None,
+        max_tokens=1200,
+        json_schema=None,
+        fallback=lambda: json.dumps({"steps": fallback_steps}, ensure_ascii=False),
+    )
+    steps: list[dict[str, str]] = []
+    try:
+        steps = _normalize_steps(json.loads(result.content or ""))
+    except (TypeError, ValueError):
+        steps = []
+    if not steps:
+        steps = fallback_steps
+    return {
+        "steps": steps,
+        "degraded": bool(result.degraded) or not steps,
+        "model": result.model,
+        "ai_status": result.status,
+        "problem": problem,
+    }
+
+
+async def split_into_subtasks(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    replace: bool = False,
+    assignee_id: int | None = None,
+    assignee_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """把 AI 拆解结果**落库**为子任务（接收人操作）。
+
+    - `replace=True` 时先清掉尚未开始的 `todo` 步骤（已开始的保留），避免重复拆分堆叠；
+    - `assignee_id` 可选：一次性把所有新步骤指派给同一人。
+    """
+    main = task_service.get_task_or_404(db, task_id, user)
+    _assert_ops(main)
+    _assert_received(main)
+    _assert_can_manage(db, user, main)
+    wanted = list(assignee_ids) if assignee_ids is not None else ([assignee_id] if assignee_id else [])
+    final_ids = _normalize_assignees(db, wanted)
+
+    removed = 0
+    if replace:
+        existing = list(db.execute(select(TaskSubtask).where(TaskSubtask.task_id == main.id)).scalars().all())
+        for row in existing:
+            if row.status == SUBTASK_STATUS_TODO and row.assignee_id is None:
+                db.delete(row)
+                removed += 1
+        db.flush()
+
+    split = await ai_split_steps(db, main, user_id=user.id)
+    created: list[dict[str, Any]] = []
+    sort = _next_sort(db, main.id)
+    for step in split["steps"]:
+        row = TaskSubtask(
+            task_id=main.id,
+            title=step["title"],
+            detail=step.get("detail") or None,
+            assignee_id=final_ids[0] if final_ids else None,
+            assignee_ids=final_ids or None,
+            status=SUBTASK_STATUS_TODO,
+            sort=sort,
+            source=SUBTASK_SOURCE_AI,
+            created_by=user.id,
+        )
+        db.add(row)
+        db.flush()
+        sort += 10
+        created.append(row)
+
+    # 批量指派时只发一次通知（避免 N 条轰炸），并统一加入协作者
+    if final_ids and created:
+        task_service._insert_members(db, main.id, final_ids, role=MEMBER_ROLE_COLLABORATOR)
+        _names = "、".join(task_service.user_name_map(db, final_ids).get(u) or f"#{u}" for u in final_ids)
+        task_service._notify(
+            db,
+            user_ids=final_ids,
+            title=f"任务步骤指派给你：{main.task_no}",
+            content=f"{user.display_name} 在任务「{main.title}」里给你指派了 {len(created)} 个实施步骤",
+            biz_id=main.id,
+            link=f"/task/{main.id}",
+        )
+        db.add(
+            TaskProgress(
+                task_id=main.id,
+                actor_id=user.id,
+                action="process",
+                from_status=main.status,
+                to_status=main.status,
+                content=f"【实施步骤】AI 拆分出 {len(created)} 个步骤，统一指派给 {_names}",
+                created_at=now_utc(),
+            )
+        )
+    else:
+        db.add(
+            TaskProgress(
+                task_id=main.id,
+                actor_id=user.id,
+                action="process",
+                from_status=main.status,
+                to_status=main.status,
+                content=f"【实施步骤】AI 拆分出 {len(created)} 个步骤",
+                created_at=now_utc(),
+            )
+        )
+    _sync_main_assignees(db, main)
+    _touch_task(main)
+    db.flush()
+    task_service._audit(db, user, "task.subtask_split", "task", main.id, after={"created": len(created), "replace": replace, "degraded": split["degraded"]})
+    db.flush()
+
+    items = list_subtasks(db, main.id)
+    return {
+        "created": len(created),
+        "removed": removed,
+        "degraded": split["degraded"],
+        "model": split.get("model"),
+        "ai_status": split.get("ai_status"),
+        "items": items,
+        "stats": subtask_stats(items),
+    }
+
+
+# ====================================================================== 汇总
+def subtask_summary(db: Session, task_id: int) -> dict[str, Any]:
+    """详情页/流程图用的汇总：步骤列表 + 完成度。"""
+    items = list_subtasks(db, task_id)
+    return {"items": items, "stats": subtask_stats(items)}

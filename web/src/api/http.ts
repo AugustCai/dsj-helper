@@ -119,6 +119,12 @@ export async function put<T = unknown>(url: string, data?: unknown, silent = fal
   return resp.data
 }
 
+/** PATCH：局部更新（如 `PATCH /tasks/{id}` 元信息、`PATCH /tasks/{id}/subtasks/{sid}` 实施步骤） */
+export async function patch<T = unknown>(url: string, data?: unknown, silent = false): Promise<T> {
+  const resp = await http.patch<T>(url, data, cfg({ silent }))
+  return resp.data
+}
+
 export async function del<T = unknown>(url: string, params?: Record<string, unknown>, silent = false): Promise<T> {
   const resp = await http.delete<T>(url, cfg({ params, silent }))
   return resp.data
@@ -179,6 +185,49 @@ export async function download(
   a.click()
   a.remove()
   setTimeout(() => URL.revokeObjectURL(href), 4000)
+}
+
+/**
+ * 下载附件（任务问题描述 / 子任务附件）。
+ *
+ * **为什么不能直接用 `<a href="/api/v1/files/{id}">`**：文件接口需要 `Authorization: Bearer`，
+ * 而浏览器直接跳转/`<img src>` 不会带 token → 后端返回 401 → 前端拦截器跳登录，
+ * 用户看到的就是"登录已过期，无法下载"。所以统一走 axios 拿 blob 再触发本地下载。
+ *
+ * @param fileId  文件 id
+ * @param filename 期望的保存文件名（后端有 Content-Disposition 时优先用后端的）
+ */
+export async function downloadFile(fileId: number, filename?: string): Promise<void> {
+  try {
+    const resp = await http.get(`/files/${fileId}`, {
+      params: { download: 1 },
+      responseType: 'blob',
+      timeout: 120000,
+    } as AxiosRequestConfig)
+    const blob = resp.data as Blob
+    // 后端错误时返回的是 JSON blob，需要读出来提示
+    if (blob.type.includes('application/json')) {
+      const text = await blob.text()
+      try {
+        const j = JSON.parse(text)
+        ElMessage.error(j?.message || '下载失败')
+      } catch {
+        ElMessage.error('下载失败')
+      }
+      return
+    }
+    const name = filenameFrom(resp, filename || `file-${fileId}`)
+    const href = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = href
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(href), 4000)
+  } catch {
+    ElMessage.error('下载失败，请稍后重试')
+  }
 }
 
 export interface PageResult<T> {

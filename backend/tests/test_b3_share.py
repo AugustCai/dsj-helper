@@ -45,7 +45,8 @@ select count(1) from ods.order_detail where dt='2026-12-03';
 
 
 def _create_task(ctx, md: str | None = None):
-    body = {"title": "订单表延迟处置", "priority": "P1"}
+    # docs/18 D13：分享弹窗覆盖 Markdown 正文场景，显式建专项任务
+    body = {"title": "订单表延迟处置", "priority": "P1", "task_type": "project"}
     if md is not None:
         body["content_md"] = md
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers("alice")), 201)

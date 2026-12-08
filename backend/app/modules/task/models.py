@@ -27,13 +27,21 @@ from app.modules.user.pk import PkMixin  # SQLite 兼容自增主键（BigIntege
 from app.core.dbtypes import PK_TYPE
 
 # ------------------------------------------------------------------ 枚举常量
+# ---------------------------------------------------------------- 任务分类（docs/18 §3）
+TASK_TYPE_OPS = "ops"          # 运维任务（本期）：7 态工单闭环 + 结构化表单 + 处理记录（D13）
+TASK_TYPE_PROJECT = "project"  # 专项任务（下期）：沿用旧 6 态 + Markdown 编辑器 + 编辑锁
+TASK_TYPES = [TASK_TYPE_OPS, TASK_TYPE_PROJECT]
+
+# ---------------------------------------------------------------- 旧状态（专项任务沿用，**新流程废弃**）
+# 注意：`open / in_progress / pending` 仅存在于 task_type=project 的任务上；ops 任务在 0005 迁移中
+# 已统一映射为 pending_receive / processing（D3）。不要在新代码里用这三个常量判断 ops 任务。
 TASK_STATUS_DRAFT = "draft"
-TASK_STATUS_OPEN = "open"
-TASK_STATUS_IN_PROGRESS = "in_progress"
-TASK_STATUS_PENDING = "pending"
+TASK_STATUS_OPEN = "open"                    # 废弃（ops）：→ pending_receive
+TASK_STATUS_IN_PROGRESS = "in_progress"      # 废弃（ops）：→ processing
+TASK_STATUS_PENDING = "pending"              # 废弃（ops）：→ processing
 TASK_STATUS_RESOLVED = "resolved"
 TASK_STATUS_CLOSED = "closed"
-TASK_STATUSES = [
+LEGACY_TASK_STATUSES = [
     TASK_STATUS_DRAFT,
     TASK_STATUS_OPEN,
     TASK_STATUS_IN_PROGRESS,
@@ -41,6 +49,60 @@ TASK_STATUSES = [
     TASK_STATUS_RESOLVED,
     TASK_STATUS_CLOSED,
 ]
+
+# ---------------------------------------------------------------- 运维任务 7 态（docs/18 §4.1）
+TASK_STATUS_PENDING_RECEIVE = "pending_receive"  # 待接收：已反馈，等运维接单
+TASK_STATUS_RECEIVED = "received"                # 已接收：有人认领，待决定谁处理
+TASK_STATUS_ASSIGNED = "assigned"                # 已派发：已指派给处理人
+TASK_STATUS_PROCESSING = "processing"            # 处理中
+# resolved / closed 两类任务共用（含义一致）
+OPS_STATUSES = [
+    TASK_STATUS_PENDING_RECEIVE,
+    TASK_STATUS_RECEIVED,
+    TASK_STATUS_ASSIGNED,
+    TASK_STATUS_PROCESSING,
+    TASK_STATUS_RESOLVED,
+    TASK_STATUS_CLOSED,
+]
+
+# 全部合法状态（ops ∪ project）
+TASK_STATUSES = list(dict.fromkeys([*OPS_STATUSES, *LEGACY_TASK_STATUSES]))
+
+# 看板/统计口径：尚未闭环的状态（两类任务合并；`resolved` 视为已处理完，docs/18 §4.8.2）
+TASK_STATUS_ACTIVE = [
+    TASK_STATUS_OPEN,            # project 旧态
+    TASK_STATUS_IN_PROGRESS,     # project 旧态
+    TASK_STATUS_PENDING,         # project 旧态
+    TASK_STATUS_PENDING_RECEIVE, # ops
+    TASK_STATUS_RECEIVED,
+    TASK_STATUS_ASSIGNED,
+    TASK_STATUS_PROCESSING,
+]
+
+# ---------------------------------------------------------------- 子任务（实施步骤，docs/19 §2）
+SUBTASK_STATUS_TODO = "todo"           # 待开始
+SUBTASK_STATUS_DOING = "doing"         # 进行中
+SUBTASK_STATUS_DONE = "done"           # 已完成
+SUBTASK_STATUS_CANCELED = "canceled"   # 已取消（不删，保留痕迹）
+SUBTASK_STATUSES = [SUBTASK_STATUS_TODO, SUBTASK_STATUS_DOING, SUBTASK_STATUS_DONE, SUBTASK_STATUS_CANCELED]
+
+SUBTASK_SOURCE_AI = "ai"       # AI 从「问题描述」拆解生成
+SUBTASK_SOURCE_MANUAL = "manual"  # 接收人手工添加
+
+# 运维流程动作名词（docs/18 §4.4 / §6.3）
+ACT_RECEIVE = "receive"
+ACT_ASSIGN = "assign"
+ACT_START = "start"
+ACT_PROCESS = "process"   # 纯补记（不改状态）
+ACT_SUBMIT = "submit"
+ACT_CONFIRM = "confirm"
+ACT_REJECT = "reject"
+ACT_REOPEN = "reopen"
+ACT_CANCEL = "cancel"
+FLOW_ACTIONS = [ACT_RECEIVE, ACT_ASSIGN, ACT_START, ACT_PROCESS, ACT_SUBMIT, ACT_CONFIRM, ACT_REJECT, ACT_REOPEN, ACT_CANCEL]
+
+# 待接收/已接收 不允许直接跳到 resolved/closed（docs/18 §4.4 关键约束，对应差距 G5）——
+# 唯一例外是创建人对 pending_receive 的 cancel。
 
 PRIORITIES = ["P1", "P2", "P3"]
 
@@ -78,12 +140,19 @@ class Task(PkMixin, TimestampMixin, Base):
         Index("idx_task_project", "project_id", "status"),
         Index("idx_task_resource", "resource_id"),
         Index("idx_task_status_updated", "status", "updated_at"),
+        Index("idx_task_status_submitted", "status", "submitted_at"),
+        Index("idx_task_received", "received_by", "status"),
+        Index("idx_task_assignee", "assignee_id", "status"),
     )
 
     task_no: Mapped[str] = mapped_column(String(32), nullable=False, comment="展示单号 TSK-20261203-0001")
     title: Mapped[str] = mapped_column(String(255), nullable=False, comment="标题")
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default=TASK_STATUS_DRAFT, server_default=TASK_STATUS_DRAFT, comment="draft/open/in_progress/pending/resolved/closed"
+        String(16),
+        nullable=False,
+        default=TASK_STATUS_PENDING_RECEIVE,
+        server_default=TASK_STATUS_PENDING_RECEIVE,
+        comment="ops: pending_receive/received/assigned/processing/resolved/closed；project: draft/open/in_progress/pending/resolved/closed",
     )
     priority: Mapped[str] = mapped_column(String(8), nullable=False, default="P3", server_default="P3", comment="P1/P2/P3")
     category: Mapped[str] = mapped_column(
@@ -106,8 +175,54 @@ class Task(PkMixin, TimestampMixin, Base):
     risk_level: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="风险等级")
     created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="创建人")
 
+    # ------------------------------------------------ docs/18 流程改造新增列
+    task_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=TASK_TYPE_OPS, server_default=TASK_TYPE_OPS, comment="ops=运维任务 / project=专项任务"
+    )
+    reporter_name: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default="", comment="反馈人姓名/昵称（三方人员自由输入，必填）"
+    )
+    reporter_org: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="反馈人所属（如“交易组”）")
+    reporter_contact: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="反馈人联系方式（电话/企微/群名）")
+    reporter_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="反馈人系统用户 id（可空，三方人员为空）")
+    received_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="接收人（负责最终确认，D1）")
+    received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="接收时间(UTC)")
+    assignee_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="处理人")
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="派发时间(UTC)")
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="提交完成时间(UTC)")
+    confirmed_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="确认人（默认=接收人，D1）")
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="确认时间(UTC)")
+    rejected_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="被打回次数")
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="超期兜底提醒已发送时间（D6，幂等用，只发一次）"
+    )
+
     def __repr__(self) -> str:  # pragma: no cover
-        return f"<Task {self.id} {self.task_no} {self.status}>"
+        return f"<Task {self.id} {self.task_no} {self.task_type}/{self.status}>"
+
+
+class TaskProgress(PkMixin, Base):
+    """节点处理记录（docs/18 §13.3）：运维任务的核心内容载体。
+
+    与 `task_activity` 的分工：本表记**业务动作 + 人工填写说明 + 截图**（面向用户的处理时间线），
+    `task_activity` 继续记系统事件（获取编辑权、分享等，审计用），两者并存。
+    """
+
+    __tablename__ = "task_progress"
+    __table_args__ = (
+        Index("idx_task_progress_task_created", "task_id", "created_at"),
+        Index("idx_task_progress_action", "task_id", "action"),
+    )
+
+    task_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="任务 id")
+    actor_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="操作人")
+    action: Mapped[str] = mapped_column(String(16), nullable=False, comment="receive/assign/start/process/submit/confirm/reject/reopen/cancel")
+    from_status: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="动作前状态")
+    to_status: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="动作后状态（补记为 NULL）")
+    content: Mapped[str | None] = mapped_column(Text, nullable=True, comment="处理说明")
+    file_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="本条记录截图 file_id 列表（≤5）")
+    rejected_from: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="仅 reject：被打回的上一条记录 id")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="创建时间(UTC)")
 
 
 class TaskAlert(Base):
@@ -117,6 +232,43 @@ class TaskAlert(Base):
     task_id: Mapped[int] = mapped_column(PK_TYPE, primary_key=True, comment="任务 id")
     alert_id: Mapped[int] = mapped_column(PK_TYPE, primary_key=True, comment="预警 id")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="关联时间(UTC)")
+
+
+class TaskSubtask(PkMixin, TimestampMixin, Base):
+    """子任务 / 实施步骤（docs/19）。
+
+    运维任务被接收后，接收人可把「问题描述」拆成若干实施步骤并逐条指派。
+    - `assignee_id` 是**子任务自己的**处理人；指派时会把他加入主任务协作者（可见 + 收通知）；
+    - 子任务完成不直接驱动主任务状态（主任务仍由 7 态流程控制），但会体现在流程图右侧与详情页；
+    - 删除采用物理删除（接收人可删），取消用 `status=canceled` 保留痕迹。
+    """
+
+    __tablename__ = "task_subtask"
+    __table_args__ = (
+        Index("idx_task_subtask_task", "task_id", "sort"),
+        Index("idx_task_subtask_assignee", "assignee_id", "status"),
+    )
+
+    task_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="主任务 id")
+    title: Mapped[str] = mapped_column(String(255), nullable=False, comment="步骤标题")
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True, comment="步骤说明（可空）")
+    note: Mapped[str | None] = mapped_column(Text, nullable=True, comment="备注（处理过程中的补充说明，可随时改）")
+    file_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="附件 file_id 列表（≤10）")
+    assignee_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, comment="子任务处理人（**单个**，兼容旧数据；多实施人见 assignee_ids）"
+    )
+    assignee_ids: Mapped[list | None] = mapped_column(
+        JSON, nullable=True, comment="子任务实施人 id 列表（多选，v1.4）；与 assignee_id 双写，assignee_id=首个"
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=SUBTASK_STATUS_TODO, server_default=SUBTASK_STATUS_TODO, comment="todo/doing/done/canceled"
+    )
+    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序（升序）")
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=SUBTASK_SOURCE_MANUAL, server_default=SUBTASK_SOURCE_MANUAL, comment="ai/manual"
+    )
+    created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="创建人")
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="完成时间(UTC)")
 
 
 class TaskVersion(PkMixin, Base):
@@ -232,6 +384,9 @@ class TaskTemplate(PkMixin, TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="模板名称")
     content_md: Mapped[str] = mapped_column(Text, nullable=False, comment="Jinja2 变量模板")
     variables_json: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="变量说明 [{name,label,type,required}]")
+    task_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=TASK_TYPE_PROJECT, server_default=TASK_TYPE_PROJECT, comment="适用类型 ops/project（模板主要服务专项任务，docs/18 §15.2）"
+    )
     is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="内置模板")
     sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", comment="启用")

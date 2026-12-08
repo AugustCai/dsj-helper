@@ -34,9 +34,11 @@
 - 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
 - 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
 - **系统名称统一为「运维支撑平台」**（旧称"数据资源巡检运维平台"已废弃）：页面标题取 `system_config.pref.brand_name`（默认值见 `settings.APP_NAME`、`audit/schemas.PreferencesOut.brand_name`），登录页/分享页/侧栏兜底文案均为「运维支撑平台」
-- 详细设计：`docs/`（18 篇，从需求到部署）｜开发约定：`DEVDOC.md`、`docs/dev/`
+- 详细设计：`docs/`（19 篇，从需求到部署）｜开发约定：`DEVDOC.md`、`docs/dev/`
 - **单部门单租户**：只服务一个运维部门，**只有一张部门级运维日历**（管理员与组长维护同一张表，不存在多组口径冲突）
-- **运维日历与排班**（本轮新增）：农历重大节日展示 + 法定节假日/调休维护 + 请假审核 + 值班排班 + 资源分类 A/B 角与通讯录，见 `docs/17`
+- **运维日历与排班**（第 2 轮）：农历重大节日展示 + 法定节假日/调休维护 + 请假审核 + 值班排班 + 资源分类 A/B 角与通讯录，见 `docs/17`
+- **运维任务实施步骤**（第 4 轮）：接收人可把「问题描述」交给 **AI 拆解**成可指派的实施步骤（AI 不可用时规则降级）；指派后处理人**自动加入主任务协作者**并收通知；接收人可增删改指派。见 `docs/19`
+- **运维任务流程改造**（第 3 轮）：任务分 `ops`（7 态工单闭环）/`project`（旧 6 态）两类；**反馈人结构化**（支持三方人员自由输入）；**流程图**（后端算好、前端只渲染，含「提出·接收」合并帧）；**节点处理记录** `task_progress` 取代运维任务的 Markdown 正文；D6 超期 7 天兜底提醒组长；报告统计口径修正（新建 ∪ 关闭 ∪ 有处理动作）。见 `docs/18`
 
 ---
 
@@ -49,6 +51,10 @@
 | MySQL 8.4 | 复用开发机 Docker 容器 `dsj-test-mysql`：`127.0.0.1:3306`，`root / dsj_root_pwd`；系统库 `dsj_helper`；测试库 `dsj_t_b1/b2/b3/it` |
 | Redis 7 | 复用容器 `dsj-test-redis`：`127.0.0.1:6379`（无密码，可选，不可用时自动降级） |
 | MinIO | **开发机网络拉不到镜像** → 开发/测试使用 `STORAGE_BACKEND=local`（`app/core/storage.py` 的 `LocalFileStore`，接口与 MinIO 一致）；生产用 `S3FileStore` |
+
+> **开发库必须先迁移到 head**：`cd backend && python3 -m alembic -c migrations/alembic.ini upgrade head`。
+> 只更新代码不跑迁移，列表/详情会因为缺列（`task.task_type` 等）直接 500 —— 这是真实踩过的坑。
+> 新环境请用 `python3 -m app.cli init-db`（迁移 + 种子）。
 
 #### 2.1.1 数据库归属约定（**强制，违反会污染他人数据**）
 
@@ -82,7 +88,7 @@ docker exec dsj-test-mysql mysql -uroot -pdsj_root_pwd -e "CREATE DATABASE IF NO
 cd backend
 python3 -m app.cli init-db        # Alembic 迁移 + 种子（角色/权限/管理员/任务模板/规则模板/看板模板）
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-python3 -m app.worker            # 另开终端：巡检调度 + 采集 + 预警评估 + 清理
+python3 -m app.worker            # 另开终端：巡检调度 + 采集 + 预警评估 + 清理 + 异步导入 + 任务超期提醒
 ```
 
 - 初始管理员：`admin`，密码见首次种子日志（或 `python3 -m app.cli create-admin --username admin --password 'Dev@12345'`）
@@ -107,7 +113,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 231 passed / 1 skipped
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 555 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 
@@ -139,9 +145,32 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - **`test_ops_api_sweep.py`（8）新模块接口巡检**：日历/请假/值班/通讯录/导入/告警事件/试运行，含静态路由不被 `{id}` 抢占、**管理员请假免审生效 + 已通过单再审核返回 409**、排班生效
 - **`test_ai_config_logs.py`（14）AI 配置与调用日志**：温度 0 值落库、旧 provider 值归一、请求体里的温度/max_tokens、Azure/Ollama 的 URL 与鉴权、256M 上限、`call_ai` 写入 prompt/response/token/温度/用户名、失败时记录链路错误、列表与场景字典
 
+**第三轮新增测试（运维任务流程改造 docs/18，共 105 例）**：
+- `test_task_flow_ops.py`（23）7 态合法/非法转移、G5 关键约束（待接收/已接收不能直跳 resolved/closed）、权限矩阵（处理人不能确认自己提交的）、打回计数与重开保留
+- `test_task_flow_permissions.py`（6）三方反馈人（无账号）全流程可用、反馈人筛选、无账号不推送
+- `test_task_flow_create.py`（11）D5 四条建单路径、预警转任务/图片识别入口、D10 截止时间默认当日 23:59
+- `test_task_notify.py`（6）**通知确实写入 `notify_log`**（回归 `notify_inapp` 静默失效）、试运行静默
+- `test_task_reminder.py`（8）D6：满 7 天提醒 / 未满不发 / 只发一次 / 试运行 / 阈值可配 / 组长解析
+- `test_task_migration.py`（6）旧状态映射、`received_by` 回填、`reminder_sent_at` 不回填、幂等
+- `test_task_progress.py`（15）每条流转自动写记录、补记不改状态、截图校验、记录不可篡改、flow 合并帧
+- `test_report_task_scope.py`（7）**口径修正**：跨期关闭计入本期完成；运维任务专项章节
+- `test_task_template_crud.py`（16）新建/编辑/删除模板、内置 409、变量校验、恢复默认、权限
+- `test_task_due_at.py`（7）默认当日 23:59、历史空值不报错、禁止清空
+
+**第四轮新增测试（实施步骤 / 问题描述 / 进度，docs/19）**：
+- `test_task_subtask.py`（25）AI 拆解落库/顺序/replace 只清未开工/统一指派；手工增改删、标题校验、20 条上限；**指派自动加入协作者 + 通知 + 写处理记录**；权限（非接收人 403/404、步骤处理人可改自己状态）；完成度统计、取消不计入总数；待接收 422、专项 409、跨任务 404、`ai-split` 不被 `{sid}` 抢占；**子任务变更 touch 主任务 `updated_at`** 与「刷新详情可见新增步骤」
+- `test_task_problem_progress.py`（24）问题描述可改/附件增删/权限；子任务备注与附件；**进度阶梯 0→10→20→40→80→90→100 单调不减**、拆分不倒退、列表带进度；**步骤处理人可改自己备注/附件但不能改标题/改派**
+- `test_task_subtask.py` 追加：多实施人、主任务实施人自动汇总（改人/删步骤）、AI 拆分不改问题描述
+- `test_task_taskflow_perms.py`（15）**细粒度权限**：首/末子任务实施人可完成、中间步骤不可、负责人/被指派人可完成、无关组员不可；只有负责人可确认/打回、被指派人即便有 task:edit 也不可、打回理由必填；实施人只能改自己的子任务、可加备注附件、不能改标题/改派、多实施人任一人可改
+- `test_workbench_todo.py`（4）**工作台待办口径**：未闭环覆盖 7 态、旧口径查不到（bug 成因）、KPI 条数==列表条数、resolved 计入默认列表
+- `test_task_taskflow_auto.py`（9）**子任务自动推进主任务**：派发→assigned、doing→processing、不倒退/不越级/不动 closed、写自动流转记录、通知相关人
+
 > **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
 > `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
 
+> ⚠️ **不要并发跑两套全量测试**：`mysql_engine` fixture 会对 `dsj_t_it` 执行 `drop_all` + `create_all`，
+> 两个 pytest 进程同时跑会互相把表删掉，表现为 `OperationalError` / `ProgrammingError` 的假失败。
+> 看到莫名其妙的 SQL 错误时，先确认没有别的 pytest 在后台跑。
 > 前后端联调前先跑 `TEST_DB_NAME=dsj_t_it python3 -m pytest tests/test_api_sweep.py tests/test_ops_api_sweep.py -q`，能覆盖"前端调用了但后端没有 / 后端 500 / 表漏建"这类问题。
 新增测试请按模块前缀命名，禁止改他人已有断言。
 
@@ -163,7 +192,7 @@ dsj-helper/
 │   │   ├── db/                   # Base/Session/模型集中导入/base_import/seed/seed_templates
 │   │   ├── adapters/             # 数据源适配器 SPI：base/registry/mysql/pg/doris/libra
 │   │   ├── modules/              # 业务模块（每个含 models/schemas/service/router），路由注册表 registry.py
-│   │   ├── worker/               # 后台进程：scheduler/runner/evaluator/retention
+│   │   ├── worker/               # 后台进程：scheduler/runner/evaluator/retention/importer/task_reminder
 │   │   └── cli/                  # 命令行：init-db / seed / create-admin / check
 │   ├── migrations/               # Alembic（env.py + versions/0001_initial.py：全量建表）
 │   ├── scripts/                  # 构建机辅助脚本：download-wheels.sh（离线 wheel）、build-frontend-dist.sh
@@ -179,7 +208,7 @@ dsj-helper/
 │       ├── directives/           # v-has-perm
 │       ├── utils/                # format/constants
 │       ├── styles/               # tokens.scss（设计令牌）+ index.scss
-│       ├── components/           # common / charts / markdown / board
+│       ├── components/           # common / charts / markdown / board / task（TaskFlowChart、TaskOpsDetail、TaskProgressList、AddProgressDialog）
 │       └── views/                # 页面：workbench/resource/alert/task/board/report/project/applink/system/share/login
 ├── deploy/                       # Docker 部署
 │   ├── Dockerfile.api / Dockerfile.web / nginx.conf
@@ -205,7 +234,7 @@ dsj-helper/
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日） |
-| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_template` | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`）, `/shares/{id}`, `/task-templates`, `/public/shares/*` |
+| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_template/task_progress/**task_subtask**` | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`）, `/shares/{id}`, `/task-templates`（`GET/POST/PUT/DELETE` + `POST /{code}/reset`）, `/public/shares/*`<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`） |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` | `/reports*` |
@@ -254,6 +283,9 @@ dsj-helper/
 - `router/index.ts`：全部路由 + `menuTree`（带 `perm`，无权限的菜单自动隐藏）；**使用 hash 路由（`createWebHashHistory`，URL 形如 `/#/workbench`）**——菜单跳转只切 hash 不整页刷新，内网 Nginx 无需 history fallback；分享链接为 `{APP_BASE_URL}/#/s/{token}`
 - `utils/format.ts`（fmtTime/fromNow/fmtNumber/fmtCompact/pct）、`utils/constants.ts`（资源状态/预警类型/任务状态等枚举与 `labelOf/typeOf`）
 - 组件：`PageContainer/StateTag/EmptyState/DeltaNumber/RelativeTime/EChart/MarkdownView/DiffView/BoardShell/GridBoard/WidgetCard/WidgetRenderer/AddWidgetDialog/ConfigFieldForm`
+  + **任务流程图相关**（docs/18）：`components/task/TaskFlowChart.vue`（**纯展示**，不内置业务判定）、`TaskOpsDetail.vue`（运维任务详情）、`TaskProgressList.vue`（处理记录时间线）、`AddProgressDialog.vue`（补记/提交/打回共用）
+  + **实施步骤**（docs/19）：`components/task/TaskSubtaskPanel.vue`（AI 拆解 / 增删改 / 指派 / 状态·备注·附件）、`components/task/TaskProblemCard.vue`（问题描述可编辑 + 附件）、`components/common/AuthImage.vue`（**带鉴权的图片预览**，禁止直接用 `<img src=/api/v1/files/N>`）
+- `api/http.ts` 提供 `get/post/put/patch/del`（`patch` 用于元信息与实施步骤的局部更新）
 - `api/board.ts` / `api/applink.ts`：看板（board/widget/types/query/home）与外部系统跳转的类型化封装；看板查询返回结构：`kpi{items}` / `line{x_axis,series}` / `bar{categories,series}` / `pie{data}` / `table{columns,rows}` / `grid{cells}` / `heatmap{heatmap,calendar,max}`
 - 设计令牌 `styles/tokens.scss`：主色 `#2F6BFF`、背景 `#F5F7FA`、卡片圆角 8、正文 13px；状态语义色（正常绿/预警橙/严重红/未知灰）
 
@@ -266,7 +298,10 @@ dsj-helper/
    - **绝不写数据源（硬承诺）**：所有发往源库的 SQL 必须过 `app/adapters/base.py:assert_readonly_sql()`（首关键字 SELECT/SHOW/DESC、禁 `;`、禁写/DDL/`INTO OUTFILE|DUMPFILE`/`FOR UPDATE`/`SET SESSION` 等关键字，先剔除字面量与注释），`probe()` 组装出的业务 SQL 在执行前会再校验一遍（只读会话设置语句在 `_execute` 内部、不经该闸门）；`dialect_json.templates` 模板覆盖同样受限（占位符白名单 `{table}{table_full}{schema}{col}{raw_col}{count_expr}`）；数据源配置项 `readonly`（默认 1）决定会话是否强制只读，**但只影响会话、绝不影响闸门**：关闭只读账号也照样过 `assert_readonly_sql()`。**任何新增方言或执行入口都必须调用该闸门**，回归用例 `tests/test_adapter_readonly.py`。
 3. **更新模式 A/B/C**：A 只记最近更新时间；B 记每日增量；C 记每次增量 + 全表量 + 轨迹 + 分区差异。
 4. **预警口径 = 同比**：`ratio = 本期/上期`，`<=deviation_factor_low` 骤降 / `>=deviation_factor_high` 激增，且绝对变化 `>= min_abs_rows`；上期缺失/为 0 回退滚动基线；学习期不告警；同源同类同日只保留一条 open（`dedup_key`）。
-5. **任务协作 = 一人编辑多人查看**：`task_edit_lock`（心跳 30s、TTL 90s、可请求移交）；**每次保存（自动保存与手动）都写 `task_edit_log`**（操作人/时间/±行数/摘要/unified diff），并同步审计摘要。
+5. **任务分两类**（docs/18 §3）：`task.task_type` = `ops`（运维任务，本期）/ `project`（专项任务）。
+   - `ops` 走 **7 态工单闭环**（见 §5.18），内容 = 结构化字段 + `task_progress` 处理记录，**不使用** Markdown 正文/编辑锁/版本；
+   - `project` 沿用旧 6 态 + Markdown 编辑器 + **一人编辑多人查看**（`task_edit_lock` 心跳 30s、TTL 90s、可请求移交；**每次保存都写 `task_edit_log`**：操作人/时间/±行数/摘要/unified diff，并同步审计摘要）；
+   - 旧状态常量 `open/in_progress/pending` **只存在于 project 任务**（迁移已把历史 ops 任务映射为 `pending_receive`/`processing`），新代码不要用它们判断 ops 任务。
 6. **分享免登录但受限**：token 只存 sha256；默认 7 天、脱敏、水印、禁下载；可口令、可撤销；`/api/v1/public/shares/*` 不返回任何内部数据源地址。
 7. **AI 必须可降级**：`AI_ENABLED=false` 或接口失败时，用 Jinja2 模板 + 事实字段生成初稿（`degraded=true`），不得阻塞业务。
    - **Provider 字段口径**：`ai.config.provider` 取值 `openai / deepseek / azure / ollama`，只影响 URL 与鉴权头，协议一律 OpenAI 兼容；旧值 `openai_compat` / `custom_http` 由 `provider.normalize_provider()` 自动归一为 `openai`（前端下拉以后端 `provider_options` 为准，不要另写一套码值）。
@@ -290,6 +325,56 @@ dsj-helper/
     - 组长身份用 `leave_service.user_is_leader_of(db, user_id, org_id)`（org.leader_id 判定），**不要用角色码判断**（角色可改、组织归属才是审批链依据）。
     - 非 `pending` 状态再审核 → **409**，不会静默成功。
     - 审批通知链接必须是 `/ops/leaves?leave_id={id}`（列表页 + 自动定位）；**写成 `/ops/leaves/{id}` 会 404**（前端无该详情路由）。
+18. **运维任务 7 态状态机**（docs/18 §4；权威定义 `task/service.py` 的 `OPS_ACTIONS` / `OPS_TRANSITIONS` / `_ACTION_BY_PAIR`，实现 `task/flow.py`）：
+    `pending_receive → received → assigned → processing → resolved → closed`；打回 `resolved → processing`（`rejected_count+1`）；重开 `closed → processing`（保留计数）；撤销 `pending_receive → closed`（**仅创建人**）。
+    - **关键约束（差距 G5）**：`pending_receive` / `received` **不允许**直接跳 `resolved`/`closed`（除创建人撤销）。`pending_receive → closed` 的动作只能是 `cancel`，**不是** `confirm`——动作推断只认 `_ACTION_BY_PAIR`，不要按目标状态猜。
+    - **确认人 = 接收人（D1）**：`confirm`/`reject` 只允许**接收人本人 / 组长 / 管理员**；**处理人不能确认自己提交的结果**（403）。这是闭环底线，不要放宽。
+    - **谁创建谁负责（D5）**：建单默认 `receive_by_self=true` → `received` 且 `received_by=created_by`；不勾选 → `pending_receive`（代录待认领）；同时 `assignee_id` 指向自己 → 直接 `processing`，指向他人 → `assigned`。
+    - **运维任务必填**：`reporter_name`（反馈人，可三方人员自由输入，无账号也能走完全流程）、`due_at`（默认当日 23:59）；更新任务**禁止把 `due_at` 置空**（历史空值保持为空，界面显示「未设置」）。
+    - **建单表单字段口径（v1.4）**：**只采集** 任务类型 / 标题 / 优先级 / 提出人 / 截止日期 / 问题描述 / 问题截图 / 由我负责 / 指派处理人 / 关联资源 / 协作者。**不再采集 `reporter_org`（提出人所属）与 `reporter_contact`（联系方式）**——字段保留（预警转任务会填 `reporter_org`、历史数据有值），前端不展示不提交。
+    - **截止日期是日期粒度**：界面 `el-date-picker type="date"`（`YYYY-MM-DD`，默认今天），提交时前端把日期补成**当日 23:59:59（本地时区）**的 ISO 传给后端；列表/详情统一按 `YYYY-MM-DD` 显示（`fmtDate`）。不要在界面上再露出时分。
+    - **表单字段顺序按填资料逻辑**：任务类型 → 标题 → 优先级 →（提出人 → 截止日期）→ 问题描述 → 问题截图 →（由我负责 → 指派处理人）→ 关联资源 → 协作者。改表单时不要打乱这个"什么事/多急 → 谁报的/什么时候要 → 具体什么问题 → 我怎么跟进"的顺序。
+    - **每个动作的固定副作用**（少一个都算 bug）：校验状态（非法 → 409 `INVALID_TRANSITION` + `{action,from,to,allowed}`）→ 校验权限（403）→ 写 `task_progress` → 写 `task_activity` → 发通知 → 写审计。
+    - **`_notify` 必须用 `send_inapp`**：历史上写错过（导入 `notify_inapp` 不存在、`ImportError` 被静默吞掉 → 全部任务通知从未发出），失败一律 `logger.warning`；`tests/test_task_notify.py` 守回归。
+    - **兜底提醒（D6）**：`resolved` 且 `submitted_at < now-N天` 且 `reminder_sent_at IS NULL` → worker `task_reminder` 通知组长+管理员，只发一次，**不改变状态、不自动关闭**；阈值 `system_config: task.confirm_reminder_days`（默认 7）；试运行下静默但仍写 `reminder_sent_at`（防结束后集中轰炸）。
+    - **报告口径（§16.3）**：`report._stats_tasks()` 取「本期新建 ∪ 本期关闭（**跨期也算**）∪ 本期有 `task_progress` 动作」并集，**不能**只按 `created_at` 过滤（否则周报出现"本周完成 0 单"）。
+    - **流程图判定全在后端**（`build_flow()`）：超时/跳过/当前步/合并帧都由后端算，前端 `TaskFlowChart.vue` 只渲染，禁止前端自行推断业务规则。
+    - **流程图布局铁律（最终方案）**：每个步骤是 **flex 竖排两段**——① `.node-row`（固定 14px 高）只放圆点和向右的连线；② `.body`（`padding-top: 6px`）放**全部文字**，即"**节点在上、文字在节点正下方**"。
+      **连线必须绝对定位在 `.node-row` 内部**（`top:50%; left:12px; right:0`），**绝不能做成横跨整个 `.step` 的绝对定位**——那样线会压到 `.label`/`.actor` 上（踩过两次：先是 `top:9px` 穿字，后是 grid 两列让节点与文字同排）。
+      改动前先确认：连线所在的容器高度 ≤14px，且文字容器是它的**兄弟节点**。
+19. **运维任务实施步骤（子任务，docs/19，迁移 `0006_task_subtask`）**：
+    - 表 `task_subtask`（`task_id/title/detail/assignee_id/status/sort/source/created_by/finished_at`）；状态 `todo/doing/done/canceled`。
+    - **子任务「全部做完」不会自动关闭主任务**——仍必须走 `提交完成 → 确认完成`（D1 闭环底线不能被绕过）。**只允许「派发 / 开始处理」两类前向推进**（见下方 v1.2 的 `_auto_advance_main`），**不允许**子任务 done → 主任务 resolved/closed。
+    - **指派必须联动**（`subtasks._assign_side_effects`）：把处理人**加入主任务 `task_member`**（否则他看不到主任务）+ 写 `task_progress` + 发通知。批量指派只发**一条**通知。
+    - **AI 拆解必须可降级**：`POST /tasks/{id}/subtasks/ai-split` 调 AI（`biz_type=task_subtask_split`，场景「步骤拆解」）；AI 不可用/解析失败时走 `_rule_split()`（识别显式动作 + 合并确认 + 标准闭环，3~8 步），返回 `degraded=true`，**绝不报错阻塞**。
+    - `replace=true` 只清理「未开工且未指派」的 todo，已开工的保留。
+    - 权限：**增删改指派 = 接收人/组长/管理员**；**只改状态**额外允许该步骤处理人本人。未接收（`pending_receive`）不允许拆步骤（422）；`project` 任务没有步骤（409）。
+    - 上限 20 步；路由 `/subtasks/ai-split` 必须排在 `/subtasks/{sid}` 之前。
+    - **详情「刷新」必须有反馈（本轮踩坑）**：用户**主动**点刷新时——① 按钮进入 loading；② 成功 toast「已刷新（时间）」；③ **失败必须报错，不能静默吞掉**。`loadTask(silent=true)` 只用于**后台轮询/操作后自动刷新**，不能用于用户主动刷新（否则点了毫无反应，看起来像"按钮不生效"）。
+    - **子组件的本地状态必须 watch props 同步**：`TaskSubtaskPanel` 用本地 `ref` 缓存 `initialItems/initialStats`，父组件刷新后必须靠 `watch` 回灌；**否则点刷新看不到别人新增/修改的步骤**。
+    - **子任务变更要 touch 主任务 `updated_at`**：`subtasks._touch_task()` 保证增删改指派后主任务更新时间变化，否则详情页「已刷新（时间）」时间不变，用户以为没刷新到。
+    - **总体进度（v1.1，字段 `progress_info`）**：`compute_progress()` 统一口径——提出 0 / 接收 10 / 派发 20 / 处理中 `40 + 子任务完成率×40`（无子任务固定 40，封顶 80）/ 待确认 90 / 关闭 100。**必须单调不减**（拆分不倒退，有测试守）。**字段名不能叫 `progress`**——那是「处理记录时间线」的既有字段，混用会把时间线覆盖成进度对象。
+    - **列表进度要批量算**：`_subtask_stats_map()` 一次查完所有任务的子任务状态，禁止在 `serialize_brief` 里逐行查（N+1）。
+    - **问题描述可编辑 + 附件（v1.1）**：`PATCH /tasks/{id}/problem`，权限=接收人/组长/管理员；附件复用 `file_object(biz_type=task)`，`remove_file_ids` **只解绑不删文件**；每次修改写一条 `task_progress` 留痕。
+    - **子任务备注与附件（v1.1）**：`task_subtask.note` / `file_ids`（≤10）；`file_ids` 是**整体覆盖**语义（传 `[]` 清空）。
+    - **子任务自动推进主任务（v1.2 / 需求 3）**：`_auto_advance_main()` —— 子任务**被指派** → 主任务 `received→assigned`（并设 `assignee_id`）；子任务进入 `doing` → `received/assigned→processing`。`pending_receive` 不接管；`processing/resolved/closed` 不倒退。副作用与手工动作一致（progress 标【自动流转】+ activity + 审计 + 通知）。
+    - **附件必须前端鉴权下载（v1.2 踩坑）**：`/api/v1/files/{id}` 需要 Bearer token，**禁止**把该 URL 直接写进 `<a href>` / `<img :src>` / `preview-src-list`（浏览器不带 token → 401 → 拦截器跳登录，用户看到"登录已过期"）。统一用 `api/http.ts:downloadFile()`（blob 下载）与 `components/common/AuthImage.vue`（blob 预览）。
+    - **子任务权限三档（v1.2）**：**该步骤处理人本人**可改**状态/备注/附件**；接收人/组长/管理员可改全部；结构性字段（标题/说明/改派/排序）**始终只给管理者**。`_can_manage_subtasks` 里判定组长时**不能用 `assignee_id` 命中**（那会把处理人误判成组长）。
+    - **详情页排版为单列纵向流（v1.2）**：`.stack` 而非左右双列——双列时"问题描述长/子任务多"会造成一侧长、另一侧大片空白。新增区块直接往后插，不要再拆回左右列。
+    - **状态徽标 7 态配色（v1.2）**：`TaskStatusTag` 必须覆盖 `pending_receive/received/assigned/processing/resolved/closed`（橙红→琥珀→天蓝→主蓝→紫→绿），漏了会落到灰色兜底、列表看不出阶段。
+    - **名字映射要包含接收人/处理人**：`serialize_brief` 的 `user_name_map` 必须带上 `received_by`/`assignee_id`，否则详情页「实施人」显示为空。
+    - **任务列表合并（v1.3）**：菜单只有「任务列表」（`/task/list`），**默认 `mine=true`**（我创建/接收/处理/负责/参与并集）；组长/管理员可切 `scope=all`。`/task/mine`、`/task/all` 保留**重定向**（旧链接不能失效）。
+    - **列表默认状态 = 未闭环 + `resolved`**：`resolved`（待确认）也是待办，默认必须显示。
+    - **工作台待办口径（v1.3 踩坑）**：工作台 `/tasks` 请求的状态**必须用前端 `TASK_ACTIVE_STATUSES`**，与后端 `TASK_STATUS_ACTIVE` 同口径。曾写成 `open,in_progress,pending`（专项旧 6 态）→ 运维任务恒为 0 条 → 「我的待办任务」永远空。`tests/test_workbench_todo.py` 守回归（含「KPI 条数 == 列表条数」）。
+    - **操作确认框（v1.3）**：会改状态/发通知的动作（接收、接收并处理、开始处理、派发、确认完成）**必须先 `ElMessageBox.confirm`**。走弹窗填说明的动作（提交完成/打回/撤销/重开）不重复确认。
+    - **列表不显示「关联资源」列**（v1.3），信息在详情页看。
+    - **多实施人（v1.4 / 迁移 `0008`）**：`task_subtask.assignee_ids` 是**权威字段**，`assignee_id` 只存第一个（兼容旧口径），**必须双写**（`_set_assignees`）。名字映射要按 `_assignee_ids_of()` 收集全部实施人，只收 `assignee_id` 会显示 `#1`。
+    - **主任务实施人自动汇总（v1.4）**：`_sync_main_assignees()` 取所有子任务实施人的第一个写进 `task.assignee_id`；已有人工派发值且仍在名单里则保留。**子任务增/改人/删后都要调用**。
+    - **打回退回接收人（v1.4）**：`flow_reject` 后 `assignee_id` 改回 `received_by`（责任回接收人），通知接收人+原处理人，理由必填。
+    - **AI 拆分绝不改问题描述（v1.4）**：`split_into_subtasks` 只读 `content_md`，**不写回**；有回归用例守。**注意区分"真改"和"显示串了"**（v1.6 踩坑）：详情页 `problemText` 一度写成"先取首条 `process` 处理记录、没有再回退 `content_md`"，而 AI 拆分/编辑描述都会写入 process 记录 → 问题描述**显示成那条记录的内容**（DB 没变），用户看到的就是"AI 拆分把描述改了"。**铁律：问题描述只认 `task.content_md`**，只有它为空时才回退处理记录。
+    - **列表「最近进展」要批量查询（v1.4）**：`_last_progress_map()` 一次查完（`ORDER BY id DESC` 后按任务分组），禁止逐行查。图片附件**在线查看**、其他格式**下载**，都走鉴权方案。
+    - **细粒度权限（v1.5）**：① **点完成（提交）**只允许「首/末子任务实施人 + 负责人 + 被指派人 + 组长/管理员」（`flow._may_submit`）；② **确认/打回只有负责人**（+组长/管理员兜底），**处理人/实施人永远不可**——`_may_confirm` 必须**显式排除 `assignee_id`**，**不能用 `_can_manage` 兜底**（那会因"是任务处理人"命中组长口径，是历史漏洞）；③ 子任务实施人**只能改自己被指派的那条**（`_assignee_ids_of(row)` 判定），但可自由加**备注/附件**。`tests/test_task_taskflow_perms.py`（15 例）守回归。
+    - **详情基本信息字段（v1.5）**：提出人 / 提出时间 / **责任人**（=接收人，负责最终确认）/ **接收时间** / **实施人**（=被派发的 `assignee_id`，未派发显示「未派发」）/ **实际完成时间**（已闭环取 `confirmed_at`；待确认显示 `submitted_at` 并标「待确认」）/ 截止日期 / 打回次数 / 来源 / 关联资源 / 关联预警。**不展示联系方式**（`reporter_contact`）。
 
 ---
 
@@ -328,7 +413,7 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 ./install.sh
 ```
 
-- 容器：`dsj-api`（8000，启动时自动 `alembic upgrade head` → `python -m app.cli seed` → 起服务）/ `dsj-worker`（巡检调度、采集、预警评估、清理）/ `dsj-web`（Nginx:80，前端 + `/api` 反代）
+- 容器：`dsj-api`（8000，启动时自动 `alembic upgrade head` → `python -m app.cli seed` → 起服务）/ `dsj-worker`（巡检调度、采集、预警评估、清理、异步导入、**任务超期提醒**）/ `dsj-web`（Nginx:80，前端 + `/api` 反代）
 - **启动命令（必须保持）**：`compose.yaml` 里 api 的 command 是
   `alembic -c migrations/alembic.ini upgrade head && python -m app.cli seed && uvicorn app.main:app ...`。
   **少了 `seed` 这一步，`sys_permission` / `sys_role` / `sys_role_permission` 会全空**（只剩表结构）：

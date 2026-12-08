@@ -35,12 +35,16 @@ export const menuTree: MenuNode[] = [
     ],
   },
   {
+    // docs/18 D7/D8/D11（§19）：菜单不区分运维/专项；报告中心从一级移入
     path: '/task',
-    title: '运维任务',
+    title: '工作任务',
     icon: 'Document',
     children: [
-      { path: '/task/mine', title: '我的任务', perm: 'task:create' },
-      { path: '/task/all', title: '全部任务', perm: 'task:edit' },
+      // 合并「我的任务 / 全部任务」为一个入口（docs/19 v1.3）：
+      // 默认只看与"我"有关的任务；组长/管理员可在页面内切换「全部任务」视角。
+      { path: '/task/list', title: '任务列表', perm: 'task:create' },
+      { path: '/task/templates', title: '任务模板', perm: 'task:edit' },
+      { path: '/report', title: '报告中心', perm: 'report:view:team' },
     ],
   },
   {
@@ -53,7 +57,6 @@ export const menuTree: MenuNode[] = [
       { path: '/board/global', title: '全体大板', perm: 'board:global:edit' },
     ],
   },
-  { path: '/report', title: '报告中心', icon: 'Tickets', perm: 'report:view:team' },
   {
     path: '/ops',
     title: '运维日历',
@@ -99,13 +102,17 @@ const routes: RouteRecordRaw[] = [
       { path: 'resource/:id(\\d+)', name: 'resource-detail', component: () => import('@/views/resource/ResourceDetailView.vue'), meta: { title: '资源详情', parent: '/resource/list', perm: 'resource:read' } },
       { path: 'alert/list', name: 'alert-list', component: () => import('@/views/alert/AlertListView.vue'), meta: { title: '预警列表', perm: 'alert:ack' } },
       { path: 'alert/rules', name: 'alert-rules', component: () => import('@/views/alert/RuleTemplateView.vue'), meta: { title: '规则模板', perm: 'alert_rule:write' } },
-      { path: 'task/mine', name: 'task-mine', component: () => import('@/views/task/TaskListView.vue'), meta: { title: '我的任务', perm: 'task:create' } },
-      { path: 'task/all', name: 'task-all', component: () => import('@/views/task/TaskListView.vue'), meta: { title: '全部任务', perm: 'task:edit' } },
-      { path: 'task/:id(\\d+)', name: 'task-detail', component: () => import('@/views/task/TaskDetailView.vue'), meta: { title: '任务详情', parent: '/task/mine', perm: 'task:create' } },
+      { path: 'task/list', name: 'task-list', component: () => import('@/views/task/TaskListView.vue'), meta: { title: '任务列表', perm: 'task:create' } },
+      // 旧路径兼容（收藏/分享链接不能失效）：/task/mine、/task/all 统一跳到新列表；
+      // 注意在 task/:id 之前定义，否则会被当成 id 解析。
+      { path: 'task/mine', redirect: (to: any) => ({ path: '/task/list', query: { ...to.query } }) },
+      { path: 'task/all', redirect: (to: any) => ({ path: '/task/list', query: { ...to.query, scope: 'all' } }) },
+      { path: 'task/:id(\\d+)', name: 'task-detail', component: () => import('@/views/task/TaskDetailView.vue'), meta: { title: '任务详情', parent: '/task/list', perm: 'task:create' } },
       { path: 'board/mine', name: 'board-mine', component: () => import('@/views/board/BoardView.vue'), meta: { title: '我的看板', perm: 'board:personal' } },
       { path: 'board/projects', name: 'board-projects', component: () => import('@/views/board/ProjectBoardView.vue'), meta: { title: '专项看板', perm: 'board:personal' } },
       { path: 'board/global', name: 'board-global', component: () => import('@/views/board/GlobalBoardView.vue'), meta: { title: '全体大板', perm: 'board:global:edit' } },
-      { path: 'report', name: 'report', component: () => import('@/views/report/ReportView.vue'), meta: { title: '报告中心', perm: 'report:view:team' } },
+      { path: 'task/templates', name: 'task-templates', component: () => import('@/views/task/TemplateView.vue'), meta: { title: '任务模板', parent: '/task/list', perm: 'task:edit' } },
+      { path: 'report', name: 'report', component: () => import('@/views/report/ReportView.vue'), meta: { title: '报告中心', parent: '/task/list', perm: 'report:view:team' } },
       // ---- 运维日历与排班（docs/17；权限码以后端 ops 模块为准，与 alert:read 那套互不混用）----
       { path: 'ops/calendar', name: 'ops-calendar', component: () => import('@/views/ops/CalendarView.vue'), meta: { title: '日历总览', perm: 'calendar:view' } },
       { path: 'ops/leaves', name: 'ops-leaves', component: () => import('@/views/ops/LeaveView.vue'), meta: { title: '请假与审核', perm: 'leave:apply' } },

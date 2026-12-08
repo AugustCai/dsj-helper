@@ -15,24 +15,39 @@ from app.core.pagination import parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_admin, require_perm
 from app.core.timeutil import to_utc
 from app.db.session import get_db
+from app.modules.task import flow as flow_service
+from app.modules.task import subtasks as subtask_service
 from app.modules.task import service
 from app.modules.task.schemas import (
     AiGenerateIn,
     AiPolishIn,
     AiSummaryIn,
     AutosaveIn,
+    FlowAssignIn,
+    FlowCancelIn,
+    FlowContentIn,
+    FlowReceiveIn,
+    FlowRejectIn,
+    FlowReopenIn,
+    FlowSubmitIn,
     ImageTaskCreateIn,
     ImageTaskRecognizeIn,
     CommentIn,
     LockHeartbeatIn,
     MembersIn,
+    ProblemUpdateIn,
+    ProgressIn,
     RestoreIn,
     ShareCreateIn,
     ShareVerifyIn,
     StatusIn,
+    SubtaskCreateIn,
+    SubtaskSplitIn,
+    SubtaskUpdateIn,
     TaskCreateIn,
     TaskMetaIn,
     TaskUpdateIn,
+    TemplateCreateIn,
     TemplateUpdateIn,
     VersionCreateIn,
 )
@@ -60,6 +75,12 @@ def list_tasks(
     resource_id: int | None = None,
     keyword: str | None = None,
     category: str | None = None,
+    task_type: str | None = Query(default=None, description="ops/project/all（默认全部）"),
+    reporter_org: str | None = Query(default=None, description="反馈人所属（模糊）"),
+    reporter_name: str | None = Query(default=None, description="反馈人姓名（模糊）"),
+    assignee_id: int | None = Query(default=None, description="处理人"),
+    received_by: int | None = Query(default=None, description="接收人"),
+    my_role: str | None = Query(default=None, description="receiver/assignee/creator/reporter"),
     page: int = 1,
     page_size: int = 20,
     sort: str = "-updated_at",
@@ -80,7 +101,29 @@ def list_tasks(
         resource_id=resource_id,
         keyword=keyword,
         category=category,
+        task_type=task_type,
+        reporter_org=reporter_org,
+        reporter_name=reporter_name,
+        assignee_id=assignee_id,
+        received_by=received_by,
+        my_role=my_role,
     )
+
+
+@router.get("/tasks/flow-meta")
+def flow_meta(_: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+    """运维流程元数据（docs/18 §4.4）：状态/动作的中文名与说明，供前端按钮显隐与术语解释（F1）。"""
+    return {
+        "actions": [{"code": code, "label": ACTION_LABELS.get(code, code), "transitions": [{"from": f, "to": t} for f, t in rules[0]], "require_text": rules[1]} for code, rules in OPS_ACTIONS.items()],
+        "statuses": [
+            {"code": "pending_receive", "label": "待接收", "help": "已反馈，等运维接单"},
+            {"code": "received", "label": "已接收", "help": "有人认领，待决定谁处理"},
+            {"code": "assigned", "label": "已派发", "help": "已指派给处理人"},
+            {"code": "processing", "label": "处理中", "help": "处理人正在处理"},
+            {"code": "resolved", "label": "待确认", "help": "处理人提交完成，等接收人确认"},
+            {"code": "closed", "label": "已关闭", "help": "确认通过，闭环结束"},
+        ],
+    }
 
 
 @router.post("/tasks", status_code=201)
@@ -107,10 +150,18 @@ async def create_task(
         status=payload.status,
         content_md=payload.content_md,
         ai_generate=payload.ai_generate,
+        task_type=payload.task_type,
+        reporter_name=payload.reporter_name,
+        reporter_org=payload.reporter_org,
+        reporter_contact=payload.reporter_contact,
+        reporter_user_id=payload.reporter_user_id,
+        receive_by_self=payload.receive_by_self,
+        assignee_id=payload.assignee_id,
+        file_ids=payload.file_ids,
     )
 
     ai_result: dict[str, Any] | None = None
-    if payload.ai_generate:
+    if payload.ai_generate and (row.task_type or "ops") == "project":
         from app.modules.ai import service as ai_service
 
         ai_result = await ai_service.generate_task_draft(
@@ -188,7 +239,14 @@ async def create_task_from_image(
         project_id=payload.project_id,
         collaborator_ids=payload.collaborator_ids,
         due_at=_aware(payload.due_at),
+        task_type=payload.task_type,
+        receive_by_self=payload.receive_by_self,
     )
+    # 反馈人所属 / 联系方式（§4.6）
+    if row.reporter_org is None and payload.reporter_org:
+        row.reporter_org = payload.reporter_org
+    if row.reporter_contact is None and payload.reporter_contact:
+        row.reporter_contact = payload.reporter_contact
     db.commit()
     db.refresh(row)
     out = service.serialize_detail(db, row, current)
@@ -352,6 +410,272 @@ def edit_log_diff(task_id: int, log_id: int, db: Session = Depends(get_db), curr
     return service.log_diff(db, current, task_id, log_id)
 
 
+# ====================================================================== 运维流程动作（docs/18 §6.3）
+# 每个动作固定：校验状态（非法 → 409 INVALID_TRANSITION, {from,to,allowed}）/ 权限（403）/
+# 写 task_progress / 写 task_activity / 发通知 / 写审计 —— 全部在 service.flow 里。
+_FLOW_DEPS = require_perm("task:edit", "task:create", "task:close")
+
+
+@router.post("/tasks/{task_id}/receive")
+def flow_receive(
+    task_id: int,
+    payload: FlowReceiveIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:create", "task:edit")),
+):
+    """接收 / 接收并处理（`pending_receive → received|processing`）。"""
+    out = flow_service.flow_receive(
+        db, current, task_id, receive_and_start=payload.receive_and_start, content=payload.content, file_ids=payload.file_ids, request=request
+    )
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/assign")
+def flow_assign(
+    task_id: int,
+    payload: FlowAssignIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """派发（`received → assigned`）。"""
+    out = flow_service.flow_assign(
+        db, current, task_id, assignee_id=payload.assignee_id, due_at=_aware(payload.due_at), content=payload.content, file_ids=payload.file_ids, request=request
+    )
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/start")
+def flow_start(
+    task_id: int,
+    payload: FlowContentIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """开始处理（`received` 自处理 / `assigned` 处理人开始 → `processing`）。"""
+    out = flow_service.flow_start(db, current, task_id, content=payload.content, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/progress")
+def flow_progress(
+    task_id: int,
+    payload: ProgressIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """补记：不改状态，仅追加一条处理记录（docs/18 §13.3.3）。"""
+    out = flow_service.flow_add_progress(db, current, task_id, content=payload.content, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/submit")
+def flow_submit(
+    task_id: int,
+    payload: FlowSubmitIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """提交完成（`processing → resolved`），**处理说明必填**。"""
+    out = flow_service.flow_submit(db, current, task_id, summary=payload.summary, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/confirm")
+def flow_confirm(
+    task_id: int,
+    payload: FlowContentIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """确认完成（`resolved → closed`）：接收人本人 / 组长 / 管理员（D1）。"""
+    out = flow_service.flow_confirm(db, current, task_id, comment=payload.content, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/reject")
+def flow_reject(
+    task_id: int,
+    payload: FlowRejectIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """打回（`resolved → processing`），**理由必填**，`rejected_count + 1`。"""
+    out = flow_service.flow_reject(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/reopen")
+def flow_reopen(
+    task_id: int,
+    payload: FlowReopenIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(_FLOW_DEPS),
+):
+    """重新打开（`closed → processing`），保留原 `rejected_count`。"""
+    out = flow_service.flow_reopen(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/cancel")
+def flow_cancel(
+    task_id: int,
+    payload: FlowCancelIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:create", "task:edit")),
+):
+    """撤销（`pending_receive → closed`）：**仅创建人**，用于误报。"""
+    out = flow_service.flow_cancel(db, current, task_id, reason=payload.reason, request=request)
+    db.commit()
+    return out
+
+
+@router.get("/tasks/{task_id}/progress")
+def list_progress(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(_FLOW_DEPS)):
+    """处理记录时间线（docs/18 §13.3）。"""
+    service.get_task_or_404(db, task_id, current)
+    return {"items": service.list_progress(db, task_id)}
+
+
+@router.get("/tasks/{task_id}/flow")
+def get_flow(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(_FLOW_DEPS)):
+    """流程图数据（docs/18 §5.4）：判定全部由后端计算。"""
+    row = service.get_task_or_404(db, task_id, current)
+    return service.build_flow(db, row)
+
+
+# ====================================================================== 问题描述（可编辑 + 附件，docs/19 v1.1）
+@router.patch("/tasks/{task_id}/problem")
+def update_problem(
+    task_id: int,
+    payload: ProblemUpdateIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """修改「问题描述」并管理附件（追加 / 移除）。"""
+    data = payload.model_dump(exclude_unset=True)
+    out = service.update_problem(
+        db,
+        current,
+        task_id,
+        content=data.get("content"),
+        file_ids=data.get("file_ids"),
+        files_provided="file_ids" in data,
+        remove_file_ids=data.get("remove_file_ids"),
+        request=request,
+    )
+    db.commit()
+    return out
+
+
+# ====================================================================== 子任务 / 实施步骤（docs/19）
+@router.get("/tasks/{task_id}/subtasks")
+def list_subtasks(task_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_perm("task:edit", "task:create"))):
+    """实施步骤列表 + 完成度。"""
+    service.get_task_or_404(db, task_id, current)
+    return subtask_service.subtask_summary(db, task_id)
+
+
+@router.post("/tasks/{task_id}/subtasks", status_code=201)
+def create_subtask(
+    task_id: int,
+    payload: SubtaskCreateIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """手工新增一个实施步骤（接收人/组长/管理员）。"""
+    out = subtask_service.create_subtask(
+        db,
+        current,
+        task_id,
+        title=payload.title,
+        detail=payload.detail,
+        note=payload.note,
+        file_ids=payload.file_ids,
+        assignee_id=payload.assignee_id,
+        assignee_ids=payload.assignee_ids,
+    )
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/subtasks/ai-split")
+async def ai_split_subtasks(
+    task_id: int,
+    payload: SubtaskSplitIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """AI 把「问题描述」拆成实施步骤并落库（AI 不可用时规则拆分，绝不阻塞）。"""
+    out = await subtask_service.split_into_subtasks(
+        db, current, task_id, replace=payload.replace, assignee_id=payload.assignee_id, assignee_ids=payload.assignee_ids
+    )
+    db.commit()
+    return out
+
+
+@router.patch("/tasks/{task_id}/subtasks/{subtask_id}")
+def update_subtask(
+    task_id: int,
+    subtask_id: int,
+    payload: SubtaskUpdateIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """修改步骤（标题/说明/处理人/状态/排序）。状态可由该步骤处理人自己更新。"""
+    data = payload.model_dump(exclude_unset=True)
+    out = subtask_service.update_subtask(
+        db,
+        current,
+        task_id,
+        subtask_id,
+        title=data.get("title"),
+        detail=data.get("detail"),
+        note=data.get("note"),
+        note_provided="note" in data,
+        file_ids=data.get("file_ids"),
+        files_provided="file_ids" in data,
+        assignee_id=data.get("assignee_id"),
+        assignee_provided="assignee_id" in data,
+        assignee_ids=data.get("assignee_ids"),
+        assignees_provided="assignee_ids" in data,
+        status=data.get("status"),
+        sort=data.get("sort"),
+    )
+    db.commit()
+    return out
+
+
+@router.delete("/tasks/{task_id}/subtasks/{subtask_id}")
+def delete_subtask(
+    task_id: int,
+    subtask_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_perm("task:edit", "task:create")),
+):
+    """删除实施步骤（接收人/组长/管理员）。"""
+    out = subtask_service.delete_subtask(db, current, task_id, subtask_id)
+    db.commit()
+    return out
+
+
 # ====================================================================== 状态
 @router.put("/tasks/{task_id}/status")
 def change_status(
@@ -361,7 +685,7 @@ def change_status(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_perm("task:edit", "task:create", "task:close")),
 ):
-    out = service.change_status(db, current, task_id, payload.status, payload.note, request=request)
+    out = service.change_status(db, current, task_id, payload.status, payload.note, request=request, action=payload.action)
     db.commit()
     return out
 
@@ -591,13 +915,39 @@ def public_share_verify(token: str, payload: ShareVerifyIn, request: Request, re
 
 # ====================================================================== 模板
 @router.get("/task-templates")
-def list_templates(db: Session = Depends(get_db), _: CurrentUser = Depends(get_current_user)):
-    return service.list_templates(db)
+def list_templates(
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(get_current_user),
+    include_disabled: bool = Query(default=False, description="任务模板维护页需要看到停用模板"),
+    task_type: str | None = Query(default=None, description="ops/project"),
+):
+    return service.list_templates(db, include_disabled=include_disabled, task_type=task_type)
 
 
 @router.get("/task-templates/{code}")
 def get_template(code: str, db: Session = Depends(get_db), _: CurrentUser = Depends(get_current_user)):
     return service.get_template(db, code)
+
+
+@router.post("/task-templates", status_code=201)
+def create_template(
+    payload: TemplateCreateIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_admin),
+):
+    """新建自定义模板（docs/18 §15.3）。"""
+    out = service.create_template(
+        db,
+        current,
+        code=payload.code,
+        name=payload.name,
+        task_type=payload.task_type,
+        content_md=payload.content_md,
+        variables_json=payload.variables_json,
+        enabled=payload.enabled,
+    )
+    db.commit()
+    return out
 
 
 @router.put("/task-templates/{code}")
@@ -607,7 +957,32 @@ def update_template(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_admin),
 ):
-    out = service.upsert_template(db, current, code, name=payload.name, content_md=payload.content_md, enabled=payload.enabled)
+    out = service.upsert_template(
+        db,
+        current,
+        code,
+        name=payload.name,
+        content_md=payload.content_md,
+        enabled=payload.enabled,
+        task_type=payload.task_type,
+        variables_json=payload.variables_json,
+    )
+    db.commit()
+    return out
+
+
+@router.post("/task-templates/{code}/reset")
+def reset_template(code: str, db: Session = Depends(get_db), current: CurrentUser = Depends(require_admin)):
+    """恢复默认（内置模板一键还原种子内容）。"""
+    out = service.reset_template(db, current, code)
+    db.commit()
+    return out
+
+
+@router.delete("/task-templates/{code}")
+def delete_template(code: str, db: Session = Depends(get_db), current: CurrentUser = Depends(require_admin)):
+    """删除自定义模板；内置模板 → 409。"""
+    out = service.delete_template(db, current, code)
     db.commit()
     return out
 

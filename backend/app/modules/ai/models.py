@@ -20,6 +20,7 @@ from app.modules.user.pk import PkMixin  # SQLite 兼容自增主键
 BIZ_TASK_GENERATE = "task_generate"
 BIZ_TASK_POLISH = "task_polish"
 BIZ_TASK_SUMMARY = "task_summary"
+BIZ_SUBTASK_SPLIT = "task_subtask_split"
 BIZ_REPORT = "report"
 BIZ_CHAT = "chat"
 

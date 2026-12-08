@@ -300,10 +300,22 @@ WIDGET_TYPES: list[dict[str, Any]] = [
             "fields": [
                 _f("limit", "行数", "number", 8, min_=3, max_=20),
                 _f("only_mine", "仅我的", "switch", True),
-                _f("statuses", "状态", "multi_select", ["open", "in_progress", "pending"], options=[{"label": "待处理", "value": "open"}, {"label": "进行中", "value": "in_progress"}, {"label": "等待中", "value": "pending"}, {"label": "已解决", "value": "resolved"}]),
+                _f(
+                    "statuses",
+                    "状态",
+                    "multi_select",
+                    ["pending_receive", "received", "assigned", "processing"],
+                    options=[
+                        {"label": "待接收", "value": "pending_receive"},
+                        {"label": "已接收", "value": "received"},
+                        {"label": "已派发", "value": "assigned"},
+                        {"label": "处理中", "value": "processing"},
+                        {"label": "待确认", "value": "resolved"},
+                    ],
+                ),
             ]
         },
-        "defaults": {"limit": 8, "only_mine": True, "statuses": ["open", "in_progress", "pending"]},
+        "defaults": {"limit": 8, "only_mine": True, "statuses": ["pending_receive", "received", "assigned", "processing"]},
     },
     {
         "type": "trend.check_quality",

@@ -25,7 +25,8 @@ BASE = "/api/v1"
 
 
 def _create_task(ctx, who="alice", **payload):
-    body = {"title": "华东区订单表更新延迟", "priority": "P1", "template_code": "inspect_handling"}
+    # docs/18 D13：本文件覆盖 Markdown 正文 + 编辑锁链路（专项任务），显式指定 task_type=project
+    body = {"title": "华东区订单表更新延迟", "priority": "P1", "template_code": "inspect_handling", "task_type": "project"}
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
@@ -375,7 +376,8 @@ def test_create_task_from_alert_service_entry(b3):
             is_admin=False, roles=[], permissions={"task:create"}, data_scope="SELF",
         )
 
-        task = create_task_from_alert(db, alert, alice, collaborator_ids=[b3.users["alice"]["id"]])
+        # docs/18 D13：Markdown 正文属于专项任务；ops 任务改结构化字段
+        task = create_task_from_alert(db, alert, alice, collaborator_ids=[b3.users["alice"]["id"]], task_type="project")
         db.commit()
         assert task.source == "alert"
         assert task.owner_id == b3.users["bob"]["id"]  # 预警处理人 → 任务主责人
@@ -430,7 +432,8 @@ def test_task_flow_on_mysql(mysql_db):
     user = CurrentUser(
         id=1, username="u1", display_name="测试员", org_id=None, is_admin=True, roles=["admin"], permissions={"*"}, data_scope="ALL"
     )
-    task = task_service.create_task(db, user, title="MySQL 环境任务", priority="P2")
+    # docs/18：ops 任务不再生成 Markdown 正文（D13），编辑器链路属于专项任务 → 显式建 project 任务
+    task = task_service.create_task(db, user, title="MySQL 环境任务", priority="P2", task_type="project")
     db.commit()
     assert task.task_no.startswith("TSK-")
     assert "## 一、概述" in task.content_md

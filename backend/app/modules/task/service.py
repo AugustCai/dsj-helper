@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Any, Iterable
@@ -42,14 +43,33 @@ from app.modules.task.models import (
     SAVE_TYPE_AUTOSAVE,
     SAVE_TYPE_MANUAL,
     SAVE_TYPE_RESTORE,
+    ACT_ASSIGN,
+    ACT_CANCEL,
+    ACT_CONFIRM,
+    ACT_PROCESS,
+    ACT_RECEIVE,
+    ACT_REJECT,
+    ACT_REOPEN,
+    ACT_START,
+    ACT_SUBMIT,
+    FLOW_ACTIONS,
+    LEGACY_TASK_STATUSES,
+    OPS_STATUSES,
     TASK_CATEGORIES,
+    TASK_STATUS_ASSIGNED,
     TASK_STATUS_CLOSED,
     TASK_STATUS_DRAFT,
     TASK_STATUS_IN_PROGRESS,
     TASK_STATUS_OPEN,
     TASK_STATUS_PENDING,
+    TASK_STATUS_PENDING_RECEIVE,
+    TASK_STATUS_PROCESSING,
+    TASK_STATUS_RECEIVED,
     TASK_STATUS_RESOLVED,
     TASK_STATUSES,
+    TASK_TYPE_OPS,
+    TASK_TYPE_PROJECT,
+    TASK_TYPES,
     Task,
     TaskActivity,
     TaskAlert,
@@ -57,6 +77,7 @@ from app.modules.task.models import (
     TaskEditLock,
     TaskEditLog,
     TaskMember,
+    TaskProgress,
     TaskShare,
     TaskTemplate,
     TaskVersion,
@@ -68,8 +89,9 @@ ERR_LOCK_HELD = "LOCK_HELD"
 ERR_LOCK_LOST = "LOCK_LOST"
 ERR_VERSION_CONFLICT = "VERSION_CONFLICT"
 
-# 状态机（docs/07 §7）：draft→open→in_progress→pending→in_progress→resolved→closed
-TRANSITIONS: dict[str, list[str]] = {
+# ====================================================================== 状态机
+# 专项任务沿用旧 6 态（docs/07 §7）：draft→open→in_progress→pending→in_progress→resolved→closed
+LEGACY_TRANSITIONS: dict[str, list[str]] = {
     TASK_STATUS_DRAFT: [TASK_STATUS_OPEN],
     TASK_STATUS_OPEN: [TASK_STATUS_IN_PROGRESS, TASK_STATUS_PENDING, TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED],
     TASK_STATUS_IN_PROGRESS: [TASK_STATUS_PENDING, TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED],
@@ -77,6 +99,66 @@ TRANSITIONS: dict[str, list[str]] = {
     TASK_STATUS_RESOLVED: [TASK_STATUS_CLOSED, TASK_STATUS_IN_PROGRESS],
     TASK_STATUS_CLOSED: [TASK_STATUS_IN_PROGRESS, TASK_STATUS_RESOLVED],  # 可重新打开（docs/07 §7）
 }
+
+# 兼容别名（历史调用方/测试引用 `service.TRANSITIONS`）
+TRANSITIONS = LEGACY_TRANSITIONS
+
+# 运维任务 7 态（docs/18 §4.4 状态转移表，权威定义）
+# 关键约束（对应差距 G5）：pending_receive / received 不允许直接跳到 resolved 或 closed
+# （唯一例外：创建人对 pending_receive 执行 cancel）。
+OPS_TRANSITIONS: dict[str, list[str]] = {
+    TASK_STATUS_PENDING_RECEIVE: [TASK_STATUS_RECEIVED, TASK_STATUS_PROCESSING, TASK_STATUS_CLOSED],
+    TASK_STATUS_RECEIVED: [TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING],
+    TASK_STATUS_ASSIGNED: [TASK_STATUS_PROCESSING],
+    TASK_STATUS_PROCESSING: [TASK_STATUS_RESOLVED],
+    TASK_STATUS_RESOLVED: [TASK_STATUS_CLOSED, TASK_STATUS_PROCESSING],  # 确认通过 / 打回
+    TASK_STATUS_CLOSED: [TASK_STATUS_PROCESSING],                         # 重新打开
+}
+
+# 动作 → (允许的起状态集合, 目标状态)。`None` 目标表示动作不改变状态（补记、cancel 由专门逻辑处理）。
+# 起状态是元组的元组：(from_status, to_status)
+OPS_ACTIONS: dict[str, tuple[tuple[tuple[str, str], ...], bool]] = {
+    # 动作: ([(from, to), ...], 是否必填说明)
+    ACT_RECEIVE: (((TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_RECEIVED),), False),
+    ACT_ASSIGN: (((TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED),), False),
+    ACT_START: (
+        (
+            (TASK_STATUS_RECEIVED, TASK_STATUS_PROCESSING),   # 接收人自处理
+            (TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING),   # 处理人开始
+        ),
+        False,
+    ),
+    ACT_PROCESS: (((TASK_STATUS_PROCESSING, TASK_STATUS_PROCESSING),), False),  # 纯补记
+    ACT_SUBMIT: (((TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED),), True),      # 必填处理说明
+    ACT_CONFIRM: (((TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED),), False),
+    ACT_REJECT: (((TASK_STATUS_RESOLVED, TASK_STATUS_PROCESSING),), True),      # 必填打回理由
+    ACT_REOPEN: (((TASK_STATUS_CLOSED, TASK_STATUS_PROCESSING),), False),
+    ACT_CANCEL: (((TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_CLOSED),), True),   # 必填撤销理由
+}
+
+# 动作中文名（流程图 / 处理记录展示，遵守 AGENTS.md §4.0 F1：代号必须配中文）
+ACTION_LABELS: dict[str, str] = {
+    ACT_RECEIVE: "接收",
+    ACT_ASSIGN: "派发",
+    ACT_START: "开始处理",
+    ACT_PROCESS: "处理记录",
+    ACT_SUBMIT: "提交完成",
+    ACT_CONFIRM: "确认完成",
+    ACT_REJECT: "打回",
+    ACT_REOPEN: "重新打开",
+    ACT_CANCEL: "撤销",
+}
+
+ERR_INVALID_TRANSITION = "INVALID_TRANSITION"
+
+
+def transitions_for(task_type: str | None) -> dict[str, list[str]]:
+    """按任务类型取状态机：ops → 7 态闭环；其余（project/历史数据）→ 旧 6 态。"""
+    return OPS_TRANSITIONS if (task_type or TASK_TYPE_OPS) == TASK_TYPE_OPS else LEGACY_TRANSITIONS
+
+
+def is_ops_task(row: Task) -> bool:
+    return (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS
 
 STATUS_ACTIVE = [TASK_STATUS_OPEN, TASK_STATUS_IN_PROGRESS, TASK_STATUS_PENDING]
 
@@ -94,18 +176,42 @@ def _audit(db: Session, user: Any, action: str, target_type: str, target_id: Any
         logger.debug("audit record failed: %s", exc)
 
 
-def _notify(db: Session, *, user_ids: Iterable[int], title: str, content: str, biz_type: str = "task", biz_id: int | None = None) -> None:
-    """站内通知（通知模块由 backend-2 提供；未就绪时静默跳过）。"""
-    try:
-        from app.modules.notify.service import notify_inapp
-    except ImportError:
+def _notify(
+    db: Session,
+    *,
+    user_ids: Iterable[int],
+    title: str,
+    content: str,
+    biz_type: str = "task",
+    biz_id: int | None = None,
+    link: str | None = None,
+) -> None:
+    """站内通知（docs/18 §6.2：通知失败只记 warning，绝不回滚业务，也绝不静默吞掉）。
+
+    历史缺陷：这里曾从 `app.modules.notify.service` 导入 `notify_inapp`（该函数不存在，
+    实际导出名是 `send_inapp`），ImportError 被 `except ImportError: return` 吞掉，导致
+    **全部任务通知从未真正发出**。修复后：导入失败/发送失败一律 `logger.warning`。
+    """
+    targets = [int(u) for u in user_ids if u]
+    if not targets:
         return
-    except Exception:  # noqa: BLE001 - 模块导入期异常
+    try:
+        from app.modules.notify.service import send_inapp
+    except Exception as exc:  # noqa: BLE001 - 模块导入期异常
+        logger.warning("任务通知不可用（notify 模块导入失败）：%s", exc)
         return
     try:
-        notify_inapp(db, user_ids=list({u for u in user_ids if u}), title=title, content=content, biz_type=biz_type, biz_id=biz_id)
+        send_inapp(
+            db,
+            user_ids=targets,
+            title=title,
+            content=content,
+            biz_type=biz_type,
+            biz_id=biz_id,
+            link=link,
+        )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("notify failed: %s", exc)
+        logger.warning("任务通知发送失败（task=%s）：%s", biz_id, exc)
 
 
 def user_name_map(db: Session, user_ids: Iterable[int | None]) -> dict[int, str]:
@@ -189,6 +295,8 @@ def can_view(row: Task, db: Session, user: CurrentUser, member_ids: set[int] | N
         ids = {user.id}
     if row.owner_id in ids or row.created_by in ids:
         return True
+    if getattr(row, "received_by", None) in ids or getattr(row, "assignee_id", None) in ids:
+        return True
     if member_ids is None:
         member_ids = set(db.execute(select(TaskMember.user_id).where(TaskMember.task_id == row.id)).scalars().all())
     return bool(member_ids & ids)
@@ -208,8 +316,25 @@ def get_task_or_404(db: Session, task_id: int, user: CurrentUser, *, require_vie
 
 
 # ====================================================================== 序列化
-def serialize_brief(db: Session, row: Task, *, name_map: dict[int, str] | None = None, members: dict[int, list[dict]] | None = None) -> dict[str, Any]:
-    names = name_map if name_map is not None else user_name_map(db, [row.owner_id, row.created_by])
+def serialize_brief(
+    db: Session,
+    row: Task,
+    *,
+    name_map: dict[int, str] | None = None,
+    members: dict[int, list[dict]] | None = None,
+    progress_stats: dict[int, dict[str, Any]] | None = None,
+    last_progress: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    # 注意要把 **接收人 / 处理人** 也算进名字映射：详情页「责任人」「实施人」靠它显示，
+    # 漏了会出现"派发后实施人显示为空"（只解析 owner_id/created_by 是不够的）
+    names = (
+        name_map
+        if name_map is not None
+        else user_name_map(
+            db,
+            [row.owner_id, row.created_by, getattr(row, "received_by", None), getattr(row, "assignee_id", None)],
+        )
+    )
     if members is not None:
         member_list = members.get(row.id, [])
     else:
@@ -225,10 +350,22 @@ def serialize_brief(db: Session, row: Task, *, name_map: dict[int, str] | None =
         "resource_id": row.resource_id,
         "project_id": row.project_id,
         "source": row.source,
+        "task_type": getattr(row, "task_type", None) or TASK_TYPE_OPS,
         "owner_id": row.owner_id,
         "owner_name": names.get(row.owner_id) if names else None,
         "created_by": row.created_by,
         "created_by_name": names.get(row.created_by) if names else None,
+        "reporter": _reporter_dict(row),
+        "received_by": getattr(row, "received_by", None),
+        "received_by_name": (names or {}).get(getattr(row, "received_by", None)),
+        "assignee_id": getattr(row, "assignee_id", None),
+        "assignee_name": (names or {}).get(getattr(row, "assignee_id", None)),
+        "rejected_count": int(getattr(row, "rejected_count", 0) or 0),
+        # 总体进度（docs/19 v1.1）：列表页由 list_tasks 批量传入子任务完成度
+        # ⚠️ 字段名必须是 progress_info：`progress` 已是「处理记录时间线」的既有字段
+        "progress_info": compute_progress(row, (progress_stats or {}).get(row.id)),
+        # 最近进展（v1.4）：列表列 + 悬停详情
+        "last_progress": (last_progress or {}).get(row.id),
         "members": member_list,
         "due_at": as_iso(row.due_at),
         "resolved_at": as_iso(row.resolved_at),
@@ -267,10 +404,27 @@ def _resource_names(db: Session, ids: Iterable[int | None]) -> dict[int, str]:
     return {r[0]: (r[3] or f"{r[1] + '.' if r[1] else ''}{r[2]}") for r in rows}
 
 
+def _reporter_dict(row: Task) -> dict[str, Any]:
+    """反馈人结构化对象（docs/18 §4.6）：三方人员无 reporter_user_id，仍可完整使用。"""
+    return {
+        "name": getattr(row, "reporter_name", "") or "",
+        "org": getattr(row, "reporter_org", None),
+        "contact": getattr(row, "reporter_contact", None),
+        "user_id": getattr(row, "reporter_user_id", None),
+        "is_internal": bool(getattr(row, "reporter_user_id", None)),
+    }
+
+
 def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) -> dict[str, Any]:
     base = serialize_brief(db, row)
     base.update(
         {
+            "submitted_at": as_iso(getattr(row, "submitted_at", None)),
+            "confirmed_by": getattr(row, "confirmed_by", None),
+            "confirmed_at": as_iso(getattr(row, "confirmed_at", None)),
+            "assigned_at": as_iso(getattr(row, "assigned_at", None)),
+            "received_at": as_iso(getattr(row, "received_at", None)),
+            "reminder_sent_at": as_iso(getattr(row, "reminder_sent_at", None)),
             "content_md": row.content_md or "",
             "content_version": row.content_version,
             "ai_model": row.ai_model,
@@ -288,8 +442,14 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
                 ).scalar()
                 or 0
             ),
+            "flow": build_flow(db, row),
+            "progress": list_progress(db, row.id),
+            "screenshots": _task_screenshots(db, row),
+            "subtasks": _subtask_summary(db, row),
         }
     )
+    # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
+    base["progress_info"] = compute_progress(row, (base.get("subtasks") or {}).get("stats"))
     return base
 
 
@@ -320,6 +480,525 @@ def _task_alerts(db: Session, task_id: int) -> list[dict[str, Any]]:
     ]
 
 
+# ====================================================================== 处理记录与流程图（docs/18 §5 / §13.3）
+def list_progress(db: Session, task_id: int) -> list[dict[str, Any]]:
+    """节点处理记录时间线（按时间正序）。"""
+    try:
+        rows = (
+            db.execute(
+                select(TaskProgress).where(TaskProgress.task_id == task_id).order_by(TaskProgress.created_at.asc(), TaskProgress.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - 表不存在时退化为空
+        return []
+    names = user_name_map(db, [r.actor_id for r in rows])
+    return [
+        {
+            "id": r.id,
+            "action": r.action,
+            "action_label": ACTION_LABELS.get(r.action, r.action),
+            "actor_id": r.actor_id,
+            "actor_name": names.get(r.actor_id) or f"#{r.actor_id}",
+            "from_status": r.from_status,
+            "to_status": r.to_status,
+            "content": r.content,
+            "file_ids": r.file_ids or [],
+            "rejected_from": r.rejected_from,
+            "created_at": as_iso(r.created_at),
+        }
+        for r in rows
+    ]
+
+
+def _first_progress(progress: list[dict[str, Any]], action: str) -> dict[str, Any] | None:
+    for item in progress:
+        if item.get("action") == action:
+            return item
+    return None
+
+
+def _last_progress(progress: list[dict[str, Any]], action: str) -> dict[str, Any] | None:
+    found = None
+    for item in progress:
+        if item.get("action") == action:
+            found = item
+    return found
+
+
+def _seconds_between(start_iso: str | None, end_iso: str | None) -> int | None:
+    if not start_iso:
+        return None
+    if end_iso is None:
+        return None
+    from datetime import datetime as _dt
+
+    def _parse(v: str) -> datetime | None:
+        try:
+            return _dt.fromisoformat(str(v).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+
+    a, b = _parse(start_iso), _parse(end_iso)
+    if a is None or b is None:
+        return None
+    return max(int((b - a).total_seconds()), 0)
+
+
+def build_flow(db: Session, row: Task) -> dict[str, Any]:
+    """流程图数据（docs/18 §5.4）：**所有判定由后端算好，前端只渲染**。
+
+    6 帧：提出 / 接收 / 派发 / 处理 / 确认 / 关闭；「谁创建谁负责」时 ①与② 合并为同一帧（§5.2.1）。
+    """
+    from app.core.timeutil import to_local
+
+    now = now_utc()
+    progress = list_progress(db, row.id)
+    names = user_name_map(db, [row.received_by, row.assignee_id, row.confirmed_by, row.created_by])
+    status = row.status
+    is_ops = (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS
+
+    def _step(key: str, label: str, state: str, **extra: Any) -> dict[str, Any]:
+        base = {
+            "key": key,
+            "label": label,
+            "state": state,  # done / current / pending / skipped
+            "actor_id": None,
+            "actor_name": None,
+            "actor_org": None,
+            "at": None,
+            "duration_seconds": None,
+            "skipped": False,
+            "timeout": False,
+            "detail": {},
+            "records": [],
+        }
+        base.update(extra)
+        return base
+
+    # ---- ① 提出（反馈人不一定是系统用户，取结构化 reporter）
+    reporter_name = (getattr(row, "reporter_name", "") or "").strip() or (names.get(row.created_by) if row.created_by else None)
+    submit_step = _step(
+        "submit",
+        "提出",
+        "done",
+        actor_name=reporter_name or "未记录",
+        actor_org=getattr(row, "reporter_org", None),
+        at=as_iso(row.created_at),
+        detail={"source": row.source, "created_by": row.created_by, "created_by_name": names.get(row.created_by)},
+    )
+
+    # ---- ② 接收
+    merged = bool(row.received_by) and row.created_by is not None and int(row.received_by or 0) == int(row.created_by)
+    receive_done = status not in (TASK_STATUS_PENDING_RECEIVE,) if is_ops else True
+    receive_step = _step(
+        "receive",
+        "接收",
+        "done" if receive_done else "current",
+        actor_id=row.received_by,
+        actor_name=names.get(row.received_by) if row.received_by else None,
+        at=as_iso(getattr(row, "received_at", None)),
+        duration_seconds=_seconds_between(as_iso(row.created_at), as_iso(getattr(row, "received_at", None))),
+    )
+    if merged:
+        # 合并帧：标题「提出·接收」，信息不丢失（records 分别列出）
+        submit_step["label"] = "提出·接收"
+        submit_step["detail"]["merged_with"] = "receive"
+        submit_step["records"] = [
+            {"key": "submit", "label": "提出", "actor_name": reporter_name or "未记录", "actor_org": getattr(row, "reporter_org", None), "at": as_iso(row.created_at), "detail": {"source": row.source}},
+            {"key": "receive", "label": "接收", "actor_name": names.get(row.received_by) or f"#{row.received_by}", "at": as_iso(getattr(row, "received_at", None)), "detail": {}},
+        ]
+        receive_step["skipped"] = True
+        receive_step["detail"]["merged_into"] = "submit"
+
+    # ---- ③ 派发（接收人自处理时跳过，用虚线「自处理」）
+    recv_by, assignee = row.received_by, row.assignee_id
+    assigned_at = getattr(row, "assigned_at", None)
+    self_processing = bool(recv_by) and bool(assignee) and int(recv_by) == int(assignee)
+    assign_done = status in (TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED)
+    assign_step = _step(
+        "assign",
+        "派发",
+        "done" if assign_done else ("pending" if status in (TASK_STATUS_RECEIVED, TASK_STATUS_PENDING_RECEIVE) else "pending"),
+        actor_id=recv_by,
+        actor_name=names.get(recv_by) if recv_by else None,
+        target_id=assignee,
+        target_name=names.get(assignee) if assignee else None,
+        at=as_iso(assigned_at),
+        duration_seconds=_seconds_between(as_iso(getattr(row, "received_at", None)), as_iso(assigned_at)),
+        detail={"self": self_processing},
+    )
+    if self_processing:
+        assign_step["label"] = "自处理"
+        assign_step["skipped"] = True
+        assign_step["detail"]["self"] = True
+
+    # ---- ④ 处理
+    start_rec = _first_progress(progress, ACT_START)
+    current_step_key = {
+        TASK_STATUS_PENDING_RECEIVE: "receive",
+        TASK_STATUS_RECEIVED: "assign",
+        TASK_STATUS_ASSIGNED: "process",
+        TASK_STATUS_PROCESSING: "process",
+        TASK_STATUS_RESOLVED: "confirm",
+        TASK_STATUS_CLOSED: "close",
+    }.get(status, "process")
+    if status == TASK_STATUS_PROCESSING:
+        process_state = "current"
+    elif status in (TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED):
+        process_state = "done"
+    else:
+        process_state = "pending"
+    overdue = bool(row.due_at) and status not in (TASK_STATUS_CLOSED,) and row.due_at < now
+    proc_step = _step(
+        "process",
+        "处理",
+        process_state,
+        actor_id=assignee,
+        actor_name=names.get(assignee) if assignee else None,
+        at=(start_rec or {}).get("created_at") or as_iso(assigned_at),
+        rejected_count=int(getattr(row, "rejected_count", 0) or 0),
+        timeout=overdue,
+        skipped=status == TASK_STATUS_PENDING_RECEIVE,
+        detail={"records": [p for p in progress if p["action"] in (ACT_START, ACT_PROCESS, ACT_REJECT)], "due_at": as_iso(row.due_at)},
+    )
+    if status == TASK_STATUS_PROCESSING:
+        anchor_at = (start_rec or {}).get("created_at") or as_iso(assigned_at) or as_iso(getattr(row, "received_at", None))
+        proc_step["duration_seconds"] = _seconds_between(anchor_at, as_iso(now))
+
+    # ---- ⑤ 确认（含 7 天兜底提醒标记，§5.2）
+    submit_rec = _last_progress(progress, ACT_SUBMIT)
+    confirm_state = "done" if status == TASK_STATUS_CLOSED else ("current" if status == TASK_STATUS_RESOLVED else "pending")
+    remind_days = _confirm_reminder_days(db)
+    waited = _seconds_between(as_iso(getattr(row, "submitted_at", None)), as_iso(getattr(row, "confirmed_at", None)))
+    if status == TASK_STATUS_RESOLVED:
+        waited = _seconds_between(as_iso(getattr(row, "submitted_at", None)), as_iso(now))
+    overlooked = bool(status == TASK_STATUS_RESOLVED and row.submitted_at and (now - row.submitted_at) >= timedelta(days=remind_days))
+    confirm_step = _step(
+        "confirm",
+        "确认",
+        confirm_state,
+        actor_id=getattr(row, "confirmed_by", None),
+        actor_name=names.get(getattr(row, "confirmed_by", None)) if getattr(row, "confirmed_by", None) else None,
+        at=as_iso(getattr(row, "submitted_at", None)),
+        duration_seconds=waited,
+        detail={
+            "reminded": bool(getattr(row, "reminder_sent_at", None)),
+            "overdue_reminder": overlooked,
+            "remind_days": remind_days,
+            "submit_record": submit_rec,
+        },
+    )
+
+    # ---- ⑥ 关闭
+    close_step = _step(
+        "close",
+        "关闭",
+        "done" if status == TASK_STATUS_CLOSED else "pending",
+        at=as_iso(row.closed_at),
+        duration_seconds=_seconds_between(as_iso(row.created_at), as_iso(row.closed_at)),
+    )
+
+    steps = [submit_step, receive_step, assign_step, proc_step, confirm_step, close_step]
+    # 合并帧时前端按 records 渲染，隐藏被合并帧（保持 6 帧结构稳定，便于定位 index）
+    current_index = next((i for i, st in enumerate(steps) if st["key"] == current_step_key), 0)
+    total = None
+    if status == TASK_STATUS_CLOSED:
+        total = _seconds_between(as_iso(row.created_at), as_iso(row.closed_at))
+    elif status in (TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED):
+        total = _seconds_between(as_iso(row.created_at), as_iso(now))
+    return {
+        "current_step": current_index,
+        "current_step_key": current_step_key,
+        "merged_receive": merged,
+        "steps": steps,
+        "total_duration_seconds": total,
+        "local_now": to_local(now).isoformat(),
+    }
+
+
+def _confirm_reminder_days(db: Session) -> int:
+    """兜底提醒阈值（docs/18 §4.8.3）：`system_config: task.confirm_reminder_days`，默认 7。"""
+    try:
+        from app.modules.audit.router import get_config
+
+        raw = get_config(db, "task.confirm_reminder_days")
+    except Exception:  # noqa: BLE001
+        raw = None
+    try:
+        days = int(raw) if raw not in (None, "") else 7
+    except (TypeError, ValueError):
+        days = 7
+    return max(days, 1)
+
+
+# ====================================================================== 总体进度（docs/19 v1.1）
+# 进度口径（**后端唯一真相**，前端只渲染）：
+#   提出 = 0%            任务刚创建（pending_receive，还没人接）
+#   接收 = 10%           已接收（received）
+#   派发 = 20%           已派发（assigned）
+#   处理中 = 40% 起       processing：按子任务完成度在 **40% → 80%** 之间线性插值
+#                        40 + (完成率 × 40)，完成率 = done/total；无子任务固定 40%
+#                        —— 拆了子任务后每完成一个都上涨，且拆分瞬间**不会倒退**
+#   待确认 = 90%         resolved（处理人已提交，等接收人确认）
+#   关闭 = 100%          closed
+PROGRESS_BASE = {
+    "pending_receive": 0,
+    "received": 10,
+    "assigned": 20,
+    "processing": 40,
+    "resolved": 90,
+    "closed": 100,
+}
+# 处理中阶段的浮动区间：40%（0% 子任务）→ 80%（100% 子任务）
+PROGRESS_PROCESSING_SPAN = 40
+
+
+def compute_progress(row: Task, subtask_stats: dict[str, Any] | None = None) -> dict[str, Any]:
+    """计算任务总体进度（0~100）与当前阶段名。
+
+    - `closed` → 100；`resolved` → 90；
+    - `processing` → 40 + 子任务完成率 × 40（无子任务时固定 40）；
+    - 其余按 `PROGRESS_BASE` 取值（提出 0 / 接收 10 / 派发 20）。
+    """
+    status = (getattr(row, "status", "") or "").strip()
+    stats = subtask_stats or {}
+    total = int(stats.get("total") or 0)
+    done = int(stats.get("done") or 0)
+
+    if status == TASK_STATUS_CLOSED:
+        percent, stage = 100, "已关闭"
+    elif status == TASK_STATUS_RESOLVED:
+        percent, stage = 90, "待确认"
+    elif status == TASK_STATUS_PROCESSING:
+        if total > 0:
+            ratio = min(done / total, 1.0)
+            # 用 Decimal 做四舍五入（内置 round 是银行家舍入，42.5 会变 42，不符合直觉）
+            from decimal import ROUND_HALF_UP, Decimal
+
+            raw = Decimal(str(PROGRESS_BASE["processing"] + ratio * PROGRESS_PROCESSING_SPAN))
+            percent = int(raw.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            stage = "处理中"
+        else:
+            percent, stage = PROGRESS_BASE["processing"], "处理中"
+        # 保护：处理中不越过待确认的 90
+        percent = min(percent, 89)
+    elif status == TASK_STATUS_ASSIGNED:
+        percent, stage = PROGRESS_BASE["assigned"], "已派发"
+    elif status == TASK_STATUS_RECEIVED:
+        percent, stage = PROGRESS_BASE["received"], "已接收"
+    else:  # pending_receive / 其它
+        percent, stage = PROGRESS_BASE["pending_receive"], "待接收"
+
+    return {
+        "percent": percent,
+        "stage": stage,
+        "subtask_total": total,
+        "subtask_done": done,
+    }
+
+
+def _last_progress_map(db: Session, task_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """批量取每个任务的**最后一条处理记录**（列表「最近进展」列用，docs/19 v1.4）。
+
+    用 `id IN (...) ORDER BY id DESC` 一次查完再按 task 分组，避免 N+1。
+    """
+    if not task_ids:
+        return {}
+    try:
+        rows = (
+            db.execute(
+                select(TaskProgress)
+                .where(TaskProgress.task_id.in_(task_ids))
+                .order_by(TaskProgress.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - 表缺失时退化为空
+        return {}
+    out: dict[int, TaskProgress] = {}
+    for r in rows:  # 已按 id 倒序，第一次见到的就是最新
+        out.setdefault(int(r.task_id), r)
+    names = user_name_map(db, [r.actor_id for r in out.values()])
+    return {
+        tid: {
+            "id": r.id,
+            "action": r.action,
+            "action_label": ACTION_LABELS.get(r.action, r.action),
+            "actor_id": r.actor_id,
+            "actor_name": names.get(r.actor_id) or f"#{r.actor_id}",
+            "content": r.content,
+            "created_at": as_iso(r.created_at),
+        }
+        for tid, r in out.items()
+    }
+
+
+def _subtask_stats_map(db: Session, task_ids: list[int]) -> dict[int, dict[str, int]]:
+    """批量取一组任务的子任务完成度，避免列表页 N+1 查询。"""
+    if not task_ids:
+        return {}
+    try:
+        from app.modules.task import subtasks as subtask_service
+        from app.modules.task.models import TaskSubtask
+
+        rows = db.execute(select(TaskSubtask.task_id, TaskSubtask.status).where(TaskSubtask.task_id.in_(task_ids))).all()
+    except Exception:  # noqa: BLE001 - 表未迁移等情况退化为无子任务
+        return {}
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for task_id, status in rows:
+        grouped.setdefault(int(task_id), []).append({"status": status})
+    return {tid: subtask_service.subtask_stats(items) for tid, items in grouped.items()}
+
+
+def _progress_of(db: Session, row: Task) -> dict[str, Any]:
+    """单个任务的进度（详情页用；列表页请用 `_subtask_stats_map` 批量算）。"""
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
+        return {"percent": 0, "stage": "", "subtask_total": 0, "subtask_done": 0}
+    stats = _subtask_stats_map(db, [row.id]).get(row.id) or {}
+    return compute_progress(row, stats)
+
+
+def _subtask_summary(db: Session, row: Task) -> dict[str, Any]:
+    """实施步骤（docs/19）：详情页直接消费，失败不影响详情返回。"""
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
+        return {"items": [], "stats": {"total": 0, "done": 0, "doing": 0, "todo": 0, "percent": 0}}
+    try:
+        from app.modules.task import subtasks as subtask_service
+
+        return subtask_service.subtask_summary(db, row.id)
+    except Exception as exc:  # noqa: BLE001 - 表未迁移等情况下退化为空
+        logger.debug("subtask summary failed: %s", exc)
+        return {"items": [], "stats": {"total": 0, "done": 0, "doing": 0, "todo": 0, "percent": 0}}
+
+
+def _task_screenshots(db: Session, row: Task) -> list[dict[str, Any]]:
+    """问题截图（建单时上传，docs/18 §13.2）：取任务关联的 file_object（非处理记录内截图）。"""
+    try:
+        from app.modules.file.models import FileObject
+    except ImportError:  # pragma: no cover
+        return []
+    try:
+        rows = (
+            db.execute(
+                select(FileObject)
+                .where(FileObject.biz_type == "task", FileObject.biz_id == row.id)
+                .order_by(FileObject.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for f in rows:
+        out.append(
+            {
+                "id": f.id,
+                "name": getattr(f, "filename", None),
+                "size": getattr(f, "size", None),
+                "url": f"/api/v1/files/{f.id}",
+                "created_at": as_iso(getattr(f, "created_at", None)),
+            }
+        )
+    return out
+
+
+# ====================================================================== 问题描述（可编辑 + 附件）
+MAX_PROBLEM_LEN = 20000
+
+
+def update_problem(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    content: str | None = None,
+    file_ids: list[int] | None = None,
+    files_provided: bool = False,
+    remove_file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """修改运维任务的「问题描述」（`task.content_md`）+ 管理附件。
+
+    权限：**接收人 / 组长 / 管理员**（与确认完成同口径）；未被接收时创建人可改。
+    每次修改都写一条 `task_progress`（action=process），保证可追溯。
+    """
+    from app.modules.task import flow as flow_service
+
+    row = get_task_or_404(db, task_id, user)
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
+        raise conflict("NOT_OPS_TASK", "专项任务的问题描述请在正文编辑器中修改", {"task_type": row.task_type})
+
+    if not (user.is_admin or (row.received_by and int(row.received_by) == user.id) or (
+        row.received_by is None and row.created_by and int(row.created_by) == user.id
+    ) or flow_service._can_manage(db, user, row)):
+        raise forbidden("仅接收人、组长或管理员可修改问题描述")
+
+    changed: list[str] = []
+    old_text = row.content_md or ""
+
+    if content is not None:
+        text = (content or "").strip()
+        if len(text) > MAX_PROBLEM_LEN:
+            raise validation_error(f"问题描述不能超过 {MAX_PROBLEM_LEN} 字")
+        if text != old_text.strip():
+            row.content_md = text
+            changed.append("内容")
+
+    # 附件：追加 / 删除
+    if remove_file_ids:
+        _detach_files(db, row.id, remove_file_ids)
+        changed.append(f"删除附件 {len(remove_file_ids)} 个")
+    if files_provided and file_ids:
+        attached = _assert_files_attachable(db, file_ids)
+        for fid in attached:
+            _attach_file_to_task(db, fid, row.id, user.id)
+        changed.append(f"新增附件 {len(attached)} 个")
+
+    if changed:
+        now = now_utc()
+        row.updated_at = now
+        db.add(
+            TaskProgress(
+                task_id=row.id,
+                actor_id=user.id,
+                action=ACT_PROCESS,
+                from_status=row.status,
+                to_status=row.status,
+                content=f"【问题描述】{user.display_name} 修改了问题描述（{'、'.join(changed)}）",
+                created_at=now,
+            )
+        )
+        add_activity(db, row.id, user.id, "update", {"fields": ["problem"]})
+        _audit(db, user, "task.problem_update", "task", row.id, after={"changed": changed}, ip=_client_ip_ipinfo(request))
+    db.flush()
+    return {
+        "id": row.id,
+        "content_md": row.content_md or "",
+        "screenshots": _task_screenshots(db, row),
+        "progress_info": _progress_of(db, row),
+    }
+
+
+def _detach_files(db: Session, task_id: int, file_ids: list[int]) -> None:
+    """把附件从任务上摘掉（不删文件本体，避免影响其它引用）。"""
+    try:
+        from app.modules.file.models import FileObject
+    except ImportError:  # pragma: no cover
+        return
+    ids = [int(f) for f in file_ids if f]
+    if not ids:
+        return
+    rows = db.execute(select(FileObject).where(FileObject.id.in_(ids), FileObject.biz_type == "task", FileObject.biz_id == task_id)).scalars().all()
+    for f in rows:
+        f.biz_type = None
+        f.biz_id = None
+    db.flush()
+
+
 # ====================================================================== 列表 / 创建
 def list_tasks(
     db: Session,
@@ -335,11 +1014,39 @@ def list_tasks(
     resource_id: int | None = None,
     keyword: str | None = None,
     category: str | None = None,
+    task_type: str | None = None,
+    reporter_org: str | None = None,
+    reporter_name: str | None = None,
+    assignee_id: int | None = None,
+    received_by: int | None = None,
+    my_role: str | None = None,
 ) -> dict[str, Any]:
     stmt = select(Task)
     clause = scope_clause(db, user)
     if clause is not None:
         stmt = stmt.where(clause)
+
+    if task_type and task_type.strip() not in ("", "all"):
+        stmt = stmt.where(Task.task_type == task_type.strip())
+    if reporter_org:
+        stmt = stmt.where(Task.reporter_org.like(f"%{reporter_org.strip()}%"))
+    if reporter_name:
+        stmt = stmt.where(Task.reporter_name.like(f"%{reporter_name.strip()}%"))
+    if assignee_id:
+        stmt = stmt.where(Task.assignee_id == int(assignee_id))
+    if received_by:
+        stmt = stmt.where(Task.received_by == int(received_by))
+    if my_role:
+        # docs/18 §6.4：按「我在任务里的角色」筛选
+        role = my_role.strip()
+        if role == "receiver":
+            stmt = stmt.where(Task.received_by == user.id)
+        elif role == "assignee":
+            stmt = stmt.where(Task.assignee_id == user.id)
+        elif role == "creator":
+            stmt = stmt.where(Task.created_by == user.id)
+        elif role == "reporter":
+            stmt = stmt.where(Task.reporter_user_id == user.id)
 
     statuses = [s.strip() for s in (status or "").split(",") if s.strip()]
     if statuses:
@@ -371,7 +1078,12 @@ def list_tasks(
 
     names = user_name_map(db, [r.owner_id for r in rows] + [r.created_by for r in rows])
     members = _member_list(db, [r.id for r in rows])
-    items = [serialize_brief(db, r, name_map=names, members=members) for r in rows]
+    progress_stats = _subtask_stats_map(db, [r.id for r in rows])
+    last_progress = _last_progress_map(db, [r.id for r in rows])
+    items = [
+        serialize_brief(db, r, name_map=names, members=members, progress_stats=progress_stats, last_progress=last_progress)
+        for r in rows
+    ]
     return make_page(items, total, params)
 
 
@@ -391,14 +1103,50 @@ def create_task(
     source: str = "manual",
     from_alert_id: int | None = None,
     description: str | None = None,
-    status: str = TASK_STATUS_OPEN,
+    status: str | None = None,
     content_md: str | None = None,
     ai_generate: bool = False,
+    # ---------------- docs/18 流程改造入参
+    task_type: str = TASK_TYPE_OPS,
+    reporter_name: str = "",
+    reporter_org: str | None = None,
+    reporter_contact: str | None = None,
+    reporter_user_id: int | None = None,
+    receive_by_self: bool = True,
+    assignee_id: int | None = None,
+    file_ids: list[int] | None = None,
 ) -> Task:
+    """建任务（docs/18 §4.2 / §6.5）。
+
+    「谁创建谁负责」（D5）：
+    - `receive_by_self=True`（默认）→ 创建人即接收人，初始 `received`；
+      若同时 `assignee_id` 指定：自己 → 直接 `processing`；他人 → 直接 `assigned`；
+    - `receive_by_self=False` → `pending_receive`（代录待认领，仅 ops）。
+
+    `task_type=project` 仍走旧逻辑（status 默认 open）。
+    """
     priority = priority if priority in PRIORITIES else "P3"
     category = category if category in TASK_CATEGORIES else "incident"
+    task_type = task_type if task_type in TASK_TYPES else TASK_TYPE_OPS
+    # 兼容旧调用方 / 专项任务：显式传了旧 6 态之一时按 project 处理（docs/18 §6.3「对 task_type=project 仍走旧逻辑」）
+    if status in LEGACY_TASK_STATUSES:
+        task_type = TASK_TYPE_PROJECT
+    is_ops = task_type == TASK_TYPE_OPS
+    if status is None:
+        status = TASK_STATUS_PENDING_RECEIVE if (is_ops and not receive_by_self) else (
+            TASK_STATUS_RECEIVED if is_ops else TASK_STATUS_OPEN
+        )
     if status not in TASK_STATUSES:
         raise validation_error(f"非法状态：{status}")
+    # D10：运维任务截止时间必填（默认当日 23:59，由 router 兜底，这里再校验一次）
+    if is_ops and due_at is None:
+        due_at = default_due_at()
+    # 反馈人：手工建 ops 任务必填（docs/18 §4.6.1）；预警转任务 / 图片识别可留空待人工补全，
+    # 不在此拦截（它们由调用方从预警负责人、识别结果填充）。
+    if is_ops and source == "manual" and not (reporter_name or "").strip():
+        raise validation_error("反馈人不能为空（三方人员可直接输入姓名）")
+    if assignee_id and int(assignee_id) != int(user.id):
+        _ensure_user(db, int(assignee_id))
     title = (title or "").strip()
     if not title:
         if from_alert_id:
@@ -421,11 +1169,17 @@ def create_task(
         resource_id=resource_id,
         project_id=project_id,
         source=source if source in ("manual", "alert", "ai") else "manual",
-        owner_id=owner_id or user.id,
+        owner_id=owner_id or assignee_id or user.id,
         due_at=due_at,
         created_by=user.id,
         content_md=content_md or "",
         content_version=0,
+        task_type=task_type,
+        reporter_name=(reporter_name or "").strip()[:64],
+        reporter_org=(reporter_org or "").strip() or None,
+        reporter_contact=(reporter_contact or "").strip() or None,
+        reporter_user_id=reporter_user_id,
+        rejected_count=0,
     )
     db.add(row)
     db.flush()
@@ -441,11 +1195,49 @@ def create_task(
         db.flush()
         _mark_alert_tasked(db, from_alert_id, row.id)
 
-    # 初稿：模板渲染（无 AI），AI 生成在调用方异步补全
-    if not row.content_md:
+    # 运维任务（D13）：不再生成 Markdown 正文，问题描述落到结构化字段 + 首条处理记录
+    problem = (description or "").strip()
+    if is_ops:
+        now = now_utc()
+        row.due_at = due_at or default_due_at()
+        if receive_by_self:
+            row.received_by = user.id
+            row.received_at = now
+            if assignee_id:
+                row.assignee_id = int(assignee_id)
+                row.assigned_at = now
+                row.status = TASK_STATUS_PROCESSING if int(assignee_id) == int(user.id) else TASK_STATUS_ASSIGNED
+            else:
+                row.status = TASK_STATUS_RECEIVED
+        else:
+            row.status = TASK_STATUS_PENDING_RECEIVE
+        if problem:
+            row.content_md = problem  # 兼容只读旧字段：问题描述即纯文本，不渲染 Markdown 模板
+        if assignee_id and int(assignee_id) != int(user.id):
+            _insert_members(db, row.id, [int(assignee_id)], role=MEMBER_ROLE_COLLABORATOR)
+        # 问题截图（建单上传，独立于处理记录，§13.2）
+        for fid in _assert_files_attachable(db, file_ids):
+            _attach_file_to_task(db, fid, row.id, user.id)
+    elif not row.content_md:
+        # 专项任务：模板渲染（无 AI），AI 生成在调用方异步补全
         row.content_md = _render_initial(db, row, template, description)
     db.flush()
 
+    if is_ops and problem:
+        # 首条处理记录 = 问题描述（docs/18 §13.3.1）；直接建行，不依赖 flow 模块（避免循环导入）
+        db.add(
+            TaskProgress(
+                task_id=row.id,
+                actor_id=user.id,
+                action=ACT_PROCESS,
+                from_status=row.status,
+                to_status=row.status,
+                content=problem,
+                file_ids=[int(f) for f in (file_ids or []) if f][:5] or None,
+                created_at=now_utc(),
+            )
+        )
+        db.flush()
     add_activity(db, row.id, user.id, ACT_CREATE, {"title": row.title, "status": row.status, "source": row.source})
     if from_alert_id:
         add_activity(db, row.id, user.id, "link_alert", {"alert_id": from_alert_id})
@@ -458,15 +1250,109 @@ def create_task(
         after={"task_no": row.task_no, "title": row.title, "status": row.status, "priority": row.priority},
     )
     db.flush()
-    if row.owner_id != user.id or collaborator_ids:
+    notify_ids = {row.owner_id, *(collaborator_ids or [])}
+    if row.assignee_id and int(row.assignee_id) != int(user.id):
+        notify_ids.add(int(row.assignee_id))
         _notify(
             db,
-            user_ids=[row.owner_id, *(collaborator_ids or [])],
-            title=f"新任务：{row.title}",
-            content=f"{user.display_name} 创建了任务 {row.task_no}，请及时跟进。",
+            user_ids=[int(row.assignee_id)],
+            title=f"新任务派发给你：{row.task_no}",
+            content=f"{user.display_name} 创建任务「{row.title}」并指派给你处理。",
             biz_id=row.id,
+            link=f"/task/{row.id}",
+        )
+    if row.status == TASK_STATUS_PENDING_RECEIVE:
+        # 代录待认领：通知组长/管理员有单待接收
+        for uid in _pending_receive_recipients(db, user):
+            notify_ids.add(uid)
+    if notify_ids - {user.id}:
+        _notify(
+            db,
+            user_ids=[u for u in notify_ids if u],
+            title=f"新任务：{row.title}",
+            content=f"{user.display_name} 创建了任务 {row.task_no}（{ACTION_LABELS.get(ACT_RECEIVE)}待办），请及时跟进。"
+            if row.status == TASK_STATUS_PENDING_RECEIVE
+            else f"{user.display_name} 创建了任务 {row.task_no}，请及时跟进。",
+            biz_id=row.id,
+            link=f"/task/{row.id}",
         )
     return row
+
+
+def _assert_files_attachable(db: Session, file_ids: list[int] | None) -> list[int]:
+    """截图最多 5 张；校验 file 存在（file 模块缺失时放行，不阻断业务）。"""
+    ids = [int(f) for f in (file_ids or []) if f]
+    if not ids:
+        return []
+    if len(ids) > 5:
+        raise validation_error("单条处理记录最多上传 5 张截图")
+    try:
+        from app.modules.file.models import FileObject
+    except ImportError:  # pragma: no cover
+        return ids
+    try:
+        found = set(db.execute(select(FileObject.id).where(FileObject.id.in_(ids))).scalars().all())
+    except Exception:  # noqa: BLE001 - 表缺失时放行
+        return ids
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise validation_error(f"附件不存在：{missing}")
+    return ids
+
+
+def _ensure_user(db: Session, user_id: int) -> None:
+    from app.modules.user.models import SysUser
+
+    row = db.get(SysUser, int(user_id))
+    if row is None:
+        raise validation_error(f"用户不存在：{user_id}")
+
+
+def default_due_at() -> datetime:
+    """截止时间默认值 = **当日 23:59**（北京时间，D10）。存 UTC。"""
+    from app.core.timeutil import to_local
+
+    local = to_local(now_utc())
+    end = local.replace(hour=23, minute=59, second=0, microsecond=0)
+    from app.core.timeutil import to_utc
+
+    return to_utc(end)
+
+
+def _attach_file_to_task(db: Session, file_id: int, task_id: int, user_id: int) -> None:
+    """把已上传文件挂到任务（file_object.biz_type/biz_id）。"""
+    try:
+        from app.modules.file.models import FileObject
+    except ImportError:  # pragma: no cover
+        return
+    row = db.get(FileObject, int(file_id))
+    if row is None:
+        return
+    row.biz_type = "task"
+    row.biz_id = task_id
+    db.flush()
+
+
+def _pending_receive_recipients(db: Session, user: CurrentUser) -> list[int]:
+    """代录待认领时的通知对象：本组组长 + 管理员（取不到就空，绝不报错）。"""
+    ids: set[int] = set()
+    try:
+        from app.modules.user.models import SysUser
+
+        rows = db.execute(select(SysUser.id).where(SysUser.is_admin.is_(True), SysUser.status == 1)).all()
+        ids.update(int(r[0]) for r in rows)
+    except Exception:  # noqa: BLE001 - 字段名不同/表缺失时忽略
+        pass
+    if user.org_id:
+        try:
+            from app.modules.ops.leave_service import org_leader_id
+
+            leader = org_leader_id(db, user.org_id)
+            if leader:
+                ids.add(int(leader))
+        except Exception:  # noqa: BLE001
+            pass
+    return sorted(ids - {user.id})
 
 
 def create_task_from_recognized(
@@ -482,6 +1368,8 @@ def create_task_from_recognized(
     project_id: int | None = None,
     collaborator_ids: list[int] | None = None,
     due_at: datetime | None = None,
+    task_type: str = TASK_TYPE_OPS,
+    receive_by_self: bool = True,
 ) -> Any:
     """由图片识别结果创建任务（docs/07 新增能力）。
 
@@ -502,6 +1390,8 @@ def create_task_from_recognized(
             f"![反馈截图 {i + 1}](/api/v1/files/{fid})" for i, fid in enumerate(file_ids)
         ) + "\n"
 
+    # docs/18 §6.5：图片识别建任务 → 操作人即接收人（received），reporter_name 取识别结果落库
+    reporter = (info.get("reporter") or "").strip()
     row = create_task(
         db,
         user,
@@ -516,6 +1406,12 @@ def create_task_from_recognized(
         source="ai",
         description=info.get("problem"),
         content_md=content_md,
+        reporter_name=reporter,
+        reporter_org=(info.get("reporter_org") or "").strip() or None,
+        reporter_contact=(info.get("reporter_contact") or "").strip() or None,
+        receive_by_self=receive_by_self,
+        file_ids=file_ids,
+        task_type=task_type,
     )
 
     if file_ids:
@@ -642,6 +1538,9 @@ def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict
         due = payload["due_at"]
         if isinstance(due, str):
             due = _parse_dt(due)
+        # docs/18 §18.3：只能改，不能清空（历史空值仍可保持为空，不强行补）
+        if due is None and row.due_at is not None:
+            raise validation_error("截止时间不能清空")
         if row.due_at != due:
             before["due_at"] = as_iso(row.due_at)
             after["due_at"] = as_iso(due)
@@ -807,6 +1706,7 @@ def request_lock(db: Session, user: CurrentUser, task_id: int) -> dict[str, Any]
         title=f"编辑权申请：{row.task_no}",
         content=f"{user.display_name} 请求编辑任务「{row.title}」，请保存并释放编辑权。",
         biz_id=row.id,
+        link=f"/task/{row.id}",
     )
     db.flush()
     return {"requested": True, "holder": (lock_state(db, task_id) or {}).get("user_name")}
@@ -974,6 +1874,7 @@ def save_version(
             title=f"任务文档已更新：{row.task_no}",
             content=f"{user.display_name} 保存了版本 v{new_version}（{change_summary or '内容变更'}）",
             biz_id=row.id,
+            link=f"/task/{row.id}",
         )
     return {"id": row.id, "content_version": new_version, "edit_log_id": log.id, "summary": change_summary, "added_lines": added, "removed_lines": removed}
 
@@ -1166,14 +2067,53 @@ def restore_version(db: Session, user: CurrentUser, task_id: int, version: int, 
 
 
 # ====================================================================== 状态机
-def change_status(db: Session, user: CurrentUser, task_id: int, status: str, note: str | None = None, request: Any | None = None) -> dict[str, Any]:
+def change_status(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    status: str,
+    note: str | None = None,
+    request: Any | None = None,
+    action: str | None = None,
+) -> dict[str, Any]:
+    """状态流转兼容入口（docs/18 §6.3「保留 PUT /tasks/{id}/status，内部转译为对应动作」）。
+
+    - `task_type=ops`：**必须**给出对应的动作名词（`action`），或按目标状态自动推断；
+      走 `flow.py` 的动作实现（含权限、处理记录、通知），不走这里；
+    - `task_type=project`：沿用旧 6 态逻辑（下文）。
+    """
     row = get_task_or_404(db, task_id, user)
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS:
+        from app.modules.task import flow as flow_service
+
+        act = action or _infer_action_for_status(row.status, status)
+        if act is None:
+            raise conflict(
+                ERR_INVALID_TRANSITION,
+                f"运维任务不支持直接流转到 {status}，请使用流程动作",
+                {"from": row.status, "to": status},
+            )
+        if act == ACT_RECEIVE:
+            return flow_service.flow_receive(db, user, task_id, content=note, request=request)
+        if act == ACT_START:
+            return flow_service.flow_start(db, user, task_id, content=note, request=request)
+        if act == ACT_SUBMIT:
+            return flow_service.flow_submit(db, user, task_id, summary=note, request=request)
+        if act == ACT_CONFIRM:
+            return flow_service.flow_confirm(db, user, task_id, comment=note, request=request)
+        if act == ACT_REJECT:
+            return flow_service.flow_reject(db, user, task_id, reason=note, request=request)
+        if act == ACT_REOPEN:
+            return flow_service.flow_reopen(db, user, task_id, reason=note, request=request)
+        if act == ACT_CANCEL:
+            return flow_service.flow_cancel(db, user, task_id, reason=note, request=request)
+        raise conflict(ERR_INVALID_TRANSITION, f"未知流程动作：{act}", {"action": act})
     _assert_can_edit(db, row, user)
     if status not in TASK_STATUSES:
         raise validation_error(f"非法状态：{status}")
     if status == row.status:
         return {"status": row.status, "changed": False}
-    allowed = TRANSITIONS.get(row.status, [])
+    allowed = LEGACY_TRANSITIONS.get(row.status, [])
     if status not in allowed:
         raise conflict("INVALID_TRANSITION", f"不允许从 {row.status} 流转到 {status}", {"from": row.status, "to": status, "allowed": allowed})
 
@@ -1208,10 +2148,30 @@ def change_status(db: Session, user: CurrentUser, task_id: int, status: str, not
     db.flush()
     targets = {row.owner_id, row.created_by, *member_ids_of(db, row.id)} - {user.id}
     if targets:
-        _notify(db, user_ids=list(targets), title=f"任务状态变更：{row.task_no}", content=f"{user.display_name} 将任务状态由 {old_status} 改为 {status}", biz_id=row.id)
+        _notify(db, user_ids=list(targets), title=f"任务状态变更：{row.task_no}", content=f"{user.display_name} 将任务状态由 {old_status} 改为 {status}", biz_id=row.id, link=f"/task/{row.id}")
     if status == TASK_STATUS_RESOLVED:
         _auto_resolve_alerts(db, row)
     return {"status": row.status, "changed": True, "resolved_at": as_iso(row.resolved_at), "closed_at": as_iso(row.closed_at)}
+
+
+# (起状态, 目标状态) → 动作：显式表，避免多个动作落在同一对状态时推断歧义
+# 例如 pending_receive→closed 只可能是 cancel（不是 confirm），resolved→closed 只可能是 confirm。
+_ACTION_BY_PAIR: dict[tuple[str, str], str] = {
+    (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_RECEIVED): ACT_RECEIVE,
+    (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_CLOSED): ACT_CANCEL,
+    (TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED): ACT_ASSIGN,
+    (TASK_STATUS_RECEIVED, TASK_STATUS_PROCESSING): ACT_START,
+    (TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING): ACT_START,
+    (TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED): ACT_SUBMIT,
+    (TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED): ACT_CONFIRM,
+    (TASK_STATUS_RESOLVED, TASK_STATUS_PROCESSING): ACT_REJECT,
+    (TASK_STATUS_CLOSED, TASK_STATUS_PROCESSING): ACT_REOPEN,
+}
+
+
+def _infer_action_for_status(from_status: str, to_status: str) -> str | None:
+    """按 (起状态, 目标状态) 推断动作名词；不可推断时返回 None。"""
+    return _ACTION_BY_PAIR.get((from_status, to_status))
 
 
 def _auto_resolve_alerts(db: Session, row: Task) -> None:
@@ -1249,7 +2209,7 @@ def add_members(db: Session, user: CurrentUser, task_id: int, user_ids: list[int
     add_activity(db, row.id, user.id, ACT_MEMBER, {"action": "add", "user_ids": list(user_ids)})
     _audit(db, user, "task.member_add", "task", row.id, after={"user_ids": list(user_ids)})
     if added:
-        _notify(db, user_ids=user_ids, title=f"你被加入任务：{row.task_no}", content=f"{user.display_name} 邀请你协作任务「{row.title}」", biz_id=row.id)
+        _notify(db, user_ids=user_ids, title=f"你被加入任务：{row.task_no}", content=f"{user.display_name} 邀请你协作任务「{row.title}」", biz_id=row.id, link=f"/task/{row.id}")
     db.flush()
     return list_members(db, user, task_id)
 
@@ -1267,6 +2227,32 @@ def remove_member(db: Session, user: CurrentUser, task_id: int, member_user_id: 
 
 
 # ====================================================================== 预警 → 任务（backend-2 调用入口）
+def _alert_owner_name(db: Session, alert: Any) -> str | None:
+    """预警负责人姓名（作为反馈人显示，docs/18 §4.7）。"""
+    uid = getattr(alert, "assignee_id", None) or getattr(alert, "owner_id", None)
+    if not uid:
+        return None
+    return user_name_map(db, [int(uid)]).get(int(uid))
+
+
+def _alert_resource_category(db: Session, alert: Any) -> str | None:
+    """预警资源所属分类名（作为反馈人所属，docs/18 §4.7）。"""
+    rid = getattr(alert, "resource_id", None)
+    if not rid:
+        return None
+    try:
+        from app.modules.resource.models import Resource, ResourceCategory
+
+        row = db.execute(
+            select(ResourceCategory.name)
+            .join(Resource, Resource.category_id == ResourceCategory.id)
+            .where(Resource.id == int(rid))
+        ).scalar()
+        return row
+    except Exception:  # noqa: BLE001 - 表/字段缺失时留空，不伪造
+        return None
+
+
 def create_task_from_alert(
     db: Session,
     alert: Any,
@@ -1279,6 +2265,7 @@ def create_task_from_alert(
     title: str | None = None,
     ai_generate: bool = False,
     source: str = "alert",
+    task_type: str = TASK_TYPE_OPS,
 ) -> Task:
     """**预警转任务**：供 backend-2 的 `POST /alerts/{id}/to-task` 调用（docs/10 §7、§11.1）。
 
@@ -1323,6 +2310,10 @@ def create_task_from_alert(
         if not owner_id:
             raise validation_error("预警未指定处理人，且调用方未传 current_user，无法确定任务主责人")
 
+    # docs/18 §4.7：操作人优先作为接收人；预警原 assignee_id 落到处理人，状态直接 assigned
+    alert_assignee = getattr(alert, "assignee_id", None) or getattr(alert, "owner_id", None)
+    reporter_name = _alert_owner_name(db, alert) or (getattr(alert, "assignee_name", None) or "") or "预警"
+    reporter_org = _alert_resource_category(db, alert)
     task = create_task(
         db,
         user,
@@ -1337,7 +2328,11 @@ def create_task_from_alert(
         source=source,
         from_alert_id=alert_id,
         description=getattr(alert, "message", None),
-        status=TASK_STATUS_OPEN,
+        reporter_name=str(reporter_name),
+        reporter_org=reporter_org,
+        receive_by_self=True,
+        assignee_id=int(alert_assignee) if alert_assignee else None,
+        task_type=task_type,
     )
     add_activity(
         db,
@@ -1430,7 +2425,7 @@ def add_comment(db: Session, user: CurrentUser, task_id: int, content: str, pare
     mentioned = _parse_mentions(db, content)
     targets = set(mentioned) | (member_ids_of(db, row.id) - {user.id})
     if targets:
-        _notify(db, user_ids=list(targets), title=f"任务评论：{row.task_no}", content=f"{user.display_name}：{content[:80]}", biz_id=row.id)
+        _notify(db, user_ids=list(targets), title=f"任务评论：{row.task_no}", content=f"{user.display_name}：{content[:80]}", biz_id=row.id, link=f"/task/{row.id}")
     return {
         "id": comment.id,
         "task_id": task_id,
@@ -1732,37 +2727,49 @@ def _public_comments(db: Session, task_id: int) -> list[dict[str, Any]]:
 
 
 # ====================================================================== 模板 CRUD
-def list_templates(db: Session, include_disabled: bool = False) -> list[dict[str, Any]]:
+def _template_dict(row: TaskTemplate, *, with_content: bool = True) -> dict[str, Any]:
+    return {
+        "code": row.code,
+        "name": row.name,
+        "task_type": getattr(row, "task_type", None) or TASK_TYPE_PROJECT,
+        "content_md": row.content_md if with_content else None,
+        "variables": row.variables_json or [],
+        "variables_json": row.variables_json or [],
+        "is_system": bool(row.is_system),
+        "enabled": bool(row.enabled),
+        "sort": row.sort,
+        "updated_at": as_iso(row.updated_at),
+    }
+
+
+def list_templates(db: Session, include_disabled: bool = False, task_type: str | None = None) -> list[dict[str, Any]]:
     try:
         rows = db.execute(select(TaskTemplate).order_by(TaskTemplate.sort.asc(), TaskTemplate.id.asc())).scalars().all()
     except Exception:  # noqa: BLE001 - 表不存在时退回内置模板
         rows = []
+    tt_filter = (task_type or "").strip()
     if not rows:
         return [
             {
                 "code": t["code"],
                 "name": t["name"],
+                "task_type": TASK_TYPE_PROJECT,
                 "variables": t["variables_json"],
+                "variables_json": t["variables_json"],
                 "is_system": True,
                 "enabled": True,
-                "content_md": (None if include_disabled else None),
+                "content_md": t["content_md"] if include_disabled else None,
             }
             for t in tpl.BUILTIN_TEMPLATES
+            if not tt_filter or tt_filter == TASK_TYPE_PROJECT
         ]
     items = []
     for r in rows:
         if not include_disabled and not r.enabled:
             continue
-        items.append(
-            {
-                "code": r.code,
-                "name": r.name,
-                "variables": r.variables_json or [],
-                "is_system": bool(r.is_system),
-                "enabled": bool(r.enabled),
-                "updated_at": as_iso(r.updated_at),
-            }
-        )
+        if tt_filter and (getattr(r, "task_type", None) or TASK_TYPE_PROJECT) != tt_filter:
+            continue
+        items.append(_template_dict(r))
     return items
 
 
@@ -1778,23 +2785,95 @@ def get_template(db: Session, code: str, *, with_content: bool = True) -> dict[s
         return {
             "code": builtin["code"],
             "name": builtin["name"],
+            "task_type": TASK_TYPE_PROJECT,
             "content_md": builtin["content_md"] if with_content else None,
             "variables": builtin["variables_json"],
+            "variables_json": builtin["variables_json"],
             "is_system": True,
             "enabled": True,
         }
-    return {
-        "code": row.code,
-        "name": row.name,
-        "content_md": row.content_md if with_content else None,
-        "variables": row.variables_json or [],
-        "is_system": bool(row.is_system),
-        "enabled": bool(row.enabled),
-        "updated_at": as_iso(row.updated_at),
-    }
+    return _template_dict(row, with_content=with_content)
 
 
-def upsert_template(db: Session, user: CurrentUser, code: str, *, name: str | None, content_md: str | None, enabled: bool | None) -> dict[str, Any]:
+def _validate_template_vars(content_md: str, variables: list[dict[str, Any]] | None) -> None:
+    """变量校验（docs/18 §15.2）：`content_md` 里出现的 `{{ var }}` 必须在 variables_json 中声明。"""
+    declared = {str(v.get("name")) for v in (variables or []) if isinstance(v, dict) and v.get("name")}
+    used = set()
+    for name in re.findall(r"{{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*}}", content_md or ""):
+        used.add(name)
+    # Jinja 控制语法里的标识符不校验（{% for x in list %}），只校验输出变量
+    missing = sorted(used - declared)
+    if missing:
+        raise validation_error(f"正文模板使用了未声明变量：{', '.join(missing)}", {"missing": missing, "declared": sorted(declared)})
+
+
+def create_template(
+    db: Session,
+    user: CurrentUser,
+    *,
+    code: str,
+    name: str,
+    task_type: str = TASK_TYPE_PROJECT,
+    content_md: str = "",
+    variables_json: list[dict[str, Any]] | None = None,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """新建模板（docs/18 §15.3）：只能建自定义模板；内置 code 保留给种子。"""
+    code = (code or "").strip()
+    if not code:
+        raise validation_error("模板编码不能为空")
+    if code in tpl.TEMPLATE_BY_CODE:
+        raise conflict("TEMPLATE_EXISTS", f"编码 {code} 是内置模板，不能重复创建")
+    exists = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
+    if exists is not None:
+        raise conflict("TEMPLATE_EXISTS", f"模板编码 {code} 已存在")
+    tt = task_type if task_type in TASK_TYPES else TASK_TYPE_PROJECT
+    _validate_template_vars(content_md, variables_json)
+    row = TaskTemplate(
+        code=code,
+        name=(name or code)[:64],
+        task_type=tt,
+        content_md=content_md or "",
+        variables_json=variables_json,
+        is_system=False,
+        sort=100,
+        enabled=bool(enabled),
+    )
+    db.add(row)
+    db.flush()
+    _audit(db, user, "task_template.create", "task_template", code, after={"name": row.name, "task_type": tt})
+    db.flush()
+    return get_template(db, code)
+
+
+def delete_template(db: Session, user: CurrentUser, code: str) -> dict[str, Any]:
+    """删除自定义模板；内置模板 → 409（docs/18 §15.3）。"""
+    row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
+    if row is None:
+        # 内置模板可能尚未落库（种子只在 seed 时写入）——依然视为系统模板，不允许"删除"
+        if code in tpl.TEMPLATE_BY_CODE:
+            raise conflict("SYSTEM_TEMPLATE", "内置模板不能删除，可停用")
+        raise not_found("任务模板")
+    if bool(row.is_system):
+        raise conflict("SYSTEM_TEMPLATE", "内置模板不能删除，可停用")
+    db.delete(row)
+    db.flush()
+    _audit(db, user, "task_template.delete", "task_template", code, after={"deleted": True})
+    db.flush()
+    return {"ok": True, "code": code}
+
+
+def upsert_template(
+    db: Session,
+    user: CurrentUser,
+    code: str,
+    *,
+    name: str | None,
+    content_md: str | None,
+    enabled: bool | None,
+    task_type: str | None = None,
+    variables_json: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
     if row is None:
         builtin = tpl.TEMPLATE_BY_CODE.get(code)
@@ -1804,7 +2883,8 @@ def upsert_template(db: Session, user: CurrentUser, code: str, *, name: str | No
             code=code,
             name=name or builtin["name"],
             content_md=content_md if content_md is not None else builtin["content_md"],
-            variables_json=builtin["variables_json"],
+            variables_json=variables_json if variables_json is not None else builtin["variables_json"],
+            task_type=task_type if task_type in TASK_TYPES else TASK_TYPE_PROJECT,
             is_system=True,
             sort=builtin["sort"],
             enabled=True if enabled is None else enabled,
@@ -1819,14 +2899,59 @@ def upsert_template(db: Session, user: CurrentUser, code: str, *, name: str | No
             row.content_md = content_md
         if enabled is not None:
             row.enabled = enabled
+        if task_type is not None:
+            if task_type not in TASK_TYPES:
+                raise validation_error(f"非法任务类型：{task_type}")
+            row.task_type = task_type
+        if variables_json is not None:
+            row.variables_json = variables_json
+    _validate_template_vars(row.content_md or "", row.variables_json)
     db.flush()
     _audit(db, user, "task_template.update", "task_template", code, after={"name": row.name, "enabled": bool(row.enabled)})
     db.flush()
     return get_template(db, code)
 
 
+def reset_template(db: Session, user: CurrentUser, code: str) -> dict[str, Any]:
+    """恢复默认（docs/18 §15.2）：内置模板一键还原种子内容。"""
+    builtin = tpl.TEMPLATE_BY_CODE.get(code)
+    if builtin is None:
+        raise not_found("任务模板")
+    row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
+    if row is None:
+        return upsert_template(db, user, code, name=None, content_md=None, enabled=True)
+    row.content_md = builtin["content_md"]
+    row.variables_json = builtin["variables_json"]
+    row.name = builtin["name"]
+    row.enabled = True
+    row.task_type = TASK_TYPE_PROJECT
+    db.flush()
+    _audit(db, user, "task_template.reset", "task_template", code, after={"reset": True})
+    db.flush()
+    return get_template(db, code)
+
+
 __all__ = [
+    "ACTION_LABELS",
+    "LEGACY_TRANSITIONS",
+    "OPS_ACTIONS",
+    "OPS_TRANSITIONS",
     "TRANSITIONS",
+    "build_flow",
+    "create_template",
+    "delete_template",
+    "flow_assign",
+    "flow_add_progress",
+    "flow_cancel",
+    "flow_confirm",
+    "flow_receive",
+    "flow_reject",
+    "flow_reopen",
+    "flow_start",
+    "flow_submit",
+    "list_progress",
+    "reset_template",
+    "transitions_for",
     "acquire_lock",
     "create_task_from_alert",
     "add_comment",

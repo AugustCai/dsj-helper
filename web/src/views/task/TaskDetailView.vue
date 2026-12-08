@@ -11,6 +11,20 @@
     </div>
   </div>
 
+  <!-- docs/18 D13（§13.2）：按 task_type 分叉渲染 —— 运维任务走结构化详情（无 Markdown/编辑锁） -->
+  <div v-else-if="isOpsTask" class="page">
+    <el-button :icon="ArrowLeft" text class="ops-back" @click="goBack">返回</el-button>
+    <TaskOpsDetail
+      :task="task"
+      :me-id="auth.user?.id"
+      :is-admin="auth.isAdmin"
+      :refreshing="opsRefreshing"
+      @updated="onOpsUpdated"
+      @share="shareVisible = true"
+    />
+    <ShareDialog v-model="shareVisible" :task-id="task.id" :task-no="task.task_no" />
+  </div>
+
   <div v-else class="task-detail">
     <!-- 顶部 sticky 状态条 -->
     <div class="status-bar">
@@ -264,7 +278,6 @@
           <MarkdownEditor
             v-if="hasLock"
             v-model="content"
-            v-model:mode="mdMode"
             height="560px"
             :dirty="hasUnsaved"
             :saving="saving"
@@ -386,10 +399,11 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { del, get, post, put } from '@/api/http'
+import { del, errorMessage, get, post, put } from '@/api/http'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import DiffView from '@/components/markdown/DiffView.vue'
 import MarkdownEditor from '@/components/markdown/MarkdownEditor.vue'
+import TaskOpsDetail from '@/components/task/TaskOpsDetail.vue'
 import MarkdownView from '@/components/markdown/MarkdownView.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import SeverityTag from '@/components/common/SeverityTag.vue'
@@ -408,9 +422,40 @@ const auth = useAuthStore()
 
 const taskId = computed(() => Number(route.params.id))
 const loading = ref(false)
+const opsRefreshing = ref(false)
 const task = ref<any>(null)
+
+/** 运维任务走结构化详情；专项任务沿用原 Markdown 协作视图（docs/18 D13） */
+const isOpsTask = computed(() => (task.value?.task_type || 'ops') === 'ops')
+
+/**
+ * 刷新详情（运维任务「刷新」按钮 / 流转后自动刷新共用）。
+ * 关键：**不能静默**——用户点了刷新必须看到结果：
+ * 1. 按钮进入 loading；
+ * 2. 成功 toast「已刷新」并带上更新时间；
+ * 3. 失败明确报错（不再被静默吞掉）。
+ */
+async function onOpsUpdated(payload?: unknown) {
+  // 事件载荷由子组件决定（如 { reason: 'manual' }）；一律按「用户可见刷新」处理
+  const reason = (payload as { reason?: string } | undefined)?.reason
+  await refreshOpsTask(reason === 'silent')
+}
+
+async function refreshOpsTask(silent = false) {
+  if (!silent) opsRefreshing.value = true
+  try {
+    await loadTask(silent)
+    if (!silent && task.value) {
+      ElMessage.success(`已刷新（${fmtTimeSec(task.value.updated_at)}）`)
+    }
+  } catch (e) {
+    // loadTask 非静默模式会抛出，这里统一提示（绝不静默吞掉）
+    if (!silent) ElMessage.error(`刷新失败：${errorMessage(e)}`)
+  } finally {
+    opsRefreshing.value = false
+  }
+}
 const tab = ref<'doc' | 'comments'>((route.query.tab as any) || 'doc')
-const mdMode = ref<'edit' | 'split' | 'preview'>('split')
 const content = ref('')
 const lastSavedContent = ref('')
 
@@ -1127,6 +1172,10 @@ onBeforeUnmount(async () => {
 })
 </script>
 
+
+.ops-back {
+  margin-bottom: 4px;
+}
 <style scoped lang="scss">
 .task-detail { padding: 0 16px 32px; }
 

@@ -1,0 +1,674 @@
+# ====================================================================== 运维任务流程（docs/18）
+"""运维任务 7 态流转（docs/18 §4、§6.3、§13.3）。
+
+设计原则：
+- **每个动作有名字**（`receive/assign/start/submit/confirm/reject/reopen/cancel`），不再裸传状态；
+- 每个动作固定一套副作用：校验状态 → 校验权限 → 写 `task_progress` → 写 `task_activity` → 通知 → 审计；
+- 「谁创建谁负责」（D5）：创建人默认即接收人；确认责任永远在接收人（D1），处理人不能自己关自己的单；
+- 「待接收 / 已接收不允许直接到 resolved/closed」是流程有效性的底线（差距 G5）。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.errors import AppError, conflict, forbidden, validation_error
+from app.core.logging import get_logger
+from app.core.permissions import CurrentUser, team_user_ids
+from app.core.timeutil import as_iso, now_utc
+from app.modules.task import service as _svc
+from app.modules.task.models import (
+    MEMBER_ROLE_COLLABORATOR,
+    ACT_ASSIGN,
+    ACT_CANCEL,
+    ACT_CONFIRM,
+    ACT_PROCESS,
+    ACT_RECEIVE,
+    ACT_REJECT,
+    ACT_REOPEN,
+    ACT_START,
+    ACT_STATUS,
+    ACT_SUBMIT,
+    TASK_STATUS_ASSIGNED,
+    TASK_STATUS_CLOSED,
+    TASK_STATUS_PENDING_RECEIVE,
+    TASK_STATUS_PROCESSING,
+    TASK_STATUS_RECEIVED,
+    TASK_STATUS_RESOLVED,
+    TASK_TYPE_OPS,
+    Task,
+    TaskProgress,
+)
+
+logger = get_logger(__name__)
+
+# 动作中文名与错误码在 service 里定义（flow 单向依赖 service）
+ACTION_LABELS = _svc.ACTION_LABELS
+OPS_ACTIONS = _svc.OPS_ACTIONS
+ERR_INVALID_TRANSITION = _svc.ERR_INVALID_TRANSITION
+
+
+# ------------------------------------------------------------------ 复用 service 的工具（单向依赖 service，无循环）
+_member_ids_of = _svc.member_ids_of
+_insert_members = _svc._insert_members
+_add_activity = _svc.add_activity
+_audit = _svc._audit
+_notify = _svc._notify
+_client_ip_ipinfo = _svc._client_ip_ipinfo
+_user_name_map = _svc.user_name_map
+_assert_files_attachable = _svc._assert_files_attachable
+_ensure_user = _svc._ensure_user
+_auto_resolve_alerts = _svc._auto_resolve_alerts
+get_task_or_404 = _svc.get_task_or_404
+serialize_detail = _svc.serialize_detail
+build_flow = _svc.build_flow
+list_progress = _svc.list_progress
+
+
+def _invalid_transition(row: Task, action: str) -> AppError:
+    allowed = sorted({to for (frm, to) in OPS_ACTIONS.get(action, ((),))[0] if frm == row.status})
+    return conflict(
+        ERR_INVALID_TRANSITION,
+        f"当前状态「{row.status}」不允许执行「{ACTION_LABELS.get(action, action)}」",
+        {"action": action, "from": row.status, "to": allowed[0] if allowed else None, "allowed": allowed},
+    )
+
+
+def _is_team_leader(db: Session, user: CurrentUser, row: Task) -> bool:
+    """组内处理人（TEAM 数据范围且属于同组）——用于「组长可代处理/代确认」判定。
+
+    口径与 `core.permissions.team_user_ids` 一致（组长能看到的范围），不作为角色码判定。
+    """
+    if user.is_admin:
+        return True
+    if not user.has("task:edit"):
+        return False
+    ids = set(team_user_ids(db, user) or [])
+    return bool({row.owner_id, row.created_by, row.received_by, row.assignee_id} & ids)
+
+
+def _can_manage(db: Session, user: CurrentUser, row: Task) -> bool:
+    """组长 / 管理员代操作权（派发、开始、提交、确认、打回、重开）。"""
+    return user.is_admin or (user.has("task:edit") and _is_team_leader(db, user, row))
+
+
+def _may_confirm(db: Session, user: CurrentUser, row: Task) -> bool:
+    """确认/打回：**只有负责人（接收人）**，组长/管理员可兜底（docs/19 v1.5 / 需求）。
+
+    ⚠️ **处理人/实施人永远不在其中**——自己确认自己做的 = 闭环失效（差距 G4）。
+    这条比 `_can_manage` 更严：`_can_manage` 会因为"是任务处理人"命中组长口径，
+    所以这里**不能用它兜底**，必须显式排除处理人。
+    """
+    uid = int(user.id)
+    if row.received_by is not None and int(row.received_by) == uid:
+        return True
+    if row.received_by is None and row.created_by is not None and int(row.created_by) == uid:
+        return True
+    # 处理人 / 实施人一律不可确认（含不可能被误判为组长的被指派人）
+    if row.assignee_id is not None and int(row.assignee_id) == uid:
+        return False
+    if user.is_admin:
+        return True
+    # 组长：有 task:edit 且同组（不含"我是这个任务的处理人"这种自证）
+    if not user.has("task:edit"):
+        return False
+    ids = set(team_user_ids(db, user) or [])
+    return bool(ids and {row.owner_id, row.created_by, row.received_by} & ids)
+
+
+def _may_receive(user: CurrentUser) -> bool:
+    """接收：`task:create` 且属于运维人员/组长/管理员（docs/18 §4.5）。"""
+    return user.has("task:create") or user.has("task:edit")
+
+
+def _may_process(db: Session, user: CurrentUser, row: Task) -> bool:
+    """开始处理：处理人本人，或组长/管理员。"""
+    if user.is_admin:
+        return True
+    if row.assignee_id is not None and int(row.assignee_id) == int(user.id):
+        return True
+    return _can_manage(db, user, row)
+
+
+def _may_submit(db: Session, user: CurrentUser, row: Task) -> bool:
+    """**提交完成（点完成）的权限（docs/19 v1.5 / 需求）**——只允许四类人：
+
+    1. **出现最早**（seq=0）子任务的实施人 → 由他代表把整单结果提交上去；
+    2. **最后一个**子任务的实施人；
+    3. **负责人**（receiver，即 `received_by`）；
+    4. **被指派人**（`assignee_id`，人工派发的主责处理人）。
+
+    另外组长/管理员保留代操作权（`_can_manage`）——现实中有人休假时要能兜底。
+
+    - 没有子任务时退化为「被指派人 / 接收人」，与旧行为一致；
+    - **不在上述名单里的人不能点完成**（403），避免任意协作者把单关掉。
+    """
+    if user.is_admin:
+        return True
+    uid = int(user.id)
+    if row.received_by is not None and int(row.received_by) == uid:
+        return True  # 负责人
+    if row.assignee_id is not None and int(row.assignee_id) == uid:
+        return True  # 被指派人
+    if _subtask_edger_ids(db, row.id) & {uid}:
+        return True  # 首/末子任务实施人
+    return _can_manage(db, user, row)
+
+
+def _subtask_edger_ids(db: Session, task_id: int) -> set[int]:
+    """取**首、末**子任务的全部实施人 id（按 sort 排序，忽略已取消）。"""
+    from app.modules.task.models import SUBTASK_STATUS_CANCELED, TaskSubtask
+
+    rows = (
+        db.execute(
+            select(TaskSubtask)
+            .where(TaskSubtask.task_id == task_id)
+            .order_by(TaskSubtask.sort.asc(), TaskSubtask.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    rows = [r for r in rows if r.status != SUBTASK_STATUS_CANCELED]
+    if not rows:
+        return set()
+    ids: set[int] = set()
+    for r in (rows[0], rows[-1]):
+        got = [int(i) for i in (getattr(r, "assignee_ids", None) or []) if i]
+        if not got and r.assignee_id:
+            got = [int(r.assignee_id)]
+        ids.update(got)
+    return ids
+
+
+def _may_reopen(db: Session, user: CurrentUser, row: Task) -> bool:
+    if user.is_admin:
+        return True
+    if {row.received_by, row.assignee_id, row.created_by} & {user.id}:
+        return True
+    return _can_manage(db, user, row)
+
+
+def _write_progress(
+    db: Session,
+    row: Task,
+    user: CurrentUser,
+    action: str,
+    *,
+    from_status: str | None,
+    to_status: str | None,
+    content: str | None = None,
+    file_ids: list[int] | None = None,
+    rejected_from: int | None = None,
+) -> TaskProgress:
+    """写一条节点处理记录（运维任务的核心内容载体，docs/18 §13.3）。"""
+    rec = TaskProgress(
+        task_id=row.id,
+        actor_id=user.id,
+        action=action,
+        from_status=from_status,
+        to_status=to_status,
+        content=(content or "").strip() or None,
+        file_ids=[int(f) for f in (file_ids or []) if f][:5] or None,
+        rejected_from=rejected_from,
+        created_at=now_utc(),
+    )
+    db.add(rec)
+    db.flush()
+    return rec
+
+
+def _require_text(value: str | None, label: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        raise validation_error(f"{label}不能为空")
+    return text
+
+
+def _actor_name(db: Session, user: CurrentUser) -> str:
+    return user.display_name or user.username or f"#{user.id}"
+
+
+def _flow_notify_targets(db: Session, row: Task, exclude: set[int]) -> list[int]:
+    """流转通知对象：创建人 + 接收人 + 处理人 + 主责人 + 协作者（排除操作人自己与空值）。
+
+    注意：**创建人通常就是操作人**（D5 谁创建谁负责），此时被排除是正常的——
+    对应动作（如 receive）会另外单独通知创建人，确保"我接的单被谁动了"有迹可循。
+    """
+    targets = {
+        row.created_by,
+        row.received_by,
+        row.assignee_id,
+        row.owner_id,
+        row.reporter_user_id,
+        *_member_ids_of(db, row.id),
+    }
+    return sorted({int(u) for u in targets if u} - set(exclude))
+
+
+def _notify_creator_activity(db: Session, row: Task, user: CurrentUser, title: str, content: str) -> None:
+    """创建人被他人推进流程时通知他（D5：创建人天然关注自己经手的反馈）。"""
+    if row.created_by and int(row.created_by) != int(user.id):
+        _notify(db, user_ids=[int(row.created_by)], title=title, content=content, biz_id=row.id, link=f"/task/{row.id}")
+
+
+def _apply_status(
+    db: Session,
+    row: Task,
+    user: CurrentUser,
+    *,
+    action: str,
+    to_status: str,
+    now: datetime,
+    request: Any | None = None,
+) -> None:
+    """落地状态与流程时间戳（不动 content_md——运维任务不再用 Markdown，D13）。"""
+    from_status = row.status
+    row.status = to_status
+    row.updated_at = now
+    if action == ACT_RECEIVE:  # receive / receive_and_start（后者由 _do_start 再补 assignee）
+        row.received_by = row.received_by or user.id
+        row.received_at = row.received_at or now
+    elif action == ACT_START:
+        row.assignee_id = user.id
+        row.assigned_at = row.assigned_at or now
+        row.received_by = row.received_by or user.id
+        row.received_at = row.received_at or now
+    elif action == ACT_SUBMIT:
+        row.resolved_at = now
+        row.submitted_at = now
+    elif action == ACT_CONFIRM:
+        row.confirmed_by = user.id
+        row.confirmed_at = now
+        row.closed_at = now
+    elif action == ACT_REJECT:
+        row.rejected_count = int(row.rejected_count or 0) + 1
+        row.resolved_at = None
+        row.submitted_at = None
+        # 打回 → 退给**接收人**处理（docs/19 v1.4 / 需求 3）：
+        # 打回是"接收人不认可结果"，责任回到他手上，由他决定是自己改还是再派给别人。
+        if row.received_by:
+            row.assignee_id = int(row.received_by)
+            row.assigned_at = now
+    elif action in (ACT_REOPEN, ACT_CANCEL):
+        row.closed_at = None
+        row.resolved_at = None
+        row.submitted_at = None
+        row.confirmed_by = None
+        row.confirmed_at = None
+    _add_activity(db, row.id, user.id, ACT_STATUS, {"from": from_status, "to": to_status, "action": action})
+    _audit(db, user, f"task.{action}", "task", row.id, after={"from": from_status, "to": to_status}, ip=_client_ip_ipinfo(request))
+
+
+# ------------------------------------------------------------------ 动作实现
+def flow_receive(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    receive_and_start: bool = False,
+    content: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """接收（`pending_receive → received`）或接收并处理（`→ processing`）。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_PENDING_RECEIVE:
+        raise _invalid_transition(row, ACT_RECEIVE)
+    if not _may_receive(user):
+        raise forbidden("无接收权限（需要 task:create）")
+    now = now_utc()
+    files = _assert_files_attachable(db, file_ids)
+    to_status = TASK_STATUS_PROCESSING if receive_and_start else TASK_STATUS_RECEIVED
+    _apply_status(db, row, user, action=ACT_RECEIVE, to_status=to_status, now=now, request=request)
+    if receive_and_start:
+        row.assignee_id = user.id
+        row.assigned_at = now
+    _write_progress(db, row, user, ACT_RECEIVE, from_status=TASK_STATUS_PENDING_RECEIVE, to_status=to_status, content=content, file_ids=files)
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id}),
+        title=f"任务已接收：{row.task_no}",
+        content=f"{_actor_name(db, user)} 接收了任务「{row.title}」" + ("并开始处理" if receive_and_start else ""),
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    _notify_creator_activity(
+        db, row, user, f"任务已接收：{row.task_no}", f"{_actor_name(db, user)} 接收了你录入的任务「{row.title}」"
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_assign(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    assignee_id: int,
+    due_at: datetime | None = None,
+    content: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """派发（`received → assigned`）：接收人/组长/管理员选定处理人。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_RECEIVED:
+        raise _invalid_transition(row, ACT_ASSIGN)
+    if not _may_confirm(db, user, row):  # 派发权 = 接收人本人 / 组长 / 管理员
+        raise forbidden("仅接收人、组长或管理员可派发任务")
+    if not assignee_id:
+        raise validation_error("请选择处理人")
+    _ensure_user(db, int(assignee_id))
+    now = now_utc()
+    files = _assert_files_attachable(db, file_ids)
+    row.received_by = row.received_by or user.id
+    row.received_at = row.received_at or now
+    row.assignee_id = int(assignee_id)
+    row.assigned_at = now
+    if due_at is not None:
+        row.due_at = due_at
+    _apply_status(db, row, user, action=ACT_ASSIGN, to_status=TASK_STATUS_ASSIGNED, now=now, request=request)
+    _insert_members(db, row.id, [int(assignee_id)], role=MEMBER_ROLE_COLLABORATOR)
+    rec = _write_progress(db, row, user, ACT_ASSIGN, from_status=TASK_STATUS_RECEIVED, to_status=TASK_STATUS_ASSIGNED, content=content, file_ids=files)
+    _notify(
+        db,
+        user_ids=[int(assignee_id)],
+        title=f"任务已派发给你：{row.task_no}",
+        content=f"{_actor_name(db, user)} 将任务「{row.title}」派发给你处理。",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id, int(assignee_id)}),
+        title=f"任务已派发：{row.task_no}",
+        content=f"{_actor_name(db, user)} 将任务「{row.title}」派发处理。",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_start(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    content: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """开始处理（`received` 自处理 / `assigned` 处理人开始 → `processing`）。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status not in (TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED):
+        raise _invalid_transition(row, ACT_START)
+    if row.status == TASK_STATUS_ASSIGNED and not _may_process(db, user, row):
+        raise forbidden("仅处理人、组长或管理员可开始处理")
+    if row.status == TASK_STATUS_RECEIVED and row.received_by is not None and int(row.received_by) != int(user.id):
+        if not _can_manage(db, user, row):
+            raise forbidden("仅接收人、组长或管理员可将任务转为自己处理")
+    now = now_utc()
+    files = _assert_files_attachable(db, file_ids)
+    from_status = row.status
+    _apply_status(db, row, user, action=ACT_START, to_status=TASK_STATUS_PROCESSING, now=now, request=request)
+    _insert_members(db, row.id, [user.id], role=MEMBER_ROLE_COLLABORATOR)
+    _write_progress(db, row, user, ACT_START, from_status=from_status, to_status=TASK_STATUS_PROCESSING, content=content, file_ids=files)
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id}),
+        title=f"任务处理中：{row.task_no}",
+        content=f"{_actor_name(db, user)} 开始处理任务「{row.title}」。",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_add_progress(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    content: str,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """补记（不改状态，docs/18 §13.3.3）：`POST /tasks/{id}/progress`。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status in (TASK_STATUS_CLOSED, TASK_STATUS_PENDING_RECEIVE):
+        raise conflict(ERR_INVALID_TRANSITION, f"当前状态「{ACTION_LABELS.get(row.status, row.status)}」不能添加处理记录", {"from": row.status, "action": ACT_PROCESS})
+    if not (user.id in {row.received_by, row.assignee_id} or _can_manage(db, user, row)):
+        raise forbidden("仅接收人、处理人、组长或管理员可添加处理记录")
+    text = _require_text(content, "处理说明")
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    rec = _write_progress(db, row, user, ACT_PROCESS, from_status=row.status, to_status=row.status, content=text, file_ids=files)
+    row.updated_at = now
+    _add_activity(db, row.id, user.id, ACT_PROCESS, {"progress_id": rec.id})
+    _audit(db, user, "task.progress", "task", row.id, after={"progress_id": rec.id}, ip=_client_ip_ipinfo(request))
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id}),
+        title=f"任务新进展：{row.task_no}",
+        content=f"{_actor_name(db, user)} 在「{row.title}」下添加了处理记录：{text[:80]}",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_submit(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    summary: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """提交完成（`processing → resolved`），**处理说明必填**（docs/18 §4.4）。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_PROCESSING:
+        raise _invalid_transition(row, ACT_SUBMIT)
+    if not _may_submit(db, user, row):
+        from app.modules.task import subtasks as _sub
+        names = _sub.edge_assignee_names(db, row.id)
+        raise forbidden(
+            f"仅「首个/最后一个子任务的实施人」「负责人」「被指派人」或组长/管理员可提交完成"
+            + (f"（当前可提交：{'、'.join(names)}）" if names else "")
+        )
+    text = _require_text(summary, "处理说明")
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    _apply_status(db, row, user, action=ACT_SUBMIT, to_status=TASK_STATUS_RESOLVED, now=now, request=request)
+    _write_progress(db, row, user, ACT_SUBMIT, from_status=TASK_STATUS_PROCESSING, to_status=TASK_STATUS_RESOLVED, content=text, file_ids=files)
+    _notify(
+        db,
+        user_ids=[u for u in [row.received_by, *_flow_notify_targets(db, row, {user.id})] if u],
+        title=f"任务待确认：{row.task_no}",
+        content=f"{_actor_name(db, user)} 提交了任务「{row.title}」的处理结果，请确认。",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    _auto_resolve_alerts(db, row)
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_confirm(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    comment: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """确认完成（`resolved → closed`）：**接收人本人 / 组长 / 管理员**（D1）。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_RESOLVED:
+        raise _invalid_transition(row, ACT_CONFIRM)
+    if not _may_confirm(db, user, row):
+        raise forbidden("仅接收人、组长或管理员可确认完成（处理人不能确认自己提交的结果）")
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    _apply_status(db, row, user, action=ACT_CONFIRM, to_status=TASK_STATUS_CLOSED, now=now, request=request)
+    row.reminder_sent_at = None  # 已闭环，清掉兜底提醒标记
+    _write_progress(db, row, user, ACT_CONFIRM, from_status=TASK_STATUS_RESOLVED, to_status=TASK_STATUS_CLOSED, content=comment, file_ids=files)
+    _notify(
+        db,
+        user_ids=[u for u in [row.assignee_id, *_flow_notify_targets(db, row, {user.id})] if u],
+        title=f"任务已关闭：{row.task_no}",
+        content=f"{_actor_name(db, user)} 已确认任务「{row.title}」处理完成，任务关闭。",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_reject(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    reason: str | None = None,
+    content: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """打回（`resolved → processing`）：**打回理由必填**，`rejected_count + 1`（docs/18 §4.4）。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_RESOLVED:
+        raise _invalid_transition(row, ACT_REJECT)
+    if not _may_confirm(db, user, row):
+        raise forbidden("仅接收人、组长或管理员可打回")
+    text = _require_text(reason or content, "打回理由")
+    files = _assert_files_attachable(db, file_ids)
+    last_submit = db.execute(
+        select(TaskProgress)
+        .where(TaskProgress.task_id == row.id, TaskProgress.action == ACT_SUBMIT)
+        .order_by(TaskProgress.created_at.desc(), TaskProgress.id.desc())
+        .limit(1)
+    ).scalars().first()
+    now = now_utc()
+    uids_before = [row.assignee_id]  # 打回前的处理人（要通知他）
+    _apply_status(db, row, user, action=ACT_REJECT, to_status=TASK_STATUS_PROCESSING, now=now, request=request)
+    _write_progress(
+        db,
+        row,
+        user,
+        ACT_REJECT,
+        from_status=TASK_STATUS_RESOLVED,
+        to_status=TASK_STATUS_PROCESSING,
+        content=text,
+        file_ids=files,
+        rejected_from=last_submit.id if last_submit is not None else None,
+    )
+    # 打回通知：接收人（现在是处理人）+ 原处理人，让他们都知道被退了
+    _notify(
+        db,
+        user_ids=sorted({u for u in [row.received_by, row.assignee_id, *uids_before] if u} - {user.id}),
+        title=f"任务被打回：{row.task_no}",
+        content=f"{_actor_name(db, user)} 打回了任务「{row.title}」的处理结果，已退回接收人处理：{text[:120]}",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_reopen(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    reason: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """重新打开（`closed → processing`）：保留原 `rejected_count`（docs/18 §4.4）。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_CLOSED:
+        raise _invalid_transition(row, ACT_REOPEN)
+    if not _may_reopen(db, user, row):
+        raise forbidden("仅接收人/处理人本人、组长或管理员可重新打开")
+    text = (reason or "").strip() or None
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    _apply_status(db, row, user, action=ACT_REOPEN, to_status=TASK_STATUS_PROCESSING, now=now, request=request)
+    row.assignee_id = row.assignee_id or user.id
+    row.assigned_at = row.assigned_at or now
+    _write_progress(db, row, user, ACT_REOPEN, from_status=TASK_STATUS_CLOSED, to_status=TASK_STATUS_PROCESSING, content=text, file_ids=files)
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id}),
+        title=f"任务重新打开：{row.task_no}",
+        content=f"{_actor_name(db, user)} 重新打开了任务「{row.title}」" + (f"：{text[:80]}" if text else ""),
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_cancel(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    reason: str | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """撤销（`pending_receive → closed`）：**仅创建人**，仅待接收（docs/18 §4.4），用于误报。"""
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_PENDING_RECEIVE:
+        raise _invalid_transition(row, ACT_CANCEL)
+    if row.created_by is None or int(row.created_by) != int(user.id):
+        raise forbidden("仅创建人可撤销待接收任务")
+    text = _require_text(reason, "撤销理由")
+    now = now_utc()
+    _apply_status(db, row, user, action=ACT_CANCEL, to_status=TASK_STATUS_CLOSED, now=now, request=request)
+    _write_progress(db, row, user, ACT_CANCEL, from_status=TASK_STATUS_PENDING_RECEIVE, to_status=TASK_STATUS_CLOSED, content=text)
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+# ------------------------------------------------------------------ 辅助
+def _assert_flow_task(row: Task) -> None:
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
+        raise conflict("NOT_OPS_TASK", "专项任务不走运维流程，请使用状态流转接口", {"task_type": row.task_type})
+
+
+def flow_snapshot(db: Session, row: Task, user: CurrentUser) -> dict[str, Any]:
+    """动作执行后的统一返回：状态 + 流程图 + 处理记录（前端行内刷新用）。"""
+    return {
+        "id": row.id,
+        "task_no": row.task_no,
+        "status": row.status,
+        "task_type": row.task_type,
+        "received_by": row.received_by,
+        "assignee_id": row.assignee_id,
+        "rejected_count": int(row.rejected_count or 0),
+        "resolved_at": as_iso(row.resolved_at),
+        "closed_at": as_iso(row.closed_at),
+        "flow": build_flow(db, row),
+        "progress": list_progress(db, row.id),
+        "detail": serialize_detail(db, row, user),
+    }
+

@@ -242,6 +242,7 @@ def _ds_kpi(db: Session, user: CurrentUser, config: dict, start: date, end: date
     values["today_alert_new"] = {"label": "今日新增预警", "value": today_new, "unit": "条"}
 
     success_rate = None
+    check_total = None
     if has_table(db, "inspect_job"):
         try:
             start_utc = local_day_start_utc(today)
@@ -698,7 +699,11 @@ def _ds_dist_task(db: Session, user: CurrentUser, config: dict, start: date, end
         "open": "待处理",
         "in_progress": "进行中",
         "pending": "等待中",
-        "resolved": "已解决",
+        "pending_receive": "待接收",
+        "received": "已接收",
+        "assigned": "已派发",
+        "processing": "处理中",
+        "resolved": "待确认",
         "closed": "已关闭",
     }
     data = [{"name": label_map.get(r[0], r[0]), "value": int(r[1])} for r in rows]
@@ -763,7 +768,13 @@ def _ds_list_task(db: Session, user: CurrentUser, config: dict, start: date, end
         from app.modules.task.service import scope_clause
 
         limit = int(config.get("limit") or 8)
-        statuses = config.get("statuses") or ["open", "in_progress", "pending"]
+        try:
+            from app.modules.task.models import TASK_STATUS_ACTIVE as _active
+
+            default_statuses = list(_active)
+        except Exception:  # noqa: BLE001
+            default_statuses = ["open", "in_progress", "pending"]
+        statuses = config.get("statuses") or default_statuses
         stmt = select(Task).where(Task.status.in_(statuses))
         if config.get("only_mine", True):
             stmt = stmt.where(Task.owner_id == user.id)

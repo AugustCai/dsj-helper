@@ -80,7 +80,11 @@ def test_datasource_resource_task_flow(api):
     assert any(x["id"] == rid for x in r.json()["items"])
 
     # 3. 任务 + 编辑锁 + 编辑记录
-    r = api.post("/api/v1/tasks", json={"title": "IT 冒烟任务", "template_code": "inspect_handling", "priority": "P2"})
+    # docs/18 D13：冒烟覆盖的是 Markdown 正文 + 编辑锁链路（专项任务）
+    r = api.post(
+        "/api/v1/tasks",
+        json={"title": "IT 冒烟任务", "template_code": "inspect_handling", "priority": "P2", "task_type": "project"},
+    )
     assert r.status_code in (200, 201), r.text
     task = r.json()
     tid = task["id"]

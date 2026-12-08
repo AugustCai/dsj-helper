@@ -97,18 +97,27 @@
         <el-form-item label="标题" prop="title" required>
           <el-input v-model="form.title" maxlength="255" show-word-limit />
         </el-form-item>
+        <!-- 反馈人结构化（docs/18 §4.6）：三方人员无账号，自由输入即可 -->
         <el-row :gutter="8">
-          <el-col :span="12">
-            <el-form-item label="反馈人">
-              <el-input v-model="form.reporter" placeholder="图片里识别到的反馈人" maxlength="64" />
+          <el-col :span="8">
+            <el-form-item label="反馈人" required>
+              <el-input v-model="form.reporter" placeholder="图片里识别到的反馈人，识别不到请手填" maxlength="64" />
             </el-form-item>
           </el-col>
-          <el-col :span="12">
+          <el-col :span="8">
+            <el-form-item label="所属">
+              <el-input v-model="form.reporter_org" placeholder="如：交易组（可选）" maxlength="128" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="8">
             <el-form-item label="反馈时间">
               <el-input v-model="form.reported_at" placeholder="如 2026-12-04 09:30" maxlength="32" />
             </el-form-item>
           </el-col>
         </el-row>
+        <el-form-item label="联系方式">
+          <el-input v-model="form.reporter_contact" placeholder="电话 / 企微群名（可选）" maxlength="128" />
+        </el-form-item>
         <el-form-item label="问题摘要">
           <el-input v-model="form.problem" maxlength="255" />
         </el-form-item>
@@ -165,6 +174,12 @@
               >
                 <el-option v-for="r in resourceOptions" :key="r.id" :label="r.label" :value="r.id" />
               </el-select>
+            </el-form-item>
+            <el-form-item label="由我负责处理">
+              <el-switch v-model="form.receive_by_self" />
+              <span class="text-3" style="margin-left: 8px">
+                {{ form.receive_by_self ? '创建后我即接收人，可直接派发或处理' : '不勾选 → 落到「待接收」，等待他人认领' }}
+              </span>
             </el-form-item>
             <el-form-item label="AI 润色">
               <el-switch v-model="form.ai_polish" :disabled="aiDisabled" />
@@ -262,6 +277,9 @@ function resetFormFromInfo(info: any, title: string) {
   Object.assign(form, {
     title: title || '',
     reporter: info.reporter || '',
+    reporter_org: info.reporter_org || '',
+    reporter_contact: info.reporter_contact || '',
+    receive_by_self: true,
     reported_at: info.reported_at || '',
     problem: info.problem || '',
     detail: info.detail || '',
@@ -318,6 +336,10 @@ async function createTask() {
   try {
     const payload = {
       title: form.title,
+      task_type: 'ops',
+      receive_by_self: form.receive_by_self,
+      reporter_org: form.reporter_org || undefined,
+      reporter_contact: form.reporter_contact || undefined,
       file_ids: uploadedIds.value.slice(0, 5),
       priority: form.priority,
       resource_id: form.resource_id,
@@ -325,6 +347,8 @@ async function createTask() {
       info: {
         kind: result.value?.info?.kind || 'other',
         reporter: form.reporter,
+        reporter_org: form.reporter_org,
+        reporter_contact: form.reporter_contact,
         reported_at: form.reported_at,
         problem: form.problem,
         detail: form.detail,

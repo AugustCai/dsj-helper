@@ -1,11 +1,9 @@
 <template>
   <div class="md-editor-wrap">
     <div class="md-toolbar">
-      <el-radio-group :model-value="mode" size="small" @update:model-value="onModeChange">
-        <el-radio-button value="edit">编辑</el-radio-button>
-        <el-radio-button value="split">分屏</el-radio-button>
-        <el-radio-button value="preview">预览</el-radio-button>
-      </el-radio-group>
+      <!-- docs/18 D12（§17）：去掉「编辑 / 分屏 / 预览」三态切换，固定为编辑态；
+           需要预览时用 md-editor-v3 工具栏自带的预览按钮 -->
+      <span class="md-hint">正文编辑 · Ctrl/⌘+S 保存版本</span>
 
       <div class="spacer" />
 
@@ -27,7 +25,7 @@
       <MdEditor
         ref="editorRef"
         v-model="inner"
-        :preview="mode !== 'edit'"
+        :preview="false"
         :language="'zh-CN'"
         :toolbars-exclude="TOOLBARS_EXCLUDE"
         :no-upload-img="true"
@@ -70,7 +68,6 @@ import { http } from '@/api/http'
 const props = withDefaults(
   defineProps<{
     modelValue: string
-    mode?: 'edit' | 'split' | 'preview'
     height?: string
     dirty?: boolean
     saving?: boolean
@@ -79,11 +76,10 @@ const props = withDefaults(
     placeholder?: string
     uploadUrl?: string
   }>(),
-  { mode: 'split', height: '520px', dirty: false, saving: false, savedHint: '', generating: false, placeholder: 'markdown 正文…', uploadUrl: '/files' },
+  { height: '520px', dirty: false, saving: false, savedHint: '', generating: false, placeholder: 'markdown 正文…', uploadUrl: '/files' },
 )
 const emit = defineEmits<{
   'update:modelValue': [string]
-  'update:mode': ['edit' | 'split' | 'preview']
   save: []
 }>()
 
@@ -103,10 +99,6 @@ watch(
 watch(inner, (v) => {
   if (v !== props.modelValue) emit('update:modelValue', v)
 })
-
-function onModeChange(v: string | number | boolean | undefined) {
-  emit('update:mode', (v || 'split') as 'edit' | 'split' | 'preview')
-}
 
 /** 图片上传：md-editor-v3 支持粘贴/拖拽/选择，文件回调后逐个 POST /files */
 async function onUploadImg(files: File[], callback: (urls: string[]) => void) {
@@ -161,6 +153,11 @@ defineExpose({
   overflow: hidden;
   background: #fff;
 }
+.md-hint {
+  font-size: 12px;
+  color: var(--text-3, #8a9099);
+}
+
 .md-toolbar {
   display: flex;
   align-items: center;

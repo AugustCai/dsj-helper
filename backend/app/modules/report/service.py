@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import forbidden, not_found, validation_error
@@ -37,10 +37,16 @@ logger = get_logger(__name__)
 SCOPE_LABELS = {SCOPE_USER: "个人", SCOPE_TEAM: "团队", SCOPE_PROJECT: "专项", SCOPE_ALL: "全体"}
 STATUS_LABELS = {
     "draft": "草稿",
+    # 旧 6 态（专项任务）
     "open": "待处理",
     "in_progress": "进行中",
     "pending": "等待中",
-    "resolved": "已解决",
+    # 运维任务 7 态（docs/18 §4.1）
+    "pending_receive": "待接收",
+    "received": "已接收",
+    "assigned": "已派发",
+    "processing": "处理中",
+    "resolved": "待确认",
     "closed": "已关闭",
 }
 
@@ -249,7 +255,28 @@ def _stats_alerts(db: Session, user: CurrentUser, scope_type: str, scope_id: int
 
 
 def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None, start_utc: datetime, end_utc: datetime) -> dict[str, Any]:
-    empty = {"task_created": 0, "task_done": 0, "task_open": 0, "task_overdue": 0, "task_by_status": [], "contributors": [], "task_list": []}
+    """任务统计（docs/18 §16.3 口径修正）。
+
+    **修正前**：只按 `created_at ∈ [start, end)` 过滤 → 上期创建、本期关闭的任务不计入本期完成数，
+    周报出现"本周完成 0 单"却实际干了 5 单。
+
+    **修正后**：覆盖「在该周期内有过工作发生的任务」，即三者并集：
+    1. 新建：`created_at ∈ [start, end)` —— 本期新增了多少问题；
+    2. 完成：`closed_at ∈ [start, end)` —— 本期关掉了多少单（**跨期任务也算**）；
+    3. 有处理动作：`id IN (SELECT task_id FROM task_progress WHERE created_at ∈ [start,end))`。
+
+    另增加「运维任务专项」口径（§16.4）：平均响应/处理时长、打回率、反馈来源分布。
+    """
+    empty = {
+        "task_created": 0,
+        "task_done": 0,
+        "task_open": 0,
+        "task_overdue": 0,
+        "task_by_status": [],
+        "contributors": [],
+        "task_list": [],
+        "ops_task": {},
+    }
     if not has_table(db, "task"):
         return empty
     try:
@@ -257,10 +284,29 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
         from app.modules.task.service import user_name_map
 
         clause = _scope_clause_for_tasks(db, user, scope_type, scope_id)
-        stmt = select(Task).where(Task.created_at >= start_utc, Task.created_at < end_utc)
+        created_clause = and_(Task.created_at >= start_utc, Task.created_at < end_utc)
+        closed_clause = and_(Task.closed_at.isnot(None), Task.closed_at >= start_utc, Task.closed_at < end_utc)
+        id_clauses = [created_clause, closed_clause]
+        # 维度 3：本期有处理动作（task_progress）
+        if has_table(db, "task_progress"):
+            try:
+                from app.modules.task.models import TaskProgress
+
+                progress_ids = select(TaskProgress.task_id).where(
+                    TaskProgress.created_at >= start_utc, TaskProgress.created_at < end_utc
+                )
+                id_clauses.append(Task.id.in_(progress_ids))
+            except Exception:  # noqa: BLE001 - 表存在但模型不可用时退化为两维
+                pass
+        stmt = select(Task).where(or_(*id_clauses))
         if clause is not None:
             stmt = stmt.where(clause)
-        tasks = list(db.execute(stmt).scalars().all())
+        tasks = list(db.execute(stmt.order_by(Task.updated_at.desc())).scalars().all())
+
+        # 本期关闭的任务（跨期也算，供"完成"口径）
+        closed_ids = {int(t.id) for t in tasks if t.closed_at is not None and start_utc <= t.closed_at < end_utc}
+        created_ids = {int(t.id) for t in tasks if start_utc <= t.created_at < end_utc}
+
         now = now_utc()
         by_status: dict[str, int] = {}
         contributors: dict[int, dict[str, int]] = {}
@@ -268,13 +314,15 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
         done = 0
         for t in tasks:
             by_status[t.status] = by_status.get(t.status, 0) + 1
-            if t.status in ("resolved", "closed"):
+            is_done = int(t.id) in closed_ids
+            if is_done:
                 done += 1
             if t.due_at is not None and t.due_at < now and t.status not in ("resolved", "closed"):
                 overdue += 1
-            item = contributors.setdefault(t.owner_id, {"done": 0, "total": 0})
+            owner = getattr(t, "assignee_id", None) or t.owner_id
+            item = contributors.setdefault(int(owner), {"done": 0, "total": 0})
             item["total"] += 1
-            if t.status in ("resolved", "closed"):
+            if is_done:
                 item["done"] += 1
         names = user_name_map(db, contributors.keys())
         contrib_list = sorted(
@@ -282,21 +330,110 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
             key=lambda x: (-x["done"], -x["total"]),
         )
         task_list = [
-            {"id": t.id, "task_no": t.task_no, "title": t.title, "status": t.status, "priority": t.priority, "owner_id": t.owner_id}
+            {
+                "id": t.id,
+                "task_no": t.task_no,
+                "title": t.title,
+                "status": t.status,
+                "priority": t.priority,
+                "owner_id": t.owner_id,
+                "is_created": int(t.id) in created_ids,
+                "is_closed": int(t.id) in closed_ids,
+            }
             for t in tasks[:50]
         ]
+
         return {
-            "task_created": len(tasks),
+            "task_created": len(created_ids),
             "task_done": done,
             "task_open": len(tasks) - done,
             "task_overdue": overdue,
+            "task_total_involved": len(tasks),
             "task_by_status": [{"name": STATUS_LABELS.get(k, k), "value": v} for k, v in by_status.items()],
             "contributors": contrib_list[:10],
             "task_list": task_list,
+            "ops_task": _stats_ops_tasks(db, tasks, created_ids, closed_ids),
         }
     except Exception as exc:  # noqa: BLE001
         logger.debug("report task stats failed: %s", exc)
         return empty
+
+
+def _stats_ops_tasks(db: Session, tasks: list[Any], created_ids: set[int], closed_ids: set[int]) -> dict[str, Any]:
+    """运维任务专项章节（docs/18 §16.4）：平均响应/处理时长、打回率、反馈来源分布、超期未关闭。"""
+    out: dict[str, Any] = {
+        "reported": len(created_ids),
+        "closed": len(closed_ids),
+        "open": 0,
+        "avg_response_hours": None,
+        "avg_handle_hours": None,
+        "reject_rate": 0.0,
+        "rejected_total": 0,
+        "by_reporter_org": [],
+        "closed_list": [],
+        "overdue_list": [],
+    }
+    try:
+        ops = [t for t in tasks if (getattr(t, "task_type", None) or "ops") == "ops"]
+        if not ops:
+            return out
+        now = now_utc()
+        resp: list[float] = []
+        handle: list[float] = []
+        rejected_total = 0
+        by_org: dict[str, int] = {}
+        overdue_list: list[dict[str, Any]] = []
+        closed_list: list[dict[str, Any]] = []
+        from app.modules.task.service import user_name_map
+
+        names = user_name_map(db, {getattr(t, "received_by", None) for t in ops} | {getattr(t, "assignee_id", None) for t in ops})
+        for t in ops:
+            org = (getattr(t, "reporter_org", None) or "未填").strip() or "未填"
+            by_org[org] = by_org.get(org, 0) + 1
+            rejected_total += int(getattr(t, "rejected_count", 0) or 0)
+            received_at = getattr(t, "received_at", None)
+            submitted_at = getattr(t, "submitted_at", None)
+            closed_at = getattr(t, "closed_at", None)
+            if received_at is not None and t.created_at is not None:
+                resp.append(max((received_at - t.created_at).total_seconds(), 0) / 3600.0)
+            if submitted_at is not None and received_at is not None:
+                handle.append(max((submitted_at - received_at).total_seconds(), 0) / 3600.0)
+            if int(t.id) in closed_ids:
+                closed_list.append(
+                    {
+                        "task_no": t.task_no,
+                        "title": t.title,
+                        "reporter": getattr(t, "reporter_name", "") or "-",
+                        "assignee": names.get(getattr(t, "assignee_id", None)) or "-",
+                        "hours": round((closed_at - t.created_at).total_seconds() / 3600.0, 1) if closed_at and t.created_at else None,
+                    }
+                )
+            if t.status not in ("resolved", "closed"):
+                if t.due_at is not None and t.due_at < now:
+                    overdue_list.append(
+                        {
+                            "task_no": t.task_no,
+                            "title": t.title,
+                            "status": STATUS_LABELS.get(t.status, t.status),
+                            "hours": round((now - t.due_at).total_seconds() / 3600.0, 1),
+                        }
+                    )
+        out["open"] = len([t for t in ops if t.status not in ("resolved", "closed")])
+        out["avg_response_hours"] = round(sum(resp) / len(resp), 2) if resp else None
+        out["avg_handle_hours"] = round(sum(handle) / len(handle), 2) if handle else None
+        out["rejected_total"] = rejected_total
+        out["reject_rate"] = round(rejected_total / len(ops), 3) if ops else 0.0
+        total_org = sum(by_org.values()) or 1
+        out["by_reporter_org"] = sorted(
+            [{"org": k, "count": v, "ratio": round(v / total_org, 3)} for k, v in by_org.items()],
+            key=lambda x: -x["count"],
+        )[:10]
+        out["closed_list"] = closed_list[:20]
+        out["overdue_list"] = sorted(overdue_list, key=lambda x: -x["hours"])[:10]
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ops task stats failed: %s", exc)
+        return out
 
 
 def _stats_metrics(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None, start: date, end: date) -> dict[str, Any]:
@@ -374,6 +511,33 @@ def render_stats_md(stats: dict[str, Any], title: str) -> str:
         lines += ["", "### 协作者贡献", "", "| 成员 | 完成 | 总计 |", "|------|------|------|"]
         lines += [f"| {c['name']} | {c['done']} | {c['total']} |" for c in stats["contributors"]]
 
+    # ---- 运维任务专项（docs/18 §16.4）
+    ops = stats.get("ops_task") or {}
+    if ops.get("reported") or ops.get("closed") or ops.get("open"):
+        lines += ["", "### 运维任务专项", ""]
+        lines += [
+            "| 指标 | 数值 |",
+            "|------|------|",
+            f"| 本期新提出 | {ops.get('reported', 0)} |",
+            f"| 本期已关闭 | {ops.get('closed', 0)} |",
+            f"| 期末未关闭 | {ops.get('open', 0)} |",
+            f"| 平均响应时长 | {_fmt_hours(ops.get('avg_response_hours'))} |",
+            f"| 平均处理时长 | {_fmt_hours(ops.get('avg_handle_hours'))} |",
+            f"| 打回率 | {ops.get('reject_rate', 0) * 100:.1f}%（打回 {ops.get('rejected_total', 0)} 次） |",
+        ]
+        if ops.get("by_reporter_org"):
+            lines += ["", "#### 按反馈来源", "", "| 反馈人所属 | 数量 | 占比 |", "|-----------|------|------|"]
+            lines += [f"| {i['org']} | {i['count']} | {i['ratio'] * 100:.0f}% |" for i in ops["by_reporter_org"]]
+        if ops.get("closed_list"):
+            lines += ["", "#### 本期关闭清单", "", "| 单号 | 标题 | 提出人 | 处理人 | 用时(h) |", "|------|------|--------|--------|---------|"]
+            lines += [
+                f"| {i['task_no']} | {i['title']} | {i['reporter']} | {i['assignee']} | {i['hours'] if i['hours'] is not None else '-'} |"
+                for i in ops["closed_list"]
+            ]
+        if ops.get("overdue_list"):
+            lines += ["", "#### 超期未关闭（需关注）", "", "| 单号 | 标题 | 状态 | 已超期(h) |", "|------|------|------|-----------|"]
+            lines += [f"| {i['task_no']} | {i['title']} | {i['status']} | {i['hours']} |" for i in ops["overdue_list"]]
+
     lines += ["", "## 四、数据健康", ""]
     if stats.get("daily_total"):
         lines += ["| 日期 | 日增量合计 |", "|------|-----------|"]
@@ -381,6 +545,12 @@ def render_stats_md(stats: dict[str, Any], title: str) -> str:
     else:
         lines.append("- 本期无日增量数据")
     return "\n".join(lines) + "\n"
+
+
+def _fmt_hours(v: Any) -> str:
+    if v is None:
+        return "-"
+    return f"{float(v):.1f} 小时"
 
 
 def _fmt_min(v: Any) -> str:
