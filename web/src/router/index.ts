@@ -105,7 +105,9 @@ const routes: RouteRecordRaw[] = [
       { path: 'task/list', name: 'task-list', component: () => import('@/views/task/TaskListView.vue'), meta: { title: '任务列表', perm: 'task:create' } },
       // 旧路径兼容（收藏/分享链接不能失效）：/task/mine、/task/all 统一跳到新列表；
       // 注意在 task/:id 之前定义，否则会被当成 id 解析。
-      { path: 'task/mine', redirect: (to: any) => ({ path: '/task/list', query: { ...to.query } }) },
+      // `scope=mine` 显式带上：管理员在任务列表里**默认看全部**，但从「我的待办」点进来
+      // 必须仍然是「与我有关」，否则点了"我的待办"却看到全量任务（入口语义被吃掉）
+      { path: 'task/mine', redirect: (to: any) => ({ path: '/task/list', query: { ...to.query, scope: 'mine' } }) },
       { path: 'task/all', redirect: (to: any) => ({ path: '/task/list', query: { ...to.query, scope: 'all' } }) },
       { path: 'task/:id(\\d+)', name: 'task-detail', component: () => import('@/views/task/TaskDetailView.vue'), meta: { title: '任务详情', parent: '/task/list', perm: 'task:create' } },
       { path: 'board/mine', name: 'board-mine', component: () => import('@/views/board/BoardView.vue'), meta: { title: '我的看板', perm: 'board:personal' } },

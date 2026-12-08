@@ -114,7 +114,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 592 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 597 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 
@@ -159,7 +159,7 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_task_due_at.py`（7）默认当日 23:59、历史空值不报错、禁止清空
 
 **第四轮新增测试（实施步骤 / 问题描述 / 进度，docs/19）**：
-- `test_task_subtask.py`（25）AI 拆解落库/顺序/replace 只清未开工/统一指派；手工增改删、标题校验、20 条上限；**指派自动加入协作者 + 通知 + 写处理记录**；权限（非接收人 403/404、步骤处理人可改自己状态）；完成度统计、取消不计入总数；待接收 422、专项 409、跨任务 404、`ai-split` 不被 `{sid}` 抢占；**子任务变更 touch 主任务 `updated_at`** 与「刷新详情可见新增步骤」
+- `test_task_subtask.py`（30）AI 拆解落库/顺序/**默认继承主任务实施人（含协作者/通知/显式覆盖/未派发不指派/replace 仍继承 5 例）**/replace 只清未开工/统一指派；手工增改删、标题校验、20 条上限；**指派自动加入协作者 + 通知 + 写处理记录**；权限（非接收人 403/404、步骤处理人可改自己状态）；完成度统计、取消不计入总数；待接收 422、专项 409、跨任务 404、`ai-split` 不被 `{sid}` 抢占；**子任务变更 touch 主任务 `updated_at`** 与「刷新详情可见新增步骤」
 - `test_task_problem_progress.py`（24）问题描述可改/附件增删/权限；子任务备注与附件；**进度阶梯 0→10→20→40→80→90→100 单调不减**、拆分不倒退、列表带进度；**步骤处理人可改自己备注/附件但不能改标题/改派**
 - `test_task_subtask.py` 追加：多实施人、主任务实施人自动汇总（改人/删步骤）、AI 拆分不改问题描述
 - `test_task_taskflow_perms.py`（15）**细粒度权限**：首/末子任务实施人可完成、中间步骤不可、负责人/被指派人可完成、无关组员不可；只有负责人可确认/打回、被指派人即便有 task:edit 也不可、打回理由必填；实施人只能改自己的子任务、可加备注附件、不能改标题/改派、多实施人任一人可改
@@ -349,6 +349,7 @@ dsj-helper/
     - **子任务「全部做完」不会自动关闭主任务**——仍必须走 `提交完成 → 确认完成`（D1 闭环底线不能被绕过）。**只允许「派发 / 开始处理」两类前向推进**（见下方 v1.2 的 `_auto_advance_main`），**不允许**子任务 done → 主任务 resolved/closed。
     - **指派必须联动**（`subtasks._assign_side_effects`）：把处理人**加入主任务 `task_member`**（否则他看不到主任务）+ 写 `task_progress` + 发通知。批量指派只发**一条**通知。
     - **AI 拆解必须可降级**：`POST /tasks/{id}/subtasks/ai-split` 调 AI（`biz_type=task_subtask_split`，场景「步骤拆解」）；AI 不可用/解析失败时走 `_rule_split()`（识别显式动作 + 合并确认 + 标准闭环，3~8 步），返回 `degraded=true`，**绝不报错阻塞**。
+    - **AI 拆解默认继承主任务实施人（v1.12）**：未显式传 `assignee_id/assignee_ids` 时，若主任务已派发（`task.assignee_id` 有值），拆出的步骤**默认指派给该实施人**（`assignee_inherited=true`），走与手工指派相同的副作用（加协作者 + 处理记录「按任务实施人指派给 X」+ 通知）。主任务未派发则保持不指派。显式传指派优先。`replace` 重拆同样继承。
     - `replace=true` 只清理「未开工且未指派」的 todo，已开工的保留。
     - 权限：**增删改指派 = 接收人/组长/管理员**；**只改状态**额外允许该步骤处理人本人。未接收（`pending_receive`）不允许拆步骤（422）；`project` 任务没有步骤（409）。
     - 上限 20 步；路由 `/subtasks/ai-split` 必须排在 `/subtasks/{sid}` 之前。
@@ -366,6 +367,7 @@ dsj-helper/
     - **状态徽标 7 态配色（v1.2）**：`TaskStatusTag` 必须覆盖 `pending_receive/received/assigned/processing/resolved/closed`（橙红→琥珀→天蓝→主蓝→紫→绿），漏了会落到灰色兜底、列表看不出阶段。
     - **名字映射要包含接收人/处理人**：`serialize_brief` 的 `user_name_map` 必须带上 `received_by`/`assignee_id`，否则详情页「实施人」显示为空。
     - **任务列表合并（v1.3）**：菜单只有「任务列表」（`/task/list`），**默认 `mine=true`**（我创建/接收/处理/负责/参与并集）；组长/管理员可切 `scope=all`。`/task/mine`、`/task/all` 保留**重定向**（旧链接不能失效）。
+    - **任务列表默认范围按入口区分（v1.12）**：**管理员从菜单裸进 `/task/list` 默认「全部任务」**（系统维护者要看全量），**组长仍默认「与我有关」**（日常跟进自己组里的单）。`/task/mine` 重定向必须带上 `scope=mine`——否则管理员从工作台点「我的待办」会看到全量任务，入口语义被吃掉。URL 显式带 `scope` 时以 URL 为准（刷新/分享链接一致）。
     - **列表默认状态 = 未闭环 + `resolved`**：`resolved`（待确认）也是待办，默认必须显示。
     - **工作台待办口径（v1.3 踩坑）**：工作台 `/tasks` 请求的状态**必须用前端 `TASK_ACTIVE_STATUSES`**，与后端 `TASK_STATUS_ACTIVE` 同口径。曾写成 `open,in_progress,pending`（专项旧 6 态）→ 运维任务恒为 0 条 → 「我的待办任务」永远空。`tests/test_workbench_todo.py` 守回归（含「KPI 条数 == 列表条数」）。
     - **操作确认框（v1.3）**：会改状态/发通知的动作（接收、接收并处理、开始处理、派发、确认完成）**必须先 `ElMessageBox.confirm`**。走弹窗填说明的动作（提交完成/打回/撤销/重开）不重复确认。

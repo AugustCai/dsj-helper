@@ -478,10 +478,18 @@ async function onAiSplit() {
     const res = await post<any>(`/tasks/${props.taskId}/subtasks/ai-split`, { replace: hasSteps })
     items.value = res.items || []
     stats.value = res.stats || stats.value
+    // 已派发的任务会自动把步骤指派给实施人——要让用户知道"不用再点一遍了"
+    const who = (res.assignee_names || []).filter(Boolean).join('、')
+    const suffix =
+      who && res.assignee_inherited
+        ? `，已按任务实施人指派给 ${who}`
+        : who
+          ? `，已指派给 ${who}`
+          : ''
     ElMessage.success(
       res.degraded
-        ? `AI 不可用，已按标准运维流程拆出 ${res.created} 个步骤（可手工调整）`
-        : `AI 已拆出 ${res.created} 个步骤`,
+        ? `AI 不可用，已按标准运维流程拆出 ${res.created} 个步骤${suffix}（可手工调整）`
+        : `AI 已拆出 ${res.created} 个步骤${suffix}`,
     )
     emit('changed', res)
   } catch {

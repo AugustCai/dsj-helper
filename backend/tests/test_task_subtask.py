@@ -71,6 +71,77 @@ def test_ai_split_unifies_assignment(b3):
     assert all(i["assignee_id"] == b3.users["bob"]["id"] for i in out["items"])
 
 
+# ====================================================================== 1.1 AI 拆解默认继承主任务实施人
+def _assigned_task(ctx, who="alice"):
+    """建单（`_create` 默认「由我负责」→ 已是 received）后派发给 bob（主任务 assignee_id=bob）。"""
+    task = _create(ctx)
+    tid = task["id"]
+    api_ok(ctx.client().post(f"{BASE}/tasks/{tid}/assign", json={"assignee_id": ctx.users["bob"]["id"]}, headers=ctx.headers(who)))
+    return tid
+
+
+def test_ai_split_inherits_main_assignee(b3):
+    """任务已派发给实施人后，AI 拆出的子任务默认指派给该实施人（无需再手工点一遍）。"""
+    tid = _assigned_task(b3)
+    bob = b3.users["bob"]["id"]
+    out = api_ok(_split(b3, tid))
+    assert out["assignee_inherited"] is True
+    assert out["assignee_ids"] == [bob]
+    assert out["assignee_names"] == ["鲍勃"]
+    assert out["items"], "应拆出步骤"
+    for item in out["items"]:
+        assert item["assignee_id"] == bob
+        assert item["assignee_ids"] == [bob]
+
+
+def test_ai_split_inherit_writes_collaborator_and_notify(b3):
+    """继承指派同样要有副作用：加入协作者 + 写处理记录 + 通知。"""
+    tid = _assigned_task(b3)
+    bob = b3.users["bob"]["id"]
+    api_ok(_split(b3, tid))
+
+    from app.modules.task.models import TaskMember, TaskProgress
+
+    db = b3.fresh()
+    try:
+        member_ids = [m.user_id for m in db.query(TaskMember).filter(TaskMember.task_id == tid).all()]
+        assert bob in member_ids, "实施人应被加入主任务协作者"
+        texts = [r.content or "" for r in db.query(TaskProgress).filter(TaskProgress.task_id == tid).all()]
+        assert any("按任务实施人指派给" in t for t in texts), f"应记录继承指派：{texts}"
+    finally:
+        db.close()
+
+
+def test_ai_split_explicit_assignee_beats_inheritance(b3):
+    """显式传入 assignee_id 时以它为准，不被主任务实施人覆盖。"""
+    tid = _assigned_task(b3)
+    alice = b3.users["alice"]["id"]
+    out = api_ok(_split(b3, tid, assignee_id=alice))
+    assert out["assignee_inherited"] is False
+    assert out["assignee_ids"] == [alice]
+    assert all(i["assignee_id"] == alice for i in out["items"])
+
+
+def test_ai_split_without_assignee_stays_unassigned(b3):
+    """主任务没派发（assignee_id 为空）时，子任务保持未指派，由接收人手工分配。"""
+    task = _create(b3)  # 默认由我负责 → received，但没有指派实施人
+    assert task["assignee_id"] is None
+    out = api_ok(_split(b3, task["id"]))
+    assert out["assignee_inherited"] is False
+    assert out["assignee_ids"] == []
+    assert all(i["assignee_id"] is None for i in out["items"])
+
+
+def test_ai_split_replace_keeps_inheritance(b3):
+    """重新拆解（replace）时同样要继承实施人。"""
+    tid = _assigned_task(b3)
+    bob = b3.users["bob"]["id"]
+    api_ok(_split(b3, tid))
+    out = api_ok(_split(b3, tid, replace=True))
+    assert out["assignee_inherited"] is True
+    assert all(i["assignee_id"] == bob for i in out["items"])
+
+
 # ====================================================================== 2. 增删改
 def test_create_manual_subtask(b3):
     task = _create(b3)

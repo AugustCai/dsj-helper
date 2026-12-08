@@ -568,9 +568,29 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 
-// 范围：默认「与我有关」，可由组长/管理员切到「全部」
+// 范围：默认「与我有关」，可由组长/管理员切到「全部」。
+// **管理员从菜单进入时默认「全部」**（管理员是系统维护者，需要一眼看全量）；
+// 组长仍默认「与我有关」——组长日常主要是跟进自己组里的单，切「全部」容易找不到重点。
+// 两类入口要区分清楚，不能一律按角色判断：
+//   · `/task/list`（菜单、直接打开）        → 管理员默认 all
+//   · `/task/mine` 重定向进来（工作台「我的待办」）→ 必须仍按 mine，否则点了"我的待办"却看到全部
+//   · URL 显式带 scope                      → 以 URL 为准（刷新、分享链接保持一致）
 const canSeeAll = computed(() => auth.isAdmin || auth.has('task:edit'))
-const scopeMode = ref<'mine' | 'all'>((route.query.scope as any) === 'all' && canSeeAll.value ? 'all' : 'mine')
+function initialScope(): 'mine' | 'all' {
+  if (!canSeeAll.value) return 'mine'
+  const q = route.query.scope as string | undefined
+  if (q === 'all' || q === 'mine') return q
+  // 从「我的待办 / 我的」入口或工作台跳过来的，一律保持「与我有关」
+  if (route.query.mine === '1' || route.query.mine === 'true') return 'mine'
+  if ((route.query as any).from === 'mine') return 'mine'
+  // 侧边栏「任务列表」等裸进入：管理员看全部
+  return auth.isAdmin ? 'all' : 'mine'
+}
+const scopeMode = ref<'mine' | 'all'>(initialScope())
+// 首次进入若是「因角色默认成 all」，把 scope 同步进 URL：刷新/复制链接都能保持一致
+if (scopeMode.value === 'all' && (route.query.scope as any) !== 'all') {
+  router.replace({ query: { ...route.query, scope: 'all' } })
+}
 const subTitle = computed(() =>
   scopeMode.value === 'all' ? '全部任务（组长/管理员视角，可按人分组）' : '与我有关的任务：我创建的 + 我接收的 + 我处理的 + 我参与的需求',
 )

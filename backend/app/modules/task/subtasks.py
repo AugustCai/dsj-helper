@@ -774,13 +774,21 @@ async def split_into_subtasks(
     """把 AI 拆解结果**落库**为子任务（接收人操作）。
 
     - `replace=True` 时先清掉尚未开始的 `todo` 步骤（已开始的保留），避免重复拆分堆叠；
-    - `assignee_id` 可选：一次性把所有新步骤指派给同一人。
+    - `assignee_id` / `assignee_ids` 显式传入时优先用它；
+    - **未显式传入时，默认沿用主任务已有的实施人**（`task.assignee_id`）——任务已经派给某人后，
+      AI 拆出来的步骤本就该由他执行，让用户每条再点一次指派没有意义。
+      主任务未派发（`assignee_id` 为空）时保持不指派，由接收人手工分配。
     """
     main = task_service.get_task_or_404(db, task_id, user)
     _assert_ops(main)
     _assert_received(main)
     _assert_can_manage(db, user, main)
     wanted = list(assignee_ids) if assignee_ids is not None else ([assignee_id] if assignee_id else [])
+    inherited = False
+    if not wanted and main.assignee_id:
+        # 继承主任务实施人（需求：已派发任务的 AI 子任务默认指派给该实施人）
+        wanted = [int(main.assignee_id)]
+        inherited = True
     final_ids = _normalize_assignees(db, wanted)
 
     removed = 0
@@ -831,7 +839,11 @@ async def split_into_subtasks(
                 action="process",
                 from_status=main.status,
                 to_status=main.status,
-                content=f"【实施步骤】AI 拆分出 {len(created)} 个步骤，统一指派给 {_names}",
+                content=(
+                    f"【实施步骤】AI 拆分出 {len(created)} 个步骤，"
+                    + ("按任务实施人指派给 " if inherited else "统一指派给 ")
+                    + f"{_names}"
+                ),
                 created_at=now_utc(),
             )
         )
@@ -850,16 +862,35 @@ async def split_into_subtasks(
     _sync_main_assignees(db, main)
     _touch_task(main)
     db.flush()
-    task_service._audit(db, user, "task.subtask_split", "task", main.id, after={"created": len(created), "replace": replace, "degraded": split["degraded"]})
+    task_service._audit(
+        db,
+        user,
+        "task.subtask_split",
+        "task",
+        main.id,
+        after={
+            "created": len(created),
+            "replace": replace,
+            "degraded": split["degraded"],
+            "assignee_ids": final_ids,
+            "assignee_inherited": inherited,
+        },
+    )
     db.flush()
 
     items = list_subtasks(db, main.id)
+    names = task_service.user_name_map(db, final_ids) if final_ids else {}
     return {
         "created": len(created),
         "removed": removed,
         "degraded": split["degraded"],
         "model": split.get("model"),
         "ai_status": split.get("ai_status"),
+        # 指派信息同时给出 id 与姓名，供前端提示「已指派给 X」
+        "assignee_ids": final_ids,
+        "assignee_names": [names.get(u) or f"#{u}" for u in final_ids],
+        # 是否「继承主任务实施人」（未显式传指派时自动带上的）
+        "assignee_inherited": inherited,
         "items": items,
         "stats": subtask_stats(items),
     }
