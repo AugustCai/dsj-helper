@@ -104,73 +104,76 @@
         </div>
       </el-tab-pane>
 
-      <!-- ===================== 角色与权限矩阵 ===================== -->
-      <el-tab-pane label="角色与权限" name="roles">
-        <div class="role-layout">
-          <div class="card role-list">
-            <div class="card-head">
+      <!-- ===================== 角色管理 ===================== -->
+      <!-- 授权不在本页做：统一在「权限配置」(/system/access)——
+           那里才有勾操作自动补页面/菜单的级联、菜单树维护与角色预览。
+           本 tab 只负责角色本身的增删改（名称/标识/数据范围）。 -->
+      <el-tab-pane label="角色管理" name="roles">
+        <div class="card">
+          <div class="card-head">
+            <div class="flex gap-8">
               <h3 class="card-title">角色</h3>
-              <el-button size="small" :icon="Plus" v-has-perm="'role:manage'" @click="openRole()">新建</el-button>
+              <el-tag size="small" effect="plain" type="info">{{ roles.length }} 个</el-tag>
             </div>
-            <div
-              v-for="r in roles"
-              :key="r.id"
-              class="role-item"
-              :class="{ active: currentRole?.id === r.id }"
-              @click="selectRole(r)"
-            >
-              <div class="ri-main">
-                <div class="bold">{{ r.name }}</div>
-                <div class="text-3 text-12 mono">{{ r.code || r.role_code }}</div>
-              </div>
-              <el-tag size="small" effect="plain" type="info">{{ r.user_count ?? 0 }} 人</el-tag>
+            <div class="head-extra">
+              <el-link type="primary" :underline="false" @click="$router.push('/system/access')">
+                去「权限配置」给角色授权（菜单 / 页面 / 操作）→
+              </el-link>
+              <el-button size="small" :icon="Refresh" @click="reloadRoles">重载</el-button>
+              <el-button size="small" :icon="Plus" v-has-perm="'role:manage'" @click="openRole()">新建角色</el-button>
             </div>
-            <EmptyState v-if="!roles.length" description="暂无角色" :image-size="60" />
           </div>
 
-          <div class="card matrix-card">
-            <div class="card-head">
-              <div class="flex gap-8">
-                <h3 class="card-title">{{ currentRole ? `权限矩阵 · ${currentRole.name}` : '权限矩阵' }}</h3>
-                <el-tag v-if="permDirty" size="small" type="warning" effect="plain">未保存</el-tag>
-              </div>
-              <div class="head-extra">
-                <el-button v-if="currentRole" size="small" @click="openRole(currentRole)">编辑角色信息</el-button>
+          <el-alert type="info" :closable="false" show-icon class="mt-8">
+            角色决定<b>权限</b>（能看哪些页面、能做什么操作），授权请在
+            <el-link type="primary" :underline="false" @click="$router.push('/system/access')">权限配置</el-link>
+            里按页面/操作勾选；数据范围（本人/本组/全部）在角色上配置。
+          </el-alert>
+
+          <el-table :data="roles" v-loading="loading" class="mt-12" row-key="id">
+            <el-table-column prop="name" label="角色名" min-width="140" />
+            <el-table-column prop="code" label="标识" width="140">
+              <template #default="{ row }"><span class="mono text-12">{{ row.code }}</span></template>
+            </el-table-column>
+            <el-table-column label="数据范围" width="120">
+              <template #default="{ row }">
+                <el-tag size="small" effect="plain">{{ labelOf(DATA_SCOPES, row.data_scope) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="用户数" width="90">
+              <template #default="{ row }">{{ row.user_count ?? 0 }} 人</template>
+            </el-table-column>
+            <el-table-column label="已授权" width="100">
+              <template #default="{ row }">
+                <el-link
+                  type="primary"
+                  :underline="false"
+                  @click="$router.push('/system/access')"
+                >{{ (row.permission_codes || []).length }} 项</el-link>
+              </template>
+            </el-table-column>
+            <el-table-column label="类型" width="90">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.is_builtin ? 'warning' : 'info'" effect="plain">
+                  {{ row.is_builtin ? '内置' : '自定义' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="description" label="说明" min-width="200" show-overflow-tooltip />
+            <el-table-column label="操作" width="170" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" v-has-perm="'role:manage'" @click="openRole(row)">编辑</el-button>
                 <el-button
-                  v-if="currentRole && !currentRole.is_builtin"
-                  size="small"
+                  v-if="!row.is_builtin"
+                  link
                   type="danger"
-                  plain
                   v-has-perm="'role:manage'"
-                  @click="removeRole(currentRole)"
-                >
-                  删除角色
-                </el-button>
-                <el-button size="small" :disabled="!permDirty" @click="reloadRoles">重载</el-button>
-                <el-button size="small" type="primary" :loading="permSaving" :disabled="!permDirty" v-has-perm="'role:manage'" @click="savePerms">
-                  保存权限
-                </el-button>
-              </div>
-            </div>
-            <div class="matrix-tip text-3 text-12">
-              勾选 = 该角色拥有该权限点；矩阵内可跨角色对比（一次保存全部变更）。管理员角色默认拥有全部权限。
-            </div>
-            <PermMatrix
-              v-if="roles.length && permGroups.length"
-              v-model="permMap"
-              :roles="roles"
-              :groups="permGroups"
-              :editable="canManageRole"
-              class="mt-12"
-            />
-            <el-skeleton v-else-if="permCatalogLoading" :rows="4" animated class="mt-12" />
-            <EmptyState
-              v-else
-              :description="roles.length ? '权限目录加载失败，请刷新重试' : '暂无角色可配置'"
-              :image-size="60"
-              class="mt-12"
-            />
-          </div>
+                  @click="removeRole(row)"
+                >删除</el-button>
+              </template>
+            </el-table-column>
+            <template #empty><EmptyState description="暂无角色" :image-size="60" /></template>
+          </el-table>
         </div>
       </el-tab-pane>
     </el-tabs>
@@ -311,17 +314,15 @@ import { useRoute } from 'vue-router'
 import { del, post, put, safeGet, safePage } from '@/api/http'
 import EmptyState from '@/components/common/EmptyState.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
-import PermMatrix from '@/components/common/PermMatrix.vue'
 import RelativeTime from '@/components/common/RelativeTime.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { queryToForm } from '@/utils/common'
-import { DATA_SCOPES, groupPermissions, labelOf, type PermGroup } from '@/utils/constants'
+import { DATA_SCOPES, labelOf } from '@/utils/constants'
 
 const route = useRoute()
 const auth = useAuthStore()
 const tab = ref<'users' | 'roles'>((route.query.tab as any) || 'users')
-const canManageRole = computed(() => auth.has('role:manage') || auth.isAdmin)
 
 // ---------------- 组织 / 角色选项 ----------------
 const orgTree = ref<any[]>([])
@@ -335,7 +336,6 @@ async function loadOptions() {
   orgTree.value = Array.isArray(orgs) ? orgs : (orgs as any)?.items || []
   const list = Array.isArray(rs) ? rs : (rs as any)?.items || []
   roles.value = list.map((r: any) => ({ ...r, code: r.code || r.role_code }))
-  if (!currentRole.value && roles.value.length) selectRole(roles.value[0])
 }
 
 function orgName(id?: number) {
@@ -534,88 +534,17 @@ async function doHandover() {
   }
 }
 
-// ---------------- 角色权限矩阵 ----------------
-const currentRole = ref<any>(null)
-const permMap = ref<Record<number, string[]>>({})
-const permSavedSnapshot = ref('{}')
-const permSaving = ref(false)
-// 权限目录：**从后端拉取**（唯一事实来源），不再前端硬编码（AGENTS.md §4.1）
-const permGroups = ref<PermGroup[]>([])
-const permCatalogLoading = ref(false)
-const permDirty = computed(() => JSON.stringify(permMap.value) !== JSON.stringify(JSON.parse(permSavedSnapshot.value || '{}')))
-
-async function loadPermissionCatalog() {
-  if (permGroups.value.length) return
-  permCatalogLoading.value = true
-  try {
-    const rows = await safeGet<any[]>('/roles/permissions', undefined, [])
-    permGroups.value = groupPermissions((rows || []).map((p: any) => ({
-      code: p.code,
-      name: p.name,
-      group: p.group,
-      description: p.description,
-    })))
-  } finally {
-    permCatalogLoading.value = false
-  }
-}
-
-async function loadRolePerms() {
-  await loadPermissionCatalog()
-  const map: Record<number, string[]> = {}
-  await Promise.all(
-    roles.value.map(async (r) => {
-      const perms = r.permissions || r.permission_codes
-      if (Array.isArray(perms)) {
-        map[r.id] = perms.map((p: any) => (typeof p === 'string' ? p : p.code)).filter(Boolean)
-        return
-      }
-      try {
-        const res = await safeGet<any>(`/roles/${r.id}/permissions`, undefined, [])
-        map[r.id] = (Array.isArray(res) ? res : res?.items || []).map((p: any) => (typeof p === 'string' ? p : p.code)).filter(Boolean)
-      } catch {
-        map[r.id] = []
-      }
-    }),
-  )
-  // 管理员角色默认全选（只展示，保存时也会全给）
-  const allCodes = permGroups.value.flatMap((g) => g.items.map((i) => i.code))
-  for (const r of roles.value) {
-    if (isAdminRole(r) && !map[r.id]?.length) map[r.id] = [...allCodes]
-  }
-  permMap.value = map
-  permSavedSnapshot.value = JSON.stringify(map)
-}
-
-function isAdminRole(r: any) {
-  return /admin/i.test(r.code || '') || r.name === '系统管理员'
-}
-
-function selectRole(r: any) {
-  currentRole.value = r
-  if (!Object.keys(permMap.value).length) loadRolePerms()
-}
-
+// ---------------- 角色列表（授权请在「权限配置」页做） ----------------
+/**
+ * 本页**不再做权限授权**。
+ *
+ * 历史上有两套授权入口（本页的"角色与权限"矩阵 + 「权限配置」页），走的是两套后端逻辑：
+ * 本页直接写 `sys_role_permission`（**没有级联**），而三层权限要求"勾操作必须同时有页面码+菜单码"。
+ * 结果两个入口互相覆盖，勾了操作却看不到菜单 —— 这正是本轮要修的 bug。
+ * 现在授权统一在 `/system/access`：级联 + 防锁死 + 角色预览都在那里，本页只保留角色自身信息。
+ */
 async function reloadRoles() {
   await loadOptions()
-  await loadRolePerms()
-}
-
-async function savePerms() {
-  permSaving.value = true
-  try {
-    await Promise.all(
-      roles.value.map((r) =>
-        put(`/roles/${r.id}/permissions`, { permission_codes: permMap.value[r.id] || [] }).catch(() => null),
-      ),
-    )
-    permSavedSnapshot.value = JSON.stringify(permMap.value)
-    ElMessage.success('权限已保存，相关用户下次进入页面生效')
-  } catch {
-    /* toast */
-  } finally {
-    permSaving.value = false
-  }
 }
 
 // ---------------- 角色编辑 ----------------
@@ -695,7 +624,6 @@ async function removeRole(r: any) {
   try {
     await del(`/roles/${r.id}`)
     ElMessage.success('角色已删除')
-    if (currentRole.value?.id === r.id) currentRole.value = null
     await reloadRoles()
   } catch {
     /* toast（409：内置角色 / 仍有用户绑定） */
@@ -710,7 +638,6 @@ onMounted(async () => {
   queryToForm({ ...route.query } as any, ['keyword'], q)
   await loadOptions()
   await loadUsers()
-  await loadRolePerms()
   resetPasswordInput()
 })
 </script>

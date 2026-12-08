@@ -1,8 +1,18 @@
 import { defineStore } from 'pinia'
 
 import { fetchMe, login as apiLogin, logout as apiLogout, type LoginCaptcha, type MeInfo } from '@/api/auth'
+import { useMenuStore } from '@/stores/menu'
 
 const TOKEN_KEY = 'dsj_access_token'
+
+/**
+ * 页面 key → 页面码（`menu:<page_key>`）。
+ *
+ * ⚠️ 这是**唯一**需要前端知道的映射：后端 `permission_def.PAGES` 里每个页面的权限码都是
+ * `menu:<page_key>`，前端路由用 `meta.page_key` 声明"这个路由是哪个页面"。
+ * 菜单标题/图标/分组/排序**一律不在这里**——它们来自 `GET /nav/menu`。
+ */
+export const pageCode = (pageKey: string) => `menu:${pageKey}`
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
@@ -26,6 +36,8 @@ export const useAuthStore = defineStore('auth', {
       localStorage.setItem(TOKEN_KEY, res.access_token)
       this.user = res.user
       this.mustChangePassword = !!res.must_change_password
+      // 换账号必须重拉菜单（上一个账号的菜单不能残留）
+      await useMenuStore().refresh()
       return res
     },
     async loadMe(force = false) {
@@ -36,10 +48,31 @@ export const useAuthStore = defineStore('auth', {
       this.mustChangePassword = !!this.user.must_change_password
       return this.user
     },
+    /** 是否拥有某个权限码（含后端别名回查，管理员恒真） */
     has(perm: string | string[]) {
       if (this.isAdmin) return true
       const perms = Array.isArray(perm) ? perm : [perm]
       return perms.some((p) => this.permissions.includes(p) || this.permissions.includes('*'))
+    },
+    /**
+     * 是否有某个**页面**的访问权（三层模型的页面层）。
+     *
+     * 路由守卫与页面内条件渲染统一用它，不要再用 `meta.perm` + 老动作码。
+     * 无页面码的页面（工作台 / 个人中心）后端定义为"人人可进"，但这里的 page_key 只用于有码页面。
+     */
+    hasPage(pageKey: string | undefined) {
+      if (!pageKey) return true
+      return this.has(pageCode(pageKey))
+    },
+    /** 是否有某个**操作**权（三层模型的操作层，用于按钮显隐 `v-has-perm="'task:create'"`） */
+    hasAction(code: string | string[]) {
+      return this.has(code)
+    },
+    /** 重新拉取 /auth/me（权限变更后调用；管理员在权限配置页保存后也需要） */
+    async reloadPermissions() {
+      this.user = await fetchMe()
+      this.mustChangePassword = !!this.user.must_change_password
+      return this.user
     },
     async logout() {
       try {
@@ -50,6 +83,7 @@ export const useAuthStore = defineStore('auth', {
       this.token = ''
       this.user = null
       localStorage.removeItem(TOKEN_KEY)
+      useMenuStore().reset()
     },
   },
 })

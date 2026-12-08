@@ -16,24 +16,24 @@
           router
           class="side-menu"
         >
-          <template v-for="node in visibleMenu" :key="node.path">
-            <el-sub-menu v-if="node.children?.length" :index="node.path">
+          <template v-for="node in menuStore.nav" :key="node.menu_key">
+            <el-sub-menu v-if="node.children?.length" :index="node.menu_key">
               <template #title>
                 <el-icon v-if="node.icon"><component :is="iconOf(node.icon)" /></el-icon>
                 <span>{{ node.title }}</span>
               </template>
-              <el-menu-item v-for="child in node.children" :key="child.path" :index="child.path">
+              <el-menu-item v-for="child in node.children" :key="child.menu_key" :index="child.path || child.menu_key">
                 <span class="menu-text">{{ child.title }}</span>
                 <!-- 请假待审角标：与菜单文字**同一基线**右对齐（不用 el-badge 的悬浮红点，
                      那个是绝对定位的，和文字永远对不齐） -->
                 <span
-                  v-if="child.path === '/ops/leaves' && leaveToApprove > 0"
+                  v-if="child.page_key === 'ops.leave' && leaveToApprove > 0"
                   class="menu-count"
                   :title="`${leaveToApprove} 条待你审核`"
                 >{{ leaveToApprove > 99 ? '99+' : leaveToApprove }}</span>
               </el-menu-item>
             </el-sub-menu>
-            <el-menu-item v-else :index="node.path">
+            <el-menu-item v-else :index="node.path || node.menu_key">
               <el-icon v-if="node.icon"><component :is="iconOf(node.icon)" /></el-icon>
               <!-- el-menu-item 不支持 #title 插槽（只有 el-sub-menu 支持），
                    标题必须直接内联，否则该菜单项只渲染图标、没有文字 -->
@@ -46,6 +46,14 @@
     </aside>
 
     <div class="main">
+      <!-- 菜单加载失败：**不能静默降级**，否则管理员会以为自己的权限配置没生效 -->
+      <div v-if="menuStore.degraded" class="menu-degraded" role="alert">
+        <el-icon class="tb-icon"><WarningFilled /></el-icon>
+        <span class="tb-text">
+          <b>菜单加载失败</b>：当前显示的是内置兜底菜单，实际权限配置可能更少/更多。
+        </span>
+        <el-button size="small" type="danger" plain @click="reloadMenu">重新加载</el-button>
+      </div>
       <!-- 试运行模式：常驻黄色横幅（docs/06 §9：只记录不通知，只能手动关闭，关闭不补发） -->
       <div v-if="trialMode?.enabled" class="trial-banner" role="status">
         <el-icon class="tb-icon"><WarningFilled /></el-icon>
@@ -179,8 +187,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { get, post, safeGet } from '@/api/http'
 import { getLeavePendingCount, getTrialMode, setTrialMode, type TrialMode } from '@/api/ops'
 import EmptyState from '@/components/common/EmptyState.vue'
-import { menuTree, type MenuNode } from '@/router'
 import { useAuthStore } from '@/stores/auth'
+import { useMenuStore } from '@/stores/menu'
 import { fmtTime, fromNow } from '@/utils/format'
 import { useBreadcrumb } from '@/utils/useBreadcrumb'
 
@@ -202,6 +210,8 @@ interface Notification {
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+/** 侧栏菜单：**服务端下发**（GET /nav/menu），不再是前端常量（见 stores/menu.ts） */
+const menuStore = useMenuStore()
 
 const collapsed = ref(localStorage.getItem('dsj_sidebar_collapsed') === '1')
 const mobile = ref(false)
@@ -286,31 +296,18 @@ const activeMenu = computed(() => {
   return route.path
 })
 
-function filterMenu(nodes: MenuNode[]): MenuNode[] {
-  return nodes
-    .map((n) => ({ ...n, children: n.children ? filterMenu(n.children) : undefined }))
-    .filter((n) => {
-      if (n.perm && !auth.has(n.perm)) return false
-      if (n.children && n.children.length === 0) return false
-      return true
-    })
-}
-
-const visibleMenu = computed(() => filterMenu(menuTree))
-
-/**
- * 侧边栏手风琴：任意时刻最多只展开一个分组（docs/11 §侧边栏）。
- *
- * - `unique-opened` 由 Element Plus 保证"展开新的自动收起旧的"；
- * - `default-openeds` 只在组件初始化时生效，所以路由切换后需要主动调
- *   el-menu 的 open/close 让展开项跟随当前页面所在分组。
- */
+/** 侧边栏手风琴：任意时刻最多只展开一个分组（`unique-opened` + 手动 open/close 同步） */
 const menuRef = ref<any>()
 const openeds = ref<string[]>([])
 
-/** 当前路由所属的分组 path（用于首帧定位和路由变化后同步） */
+/**
+ * 当前路由所属的分组（用于首帧定位和路由变化后同步）。
+ *
+ * ⚠️ 比较的是**菜单项的真实 path**，不是 `path.startsWith(子路径)`：
+ * 历史实现用前缀匹配，把 `/task/mine` 之类重定向路径匹配错，导致"点分组内任何菜单都会把分组折叠"。
+ */
 function parentOf(path: string): string | undefined {
-  return visibleMenu.value.find((n) => n.children?.some((c) => path.startsWith(c.path)))?.path
+  return menuStore.nav.find((n) => (n.children || []).some((c) => c.path === path))?.menu_key
 }
 
 /** 只保留和当前路由相关的那个分组，其余一律收起 */
@@ -321,8 +318,8 @@ async function syncOpened() {
   const menu = menuRef.value
   if (!menu) return
   // 先关掉其它分组，再打开目标分组，保证任何时刻最多一个展开
-  for (const node of visibleMenu.value) {
-    if (node.children?.length && node.path !== parent) menu.close?.(node.path)
+  for (const node of menuStore.nav) {
+    if (node.children?.length && node.menu_key !== parent) menu.close?.(node.menu_key)
   }
   if (parent) menu.open?.(parent)
 }
@@ -330,7 +327,10 @@ async function syncOpened() {
 // 路由变化后把展开项切到新页面所属的分组（无分组即全部收起）
 watch(() => route.path, syncOpened, { immediate: true })
 
-const breadcrumb = useBreadcrumb(visibleMenu.value, route.path, route.meta?.title as string)
+// 菜单树异步加载完成 / 权限变更后重建时，也要重新定位展开项
+watch(() => menuStore.nav, syncOpened, { deep: false })
+
+const breadcrumb = useBreadcrumb(menuStore.nav, route.path, route.meta?.title as string)
 
 function doSearch() {
   const kw = keyword.value.trim()
@@ -439,6 +439,12 @@ function stopUnreadPolling() {
 
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') void refreshUnread()
+}
+
+/** 菜单加载失败时的「重新加载」：成功则清掉 degraded 标记 */
+async function reloadMenu() {
+  await menuStore.refresh()
+  if (!menuStore.degraded) ElMessage.success('菜单已更新')
 }
 
 async function loadShell() {
@@ -550,6 +556,22 @@ void keepAliveNames
   flex: 1;
   overflow: auto;
   background: var(--dsj-bg);
+}
+
+/* 菜单加载失败横幅（红色，比试运行黄色横幅更醒目：这是"配置没生效"级别的异常） */
+.menu-degraded {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  background: #fef2f2;
+  border-bottom: 1px solid #fca5a5;
+  color: #b91c1c;
+  font-size: 12px;
+  line-height: 18px;
+  flex-shrink: 0;
+  .tb-icon { font-size: 16px; flex-shrink: 0; }
+  .tb-text { flex: 1; min-width: 0; }
 }
 
 /* 试运行模式常驻黄色横幅（docs/06 §9） */

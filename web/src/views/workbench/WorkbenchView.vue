@@ -14,7 +14,7 @@
     <!-- 今日提示条 -->
     <div v-if="!loading && tips.length" class="tips">
       <el-icon class="tip-icon"><InfoFilled /></el-icon>
-      <span v-for="(t, i) in tips" :key="i" class="tip-item" @click="t.go && $router.push(t.go)">
+      <span v-for="(t, i) in tips" :key="i" class="tip-item" @click="t.go && go(t.go, t.page || '')">
         {{ t.text }}<el-icon v-if="t.go" class="go"><ArrowRight /></el-icon>
       </span>
     </div>
@@ -34,7 +34,7 @@
           :key="k.label"
           class="kpi-card"
           :class="{ clickable: k.go }"
-          @click="k.go && $router.push(k.go)"
+          @click="k.go && go(k.go, k.page || '')"
         >
           <div class="kpi-label">
             <el-icon v-if="k.icon"><component :is="k.icon" /></el-icon>
@@ -233,13 +233,27 @@ const greeting = computed(() => {
   return `${g}，${auth.displayName || '同学'} · 今天有 ${openN + taskN} 项待关注`
 })
 
+/**
+ * 跳转前先判定页面权限（三层模型的页面层）。
+ *
+ * 否则"没资源台账权限"的账号点 KPI 卡会被路由守卫弹到 403 页——
+ * 用户莫名其妙地"被踢出工作台"。有权限才给链接，没权限给人话提示。
+ */
+const go = (path: string, pageKey: string) => {
+  if (!auth.hasPage(pageKey)) {
+    ElMessage.info('没有该页面的访问权限，请联系管理员分配角色')
+    return
+  }
+  router.push(path)
+}
+
 const tips = computed(() => {
   const o = overview.value || {}
-  const list: { text: string; go?: string }[] = []
-  if (o.my_overdue_tasks > 0) list.push({ text: `你有 ${o.my_overdue_tasks} 个任务已超期`, go: '/task/mine' })
-  if (o.check_failed_today > 0) list.push({ text: `今日 ${o.check_failed_today} 次采集失败，请到采集记录排查`, go: '/resource/jobs' })
-  if (o.p1_open > 0) list.push({ text: `${o.p1_open} 条 P1 预警未处理`, go: '/alert/list?severity=P1' })
-  if (o.stale_unknown > 0) list.push({ text: `${o.stale_unknown} 个资源状态未知（首次采集未成功）`, go: '/resource/list?state=unknown' })
+  const list: { text: string; go?: string; page?: string }[] = []
+  if (o.my_overdue_tasks > 0) list.push({ text: `你有 ${o.my_overdue_tasks} 个任务已超期`, go: '/task/mine', page: 'task.list' })
+  if (o.check_failed_today > 0) list.push({ text: `今日 ${o.check_failed_today} 次采集失败，请到采集记录排查`, go: '/resource/jobs', page: 'res.job' })
+  if (o.p1_open > 0) list.push({ text: `${o.p1_open} 条 P1 预警未处理`, go: '/alert/list?severity=P1', page: 'alert.list' })
+  if (o.stale_unknown > 0) list.push({ text: `${o.stale_unknown} 个资源状态未知（首次采集未成功）`, go: '/resource/list?state=unknown', page: 'res.list' })
   return list.slice(0, 3)
 })
 
@@ -247,17 +261,17 @@ const kpis = computed(() => {
   const o = overview.value || {}
   if (scope.value === 'team') {
     return [
-      { label: '团队资源', value: fmtNumber(o.team_resource_total ?? o.resource_total), sub: `覆盖 ${o.owner_count ?? '-'} 名成员`, color: '#111827', go: '/resource/list', icon: 'Coin' },
-      { label: '团队未处理预警', value: fmtNumber(o.team_open_alert ?? o.open_alert), sub: `今日新增 ${o.team_today_alert ?? o.today_alert ?? 0}`, color: '#dc2626', badge: o.p1_open ? `P1 ${o.p1_open}` : '', badgeType: 'danger', go: '/alert/list', icon: 'Bell' },
-      { label: '团队待办任务', value: fmtNumber(o.team_open_tasks ?? o.my_open_tasks), sub: `超期 ${o.team_overdue_tasks ?? 0}`, color: '#f59e0b', go: '/task/all', icon: 'Document' },
-      { label: '今日采集成功率', value: fmtPct(o.check_success_rate), sub: `P95 耗时 ${o.p95_duration_ms != null ? Math.round(o.p95_duration_ms) + ' ms' : '-'}`, color: '#16a34a', go: '/resource/jobs', icon: 'TrendCharts' },
+      { label: '团队资源', value: fmtNumber(o.team_resource_total ?? o.resource_total), sub: `覆盖 ${o.owner_count ?? '-'} 名成员`, color: '#111827', go: '/resource/list', page: 'res.list', icon: 'Coin' },
+      { label: '团队未处理预警', value: fmtNumber(o.team_open_alert ?? o.open_alert), sub: `今日新增 ${o.team_today_alert ?? o.today_alert ?? 0}`, color: '#dc2626', badge: o.p1_open ? `P1 ${o.p1_open}` : '', badgeType: 'danger', go: '/alert/list', page: 'alert.list', icon: 'Bell' },
+      { label: '团队待办任务', value: fmtNumber(o.team_open_tasks ?? o.my_open_tasks), sub: `超期 ${o.team_overdue_tasks ?? 0}`, color: '#f59e0b', go: '/task/all', page: 'task.list', icon: 'Document' },
+      { label: '今日采集成功率', value: fmtPct(o.check_success_rate), sub: `P95 耗时 ${o.p95_duration_ms != null ? Math.round(o.p95_duration_ms) + ' ms' : '-'}`, color: '#16a34a', go: '/resource/jobs', page: 'res.job', icon: 'TrendCharts' },
     ]
   }
   return [
-    { label: '我的资源', value: fmtNumber(o.my_resource_total ?? o.resource_total), sub: `重点 ${o.important_total ?? 0} 个`, color: '#111827', go: '/resource/list', icon: 'Coin' },
-    { label: '今日异常', value: fmtNumber(o.today_alert), sub: `未处理 ${o.open_alert ?? 0}`, color: '#dc2626', badge: o.p1_open ? `P1 ${o.p1_open}` : '', badgeType: 'danger', go: '/alert/list', icon: 'Bell' },
-    { label: '我的待办任务', value: fmtNumber(o.my_open_tasks), sub: `超期 ${o.my_overdue_tasks ?? 0}`, color: '#f59e0b', go: '/task/mine', icon: 'Document' },
-    { label: '采集成功率', value: fmtPct(o.check_success_rate), sub: `今日检查 ${o.check_count_today ?? '-'} 次`, color: '#16a34a', go: '/resource/jobs', icon: 'TrendCharts' },
+    { label: '我的资源', value: fmtNumber(o.my_resource_total ?? o.resource_total), sub: `重点 ${o.important_total ?? 0} 个`, color: '#111827', go: '/resource/list', page: 'res.list', icon: 'Coin' },
+    { label: '今日异常', value: fmtNumber(o.today_alert), sub: `未处理 ${o.open_alert ?? 0}`, color: '#dc2626', badge: o.p1_open ? `P1 ${o.p1_open}` : '', badgeType: 'danger', go: '/alert/list', page: 'alert.list', icon: 'Bell' },
+    { label: '我的待办任务', value: fmtNumber(o.my_open_tasks), sub: `超期 ${o.my_overdue_tasks ?? 0}`, color: '#f59e0b', go: '/task/mine', page: 'task.list', icon: 'Document' },
+    { label: '采集成功率', value: fmtPct(o.check_success_rate), sub: `今日检查 ${o.check_count_today ?? '-'} 次`, color: '#16a34a', go: '/resource/jobs', page: 'res.job', icon: 'TrendCharts' },
   ]
 })
 
