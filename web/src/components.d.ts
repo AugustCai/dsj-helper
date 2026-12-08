@@ -87,6 +87,7 @@ declare module 'vue' {
     PageContainer: typeof import('./components/common/PageContainer.vue')['default']
     PageError: typeof import('./components/common/PageError.vue')['default']
     PermMatrix: typeof import('./components/common/PermMatrix.vue')['default']
+    PinIcon: typeof import('./components/common/PinIcon.vue')['default']
     RelativeTime: typeof import('./components/common/RelativeTime.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

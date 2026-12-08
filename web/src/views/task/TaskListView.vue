@@ -77,6 +77,20 @@
         style="--el-switch-on-color: var(--dsj-primary)"
         @change="reload"
       />
+      <!-- 排序（需求 1）：默认「优先级 → 截止日期」；置顶任务恒排最前 -->
+      <div class="sort-box">
+        <el-select v-model="sortField" style="width: 132px" @change="reload">
+          <el-option v-for="s in SORT_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
+            <div class="opt-row">
+              <span>{{ s.label }}</span>
+              <span class="opt-help">{{ s.help }}</span>
+            </div>
+          </el-option>
+        </el-select>
+        <el-tooltip :content="sortDesc ? '当前：降序（点击切换为升序）' : '当前：升序（点击切换为降序）'" placement="top">
+          <el-button :icon="sortDesc ? SortDown : SortUp" @click="toggleSortDir" />
+        </el-tooltip>
+      </div>
       <el-button :icon="Search" @click="reload">查询</el-button>
       <div class="spacer" />
       <el-radio-group v-model="viewMode" size="small" @change="onViewChange">
@@ -85,14 +99,73 @@
       </el-radio-group>
     </div>
 
+    <!-- 批量操作栏（需求 2）：**常驻显示**，勾选后按钮按选中任务的状态启用/禁用 -->
+    <!--
+      ⚠️ 不要在勾选变化时把状态 tag 隐藏再显示（loading 分支会让它消失一帧再出现），
+      用户看到的就是"一闪一闪"。这里只在**确实拿到新结果**后更新 tagText，
+      加载期间保持上一次的值不变。
+    -->
+    <div class="batch-bar">
+      <span class="batch-count">已选 <b>{{ selectedIds.length }}</b> 条</span>
+      <el-tag v-if="selectedIds.length && batchTagText" size="small" effect="plain" :type="batchTagType" class="batch-tag">
+        {{ batchTagText }}
+      </el-tag>
+      <el-tooltip v-for="b in BATCH_BUTTONS" :key="b.action" :content="batchHint(b.action)" placement="top" :disabled="canBatch(b.action)">
+        <span class="batch-btn-wrap">
+          <el-button
+            size="small"
+            :disabled="!canBatch(b.action)"
+            :loading="batchBusy === b.action"
+            @click="onBatchClick(b.action)"
+          >{{ b.label }}</el-button>
+        </span>
+      </el-tooltip>
+      <el-button size="small" text :disabled="!selectedIds.length" @click="clearSelection">清空选择</el-button>
+      <el-tooltip :content="batchMessage" placement="top" :disabled="!batchMessageOverflow">
+        <span class="batch-hint" :class="{ warn: batchMessageWarn }">{{ batchMessage }}</span>
+      </el-tooltip>
+    </div>
+
     <!-- 骨架屏 -->
     <div v-if="firstLoading" class="card"><el-skeleton :rows="10" animated /></div>
 
     <!-- 列表视图 -->
     <div v-else-if="viewMode === 'list'" class="card" style="padding: 0">
-      <el-table :data="displayRows" size="default" :row-class-name="rowClass" @row-click="goDetail">
+      <el-table
+        ref="tableRef"
+        :data="displayRows"
+        size="default"
+        :row-class-name="rowClass"
+        @row-click="onRowClick"
+        @selection-change="onSelectionChange"
+      >
+        <!-- 勾选列（需求 2）：用于批量处理 -->
+        <el-table-column type="selection" width="44" :selectable="() => true" />
+        <!-- 置顶列（需求 1）：列头图钉是说明，行内图钉是开关（点一下置顶，再点取消） -->
+        <!-- tooltip 用 placement="right"：放 top 会盖住上面一行的内容，用户看不到"置顶"被挡住 -->
+        <el-table-column width="44" align="center" class-name="pin-col">
+          <template #header>
+            <el-tooltip content="点击行内图钉置顶任务（只影响你自己的列表顺序）" placement="right" :show-after="350">
+              <span class="pin-head-wrap"><PinIcon class="pin-head" /></span>
+            </el-tooltip>
+          </template>
+          <template #default="{ row }">
+            <el-tooltip
+              :content="row.pinned ? '取消置顶' : '置顶'"
+              placement="right"
+              :show-after="350"
+              :hide-after="0"
+            >
+              <span class="pin-btn-wrap" @click.stop="togglePin(row)">
+                <PinIcon class="pin-btn" :class="{ on: row.pinned }" :filled="row.pinned" />
+              </span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
         <el-table-column label="单号" width="160">
-          <template #default="{ row }"><span class="mono text-2">{{ row.task_no }}</span></template>
+          <template #default="{ row }">
+            <span class="mono text-2">{{ row.task_no }}</span>
+          </template>
         </el-table-column>
         <el-table-column label="标题" min-width="280" show-overflow-tooltip>
           <template #default="{ row }">
@@ -214,13 +287,28 @@
               >
                 {{ primaryAction(row)!.label }}
               </el-button>
+              <!-- 有实施步骤时不显示「派发」，改为引导去步骤面板指派（需求 v2.4） -->
+              <el-tooltip
+                v-else-if="row.status === 'received' && hasSubtasks(row)"
+                content="该任务已有实施步骤，请在任务详情的「实施步骤」里指派给具体的人"
+                placement="top"
+              >
+                <el-button size="small" text type="primary" @click="goDetail(row)">去步骤里指派</el-button>
+              </el-tooltip>
               <el-dropdown trigger="click" @command="(cmd: string) => onMoreCommand(row, cmd)">
                 <el-button size="small" text>更多</el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item command="detail">查看详情</el-dropdown-item>
                     <el-dropdown-item command="copy">复制链接</el-dropdown-item>
-                    <el-dropdown-item v-if="row.status === 'received'" command="assign">派发（改人）</el-dropdown-item>
+                    <!-- 有子任务时不给整单派发入口（与主操作同口径） -->
+                    <el-dropdown-item
+                      v-if="row.status === 'received' && !hasSubtasks(row)"
+                      command="assign"
+                    >派发（改人）</el-dropdown-item>
+                    <el-dropdown-item v-if="row.status === 'received' && hasSubtasks(row)" command="subtasks">
+                      去实施步骤指派
+                    </el-dropdown-item>
                     <el-dropdown-item v-if="row.status === 'processing'" command="progress">添加处理记录</el-dropdown-item>
                     <el-dropdown-item v-if="row.status === 'resolved'" command="reject">打回</el-dropdown-item>
                     <el-dropdown-item v-if="row.status === 'closed'" command="reopen">重新打开</el-dropdown-item>
@@ -514,13 +602,47 @@
 
     <!-- 从图片识别创建任务 -->
     <ImageTaskDialog v-model="imageVisible" @created="load" />
+
+    <!-- 批量派发（需求 2）：整批派给同一个处理人 -->
+    <el-dialog v-model="batchAssignVisible" title="批量派发" width="460px">
+      <el-alert type="info" :closable="false" show-icon class="mb-12"
+        :title="`将对勾选的 ${selectedIds.length} 条任务指派同一处理人；状态不符的会被跳过并列出原因`" />
+      <el-form label-width="76px">
+        <el-form-item label="处理人" required>
+          <el-select v-model="batchAssignee" filterable remote :remote-method="searchBatchUsers" :loading="userLoading"
+            placeholder="选择处理人" style="width: 100%">
+            <el-option v-for="u in batchUserOptions" :key="u.id" :label="u.display_name" :value="u.id" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="batchAssignVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchBusy === 'assign'" @click="confirmBatchAssign">确认派发</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 批量打回（需求 2）：理由是必填，同一理由作用于整批 -->
+    <el-dialog v-model="batchRejectVisible" title="批量打回" width="500px">
+      <el-alert type="warning" :closable="false" show-icon class="mb-12"
+        :title="`将对勾选的 ${selectedIds.length} 条任务执行打回（退回接收人）；状态不是「待确认」的会被跳过`" />
+      <el-form label-width="76px">
+        <el-form-item label="打回理由" required>
+          <el-input v-model="batchRejectReason" type="textarea" :rows="4" maxlength="2000" show-word-limit
+            placeholder="填写打回原因：哪里不符合要求、需要怎么改（该理由会写入每条任务的处理记录）" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="batchRejectVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchBusy === 'reject'" @click="confirmBatchReject">确认打回</el-button>
+      </template>
+    </el-dialog>
   </PageContainer>
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, Close, Document, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, Refresh, Search, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, Close, Document, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { get, post, upload, downloadFile } from '@/api/http'
@@ -528,6 +650,7 @@ import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
+import PinIcon from '@/components/common/PinIcon.vue'
 import RelativeTime from '@/components/common/RelativeTime.vue'
 import SeverityTag from '@/components/common/SeverityTag.vue'
 import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
@@ -603,6 +726,32 @@ const firstLoading = ref(true)
 const rows = ref<TaskRow[]>([])
 const total = ref(0)
 const viewMode = ref<'list' | 'group'>('list')
+
+/* ------------------------------------------------ 排序（需求 1） */
+/** 排序字段（与后端 TASK_SORT_FIELDS 一致）；默认「优先级 → 截止日期」 */
+const SORT_OPTIONS = [
+  { value: 'priority,due_at', label: '优先级 → 截止日期', help: '默认：高优先级在前，同级按截止日期由近到远' },
+  { value: 'due_at', label: '截止日期', help: '按截止日期由近到远；未设置截止的排最后' },
+  { value: 'priority', label: '仅优先级', help: '只按 P1/P2/P3 排，同级保持更新顺序' },
+  { value: 'updated_at', label: '最近更新', help: '按最后更新时间' },
+  { value: 'created_at', label: '创建时间', help: '按创建时间' },
+]
+const sortField = ref('priority,due_at')
+const sortDesc = ref(false)
+
+function toggleSortDir() {
+  sortDesc.value = !sortDesc.value
+  reload()
+}
+
+/** 组装 `?sort=`：降序时给每个字段加 `-` 前缀（多字段时以第一个为准更直观） */
+function sortParam(): string {
+  if (!sortDesc.value) return sortField.value
+  return sortField.value
+    .split(',')
+    .map((f) => (f.startsWith('-') ? f.slice(1) : `-${f}`))
+    .join(',')
+}
 /**
  * 默认显示**全部未闭环**状态（后端 `TASK_STATUS_ACTIVE`；docs/18 §4.1）。
  *
@@ -701,6 +850,7 @@ async function load() {
     if (query.reporter_name) params.reporter_name = query.reporter_name
     if (query.my_role) params.my_role = query.my_role
     if (scopeMode.value === 'mine') params.mine = true
+    params.sort = sortParam()
     const res = await get<any>('/tasks', params).catch(() => ({ items: [], total: 0 }))
     rows.value = res.items || []
     total.value = res.total || 0
@@ -751,7 +901,9 @@ function primaryAction(row: any): RowAction | null {
     case 'pending_receive':
       return { code: 'receive', label: '接收' }
     case 'received':
-      return { code: 'assign', label: '派发' }
+      // 有实施步骤时不整单派发（需求 v2.4）：实施人由步骤指派决定，
+      // 否则会形成双重派发（两处都改 task.assignee_id，互相覆盖）
+      return hasSubtasks(row) ? null : { code: 'assign', label: '派发' }
     case 'assigned':
       return { code: 'start', label: '开始处理' }
     case 'processing':
@@ -761,6 +913,11 @@ function primaryAction(row: any): RowAction | null {
     default:
       return null
   }
+}
+
+/** 该任务是否有实施步骤（后端 `has_subtasks`，已排除全部取消的情况） */
+function hasSubtasks(row: any): boolean {
+  return Boolean(row?.has_subtasks)
 }
 
 /**
@@ -820,6 +977,8 @@ async function runRowAction(row: any, code: string) {
 function onMoreCommand(row: any, cmd: string) {
   if (cmd === 'detail') return goDetail(row)
   if (cmd === 'copy') return copyLink(row)
+  // 有实施步骤 → 直接进详情，让用户在步骤面板里指派（需求 v2.4）
+  if (cmd === 'subtasks') return goDetail(row)
   openFlowDialog(row, cmd)
 }
 
@@ -924,6 +1083,286 @@ function rowClass({ row }: { row: any }) {
 
 function goDetail(row: any) {
   router.push(`/task/${row.id}`)
+}
+
+/* ------------------------------------------------ 勾选（需求 2） */
+const tableRef = ref<any>()
+const selectedRows = ref<any[]>([])
+const selectedIds = computed<number[]>(() => selectedRows.value.map((r) => r.id))
+
+function onSelectionChange(rows: any[]) {
+  selectedRows.value = rows || []
+  refreshBatchPrecheck()
+}
+
+function clearSelection() {
+  tableRef.value?.clearSelection?.()
+  selectedRows.value = []
+  refreshBatchPrecheck()
+}
+
+/* -------------------------------- 批量状态闸门（需求 v2.2）
+ * 规则：**只有同一状态的任务才能批量处理**，且状态必须匹配动作：
+ *   待接收 → 批量接收；已接收 → 批量派发；待确认 → 批量确认 / 批量打回。
+ * 判定以后端 `GET /tasks/batch/precheck` 为准（前端不重复实现业务规则）。
+ */
+const BATCH_BUTTONS = [
+  { action: 'receive', label: '批量接收', status: 'pending_receive' },
+  { action: 'assign', label: '批量派发', status: 'received' },
+  { action: 'confirm', label: '批量确认', status: 'resolved' },
+  { action: 'reject', label: '批量打回', status: 'resolved' },
+] as const
+
+interface BatchPrecheck {
+  same_status: boolean
+  status: string | null
+  status_label: string
+  statuses: Record<string, number>
+  available_actions: string[]
+  blocked_reason: string
+  total: number
+}
+
+const batchPrecheck = reactive<{ state: 'empty' | 'loading' | 'ok' | 'mixed' | 'none'; data: BatchPrecheck | null }>({
+  state: 'empty',
+  data: null,
+})
+
+/**
+ * 状态 tag 的文本 —— **防闪烁的关键**。
+ *
+ * 不能直接绑 `batchPrecheck.data?.status_label`：勾选一变就进 loading，标签会先消失
+ * 再出现，视觉上"一闪一闪"。这里只在**真正拿到新结果**时覆盖，加载期间保留旧值。
+ * 并且**不再显示「状态不一致」**（那条信息由右侧提示表达，重复且最容易闪）。
+ */
+const batchTagText = ref('')
+const batchTagType = ref<'info' | 'warning'>('info')
+const lastBatchTag = computed(() => {
+  if (!selectedIds.value.length) return ''
+  const st = batchPrecheck.state
+  if (st === 'ok') return batchPrecheck.data?.status_label || ''
+  if (st === 'mixed') return '多种状态'
+  if (st === 'none') return batchPrecheck.data?.status_label || ''
+  return ''
+})
+watch(lastBatchTag, (v) => {
+  // 只在拿到结论（非 loading）时更新，loading 期间保持不动 → 不会消失再出现
+  if (batchPrecheck.state !== 'loading') {
+    batchTagText.value = v
+    batchTagType.value = batchPrecheck.state === 'mixed' ? 'warning' : 'info'
+  }
+}, { immediate: true })
+
+/** 一句话提示（合并原来分散的两处文案，避免两段文字互相抢位导致跳动） */
+const batchMessage = computed(() => {
+  if (!selectedIds.value.length) return '勾选任务后可批量处理（要求同一状态）'
+  const st = batchPrecheck.state
+  if (st === 'mixed') return batchPrecheck.data?.blocked_reason || '勾选的任务状态不一致'
+  if (st === 'none') return batchPrecheck.data?.blocked_reason || '当前状态没有可用的批量操作'
+  if (st === 'ok') return `只有同一状态的任务才能批量处理`
+  return '正在检查所选任务的状态…'
+})
+const batchMessageWarn = computed(() => batchPrecheck.state === 'mixed' || batchPrecheck.state === 'none')
+/** 文案过长时用 tooltip 展示全文（固定行高，不撑动布局） */
+const batchMessageOverflow = computed(() => batchMessage.value.length > 0)
+
+let precheckSeq = 0
+async function refreshBatchPrecheck() {
+  if (!selectedIds.value.length) {
+    batchPrecheck.state = 'empty'
+    batchPrecheck.data = null
+    return
+  }
+  const seq = ++precheckSeq
+  // 只在**首次**（还没有任何结论）时进 loading；
+  // 后续勾选变化静默刷新 —— 否则每勾一次，按钮都会先变灰再恢复，视觉上会闪。
+  if (!batchPrecheck.data) batchPrecheck.state = 'loading'
+  try {
+    const res = await get<BatchPrecheck>('/tasks/batch/precheck', { task_ids: selectedIds.value.join(',') })
+    if (seq !== precheckSeq) return // 丢了旧请求的响应
+    batchPrecheck.data = res
+    if (!res.same_status) batchPrecheck.state = 'mixed'
+    else if (!res.available_actions.length) batchPrecheck.state = 'none'
+    else batchPrecheck.state = 'ok'
+  } catch {
+    if (seq !== precheckSeq) return
+    batchPrecheck.state = 'none'
+    batchPrecheck.data = null
+  }
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  pending_receive: '待接收',
+  received: '已接收',
+  assigned: '已派发',
+  processing: '处理中',
+  resolved: '待确认',
+  closed: '已关闭',
+}
+
+/** 按钮是否可用：必须是同一状态、且该状态对此动作开放 */
+function canBatch(action: string): boolean {
+  if (batchPrecheck.state !== 'ok') return false
+  return (batchPrecheck.data?.available_actions || []).includes(action)
+}
+
+/** 不可用时的原因提示（悬停显示） */
+function batchHint(action: string): string {
+  const n = selectedIds.value.length
+  if (!n) return '请先勾选任务'
+  const d = batchPrecheck.data
+  const need = BATCH_BUTTONS.find((b) => b.action === action)?.status || ''
+  const needLabel = STATUS_LABEL[need] || need
+  if (batchPrecheck.state === 'mixed') return `勾选的任务状态不一致，只有同一状态的任务才能批量处理`
+  if (batchPrecheck.state === 'none') return d?.blocked_reason || `「${needLabel}」状态的任务才能执行此操作`
+  if (!canBatch(action)) {
+    return `当前选中的是「${d?.status_label || ''}」，需要「${needLabel}」状态的任务才能${BATCH_BUTTONS.find((b) => b.action === action)?.label}`
+  }
+  return ''
+}
+
+function onBatchClick(action: string) {
+  if (action === 'assign') return openBatchAssign()
+  if (action === 'reject') return openBatchReject()
+  void runBatch(action)
+}
+
+/**
+ * 行点击进详情，但**点勾选框/操作区不进详情**。
+ *
+ * 之前是 `@row-click="goDetail"`：加了勾选列之后，用户点勾选框会连带跳详情，
+ * 批量选择变得无法使用。这里排除掉单元格里的可交互元素。
+ */
+function onRowClick(row: any, column?: any) {
+  if (column?.type === 'selection') return
+  goDetail(row)
+}
+
+/* ------------------------------------------------ 批量处理（需求 2） */
+const batchBusy = ref('')
+
+interface BatchResult {
+  action: string
+  total: number
+  success: number
+  failed: number
+  succeeded: { id: number; task_no?: string; status?: string }[]
+  failed_items: { id: number; task_no?: string; code?: string; message?: string }[]
+}
+
+const BATCH_LABEL: Record<string, string> = { receive: '批量接收', assign: '批量派发', confirm: '批量确认', reject: '批量打回' }
+const BATCH_CONFIRM: Record<string, string> = {
+  receive: '确认接收选中的任务？接收后你将成为这些任务的责任人。',
+  confirm: '确认关闭选中的任务？关闭后会通知处理人与提出人。',
+}
+
+/** 处理批量结果：成功 toast + 失败明细弹窗（失败原因必须让用户看到） */
+function showBatchResult(res: BatchResult) {
+  const label = BATCH_LABEL[res.action] || res.action
+  if (res.failed === 0) {
+    ElMessage.success(`${label}完成：${res.success} 条`)
+    return
+  }
+  if (res.success > 0) {
+    ElMessage.warning(`${label}：成功 ${res.success} 条，失败 ${res.failed} 条`)
+  } else {
+    ElMessage.error(`${label}失败：${res.failed} 条`)
+  }
+  const rows = res.failed_items
+    .map((f) => `<tr><td>${f.task_no || `#${f.id}`}</td><td>${f.code || ''}</td><td>${f.message || ''}</td></tr>`)
+    .join('')
+  ElMessageBox.alert(
+    `<div style="max-height:320px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+       <thead><tr><th align="left">单号</th><th align="left">错误码</th><th align="left">原因</th></tr></thead>
+       <tbody>${rows}</tbody></table></div>`,
+    `未处理的 ${res.failed} 条`,
+    { dangerouslyUseHTMLString: true, confirmButtonText: '知道了' },
+  ).catch(() => undefined)
+}
+
+async function runBatch(action: string, extra: Record<string, unknown> = {}) {
+  if (!selectedIds.value.length) return ElMessage.warning('请先勾选任务')
+  // 会改状态+发通知的动作先确认
+  if (BATCH_CONFIRM[action]) {
+    const ok = await ElMessageBox.confirm(BATCH_CONFIRM[action], BATCH_LABEL[action], {
+      type: 'warning',
+      confirmButtonText: '确认',
+      cancelButtonText: '取消',
+    }).catch(() => false)
+    if (!ok) return
+  }
+  batchBusy.value = action
+  try {
+    const res = await post<BatchResult>('/tasks/batch', { action, task_ids: selectedIds.value, ...extra })
+    showBatchResult(res)
+    clearSelection()
+    await load()
+  } catch {
+    /* http.ts 已 toast（含 422 状态闸门：勾选的任务不是同一状态/状态不匹配） */
+    // 被后端拦下时也要刷新预检，避免界面状态与实际不符
+    refreshBatchPrecheck()
+  } finally {
+    batchBusy.value = ''
+  }
+}
+
+/* 批量派发：选处理人 */
+const batchAssignVisible = ref(false)
+const batchAssignee = ref<number | undefined>()
+const batchUserOptions = ref<{ id: number; display_name: string }[]>([])
+
+function openBatchAssign() {
+  if (!selectedIds.value.length) return ElMessage.warning('请先勾选任务')
+  batchAssignee.value = undefined
+  batchUserOptions.value = userOptions.value.slice()
+  batchAssignVisible.value = true
+}
+
+/** 批量派发的用户搜索（与列表筛选的 searchUsers 分开，避免互相覆盖选项） */
+async function searchBatchUsers(kw: string) {
+  batchUserOptions.value = await fetchUserOptions(kw)
+}
+
+async function confirmBatchAssign() {
+  if (!batchAssignee.value) return ElMessage.warning('请选择处理人')
+  batchAssignVisible.value = false
+  await runBatch('assign', { assignee_id: batchAssignee.value })
+}
+
+/* 批量打回：理由是必填 */
+const batchRejectVisible = ref(false)
+const batchRejectReason = ref('')
+
+function openBatchReject() {
+  if (!selectedIds.value.length) return ElMessage.warning('请先勾选任务')
+  batchRejectReason.value = ''
+  batchRejectVisible.value = true
+}
+
+async function confirmBatchReject() {
+  const reason = batchRejectReason.value.trim()
+  if (!reason) return ElMessage.warning('打回理由必填')
+  batchRejectVisible.value = false
+  await runBatch('reject', { reason })
+}
+
+/* ------------------------------------------------ 置顶（需求 1）
+ * 交互：**列头的图钉是说明，行内的图钉才是开关**（点一下置顶，再点取消）。
+ * 置顶是用户维度的，只影响你自己的列表顺序。
+ */
+async function togglePin(row: any) {
+  const next = !row.pinned
+  // 乐观更新：图钉颜色立刻变，不等请求回来（否则点了没反应会让人再点一次）
+  row.pinned = next
+  try {
+    await post<{ pinned: boolean }>(`/tasks/${row.id}/pin`, { pinned: next })
+    ElMessage.success(next ? '已置顶' : '已取消置顶')
+    // 置顶会改变排序位置，重新拉一次让顺序立刻正确
+    await load()
+  } catch {
+    // 失败回滚乐观更新，别让界面显示成"置顶成功"了
+    row.pinned = !next
+  }
 }
 
 /* ------------------------------------------------------------------ 按人分组 */
@@ -1137,6 +1576,57 @@ onMounted(async () => {
 </script>
 
 <style scoped lang="scss">
+/* 排序控件（需求 1）：字段下拉 + 升降序切换 */
+.sort-box { display: inline-flex; align-items: center; gap: 6px; }
+/* 批量操作栏（需求 2）：勾选任务后出现，吸顶不遮挡表格 */
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: var(--dsj-radius);
+  background: #eef3ff;
+  border: 1px solid #d6e2ff;
+  .batch-count { font-size: 13px; color: var(--dsj-text-1); margin-right: 4px; white-space: nowrap; }
+  .batch-count b { color: var(--dsj-primary); font-size: 15px; }
+  /* 状态 tag：固定宽度区间，内容变化时不撑动后面按钮 */
+  .batch-tag { flex: 0 0 auto; min-width: 62px; justify-content: center; }
+  /* 提示文案：**单行省略**，避免长短文案切换导致整行高度/宽度跳动 */
+  .batch-hint {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--dsj-text-3);
+    max-width: 46%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    &.warn { color: var(--dsj-warning, #d97706); }
+  }
+}
+/* 置顶列（需求 1）：列头图钉是"说明"，行内图钉才是开关 */
+/* 尺寸口径：行内 15px / 列头 13px（第一版尺寸）；形状用 PinIcon 的标准图钉 */
+.pin-head-wrap { display: inline-flex; align-items: center; justify-content: center; }
+.pin-head { color: var(--dsj-text-3); font-size: 13px; cursor: help; }
+.pin-btn-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s;
+  &:hover { background: rgba(47, 107, 255, 0.08); }
+}
+.pin-btn {
+  font-size: 15px;
+  color: var(--dsj-text-4, #c0c4cc);
+  transition: color 0.15s;
+  /* 已置顶：实心蓝色，和描边的未置顶一眼可分 */
+  &.on { color: var(--dsj-primary); }
+}
 .pager { display: flex; justify-content: flex-end; padding: 12px; }
 .who { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .avatars { display: flex; align-items: center; }

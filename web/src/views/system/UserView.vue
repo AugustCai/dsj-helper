@@ -567,8 +567,16 @@ const roleRules: FormRules = {
       trigger: 'blur',
     },
     {
-      validator: (_r: any, v: string, cb: (e?: Error) => void) =>
-        BUILTIN_ROLE_CODES.includes((v || '').trim()) ? cb(new Error('admin、leader、operator 为内置标识，请换一个')) : cb(),
+      // 内置标识只能"新建时禁止"，**编辑时必须放行** ——
+      // 编辑内置角色（组长/运维人员等）时 code 本来就是 admin/leader/operator，
+      // 无条件拦会让用户根本改不了内置角色的名称/说明/数据范围（真实踩到）。
+      // 编辑态 code 输入框已是 disabled，不会出现"改标识"的路径。
+      validator: (_r: any, v: string, cb: (e?: Error) => void) => {
+        if (roleEditing.value) return cb()
+        return BUILTIN_ROLE_CODES.includes((v || '').trim())
+          ? cb(new Error('admin、leader、operator 为内置标识，请换一个'))
+          : cb()
+      },
       trigger: 'blur',
     },
   ],

@@ -43,14 +43,40 @@
 
     <el-empty v-if="!items.length && received" description="还没有实施步骤，点击「AI 拆解步骤」自动生成" :image-size="56" />
 
-    <ul v-else class="steps">
+    <!-- 批量指派（需求 v2.3）：勾选多个步骤 → 一次性指派给同一批实施人 -->
+    <!-- 注意：步骤里的那个 checkbox 是「标记完成」，与这里的「选择」是两回事，别复用 -->
+    <div v-if="canManage && items.length" class="batch-bar">
+      <el-checkbox
+        :model-value="allSelected"
+        :indeterminate="selectedIds.length > 0 && !allSelected"
+        :disabled="!selectableIds.length"
+        @change="(v: any) => toggleSelectAll(!!v)"
+      >全选</el-checkbox>
+      <span class="batch-count">已选 <b>{{ selectedIds.length }}</b> 个步骤</span>
+      <el-button size="small" :disabled="!selectedIds.length" :loading="batchAssigning" @click="openBatchAssign">
+        批量指派
+      </el-button>
+      <el-button size="small" text :disabled="!selectedIds.length" @click="clearSelected">清空</el-button>
+      <span class="batch-hint">已取消的步骤不能指派；整批只发一条通知</span>
+    </div>
+
+    <ul v-if="items.length" class="steps">
       <li
         v-for="(s, idx) in items"
         :key="s.id"
         class="step"
-        :class="[s.status, { done: s.status === 'done', canceled: s.status === 'canceled' }]"
+        :class="[s.status, { done: s.status === 'done', canceled: s.status === 'canceled', picked: selectedIds.includes(s.id) }]"
       >
-        <div class="step-idx">{{ idx + 1 }}</div>
+        <div class="step-idx">
+          <el-checkbox
+            v-if="canManage && s.status !== 'canceled'"
+            class="pick"
+            :model-value="selectedIds.includes(s.id)"
+            @change="(v: any) => toggleSelect(s.id, !!v)"
+            @click.stop
+          />
+          <span v-else>{{ idx + 1 }}</span>
+        </div>
 
         <div class="step-main">
           <div class="step-title-row">
@@ -215,6 +241,25 @@
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 批量指派（需求 v2.3）：把勾选的步骤一次性指派给同一批实施人 -->
+    <el-dialog v-model="batchVisible" title="批量指派实施人" width="460px">
+      <el-alert type="info" :closable="false" show-icon class="mb-12"
+        :title="`将对勾选的 ${selectedIds.length} 个步骤统一指派；已取消的步骤会被跳过`" />
+      <el-form label-width="88px">
+        <el-form-item label="指派给" required>
+          <el-select v-model="batchAssigneeIds" multiple filterable clearable collapse-tags collapse-tags-tooltip
+            placeholder="选择实施人（可多选）" style="width: 100%">
+            <el-option v-for="u in userOptions" :key="u.id" :label="u.display_name" :value="u.id" />
+          </el-select>
+          <div class="form-hint term-hint">实施人会自动加入任务协作者并收到通知（整批只发一条）</div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="batchVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchAssigning" @click="confirmBatchAssign">确认指派</el-button>
       </template>
     </el-dialog>
   </div>
@@ -462,6 +507,85 @@ onMounted(async () => {
 })
 
 /* ------------------------------------------------------------------ AI 拆解 */
+/* ------------------------------------------------ 批量指派（需求 v2.3） */
+// 已取消的步骤不能指派（后端也会跳过），所以选择范围排除它们
+const selectableIds = computed(() => items.value.filter((s) => s.status !== 'canceled').map((s) => s.id))
+const selectedIds = ref<number[]>([])
+const allSelected = computed(() => selectableIds.value.length > 0 && selectedIds.value.length === selectableIds.value.length)
+
+function toggleSelect(id: number, on: boolean) {
+  if (on) {
+    if (!selectedIds.value.includes(id)) selectedIds.value = [...selectedIds.value, id]
+  } else {
+    selectedIds.value = selectedIds.value.filter((x) => x !== id)
+  }
+}
+
+function toggleSelectAll(on: boolean) {
+  selectedIds.value = on ? [...selectableIds.value] : []
+}
+
+function clearSelected() {
+  selectedIds.value = []
+}
+
+// 列表被刷新（AI 拆解/增删改）后，把已不存在的步骤从选择里剔掉，避免提交脏 id
+watch(items, () => {
+  const alive = new Set(items.value.map((s) => s.id))
+  const kept = selectedIds.value.filter((id) => alive.has(id))
+  if (kept.length !== selectedIds.value.length) selectedIds.value = kept
+})
+
+const batchVisible = ref(false)
+const batchAssigning = ref(false)
+const batchAssigneeIds = ref<number[]>([])
+
+function openBatchAssign() {
+  if (!selectedIds.value.length) return ElMessage.warning('请先勾选步骤')
+  batchAssigneeIds.value = []
+  batchVisible.value = true
+}
+
+async function confirmBatchAssign() {
+  if (!batchAssigneeIds.value.length) return ElMessage.warning('请选择实施人')
+  batchAssigning.value = true
+  try {
+    const res = await post<any>(`/tasks/${props.taskId}/subtasks/batch-assign`, {
+      subtask_ids: selectedIds.value,
+      assignee_ids: batchAssigneeIds.value,
+    })
+    batchVisible.value = false
+    if (res.failed === 0) {
+      ElMessage.success(`已指派 ${res.success} 个步骤`)
+    } else if (res.success > 0) {
+      ElMessage.warning(`成功 ${res.success} 个，失败 ${res.failed} 个`)
+    } else {
+      ElMessage.error(`指派失败：${res.failed} 个`)
+    }
+    if ((res.failed_items || []).length) {
+      const rows = res.failed_items
+        .map((f: any) => `<tr><td>${f.title || `#${f.id}`}</td><td>${f.code || ''}</td><td>${f.message || ''}</td></tr>`)
+        .join('')
+      ElMessageBox.alert(
+        `<div style="max-height:280px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+           <thead><tr><th align="left">步骤</th><th align="left">错误码</th><th align="left">原因</th></tr></thead>
+           <tbody>${rows}</tbody></table></div>`,
+        `未指派的 ${res.failed} 个步骤`,
+        { dangerouslyUseHTMLString: true, confirmButtonText: '知道了' },
+      ).catch(() => undefined)
+    }
+    selectedIds.value = []
+    // 后端已回传最新完成度统计，直接更新（再拉一次列表没必要，也避免闪烁）
+    if (res.stats) stats.value = res.stats
+    // 通知父组件刷新（主任务实施人会随步骤指派自动汇总）
+    emit('changed', res)
+  } catch {
+    /* http.ts 已 toast */
+  } finally {
+    batchAssigning.value = false
+  }
+}
+
 async function onAiSplit() {
   const hasSteps = items.value.length > 0
   const replace = hasSteps
@@ -585,6 +709,31 @@ async function onDelete(s: Subtask) {
 </script>
 
 <style scoped>
+/* 批量指派栏（需求 v2.3）：与步骤列表并排，不遮挡内容 */
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--dsj-radius);
+  background: #f7f9fc;
+  border: 1px solid var(--dsj-border-soft);
+  font-size: 12px;
+}
+.batch-bar .batch-count { color: var(--dsj-text-2); white-space: nowrap; }
+.batch-bar .batch-count b { color: var(--dsj-primary); font-size: 14px; }
+.batch-bar .batch-hint {
+  margin-left: auto;
+  color: var(--dsj-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+/* 被选中的步骤高亮，明确"这一批要指派哪些" */
+.step.picked { background: #f2f7ff; border-color: #cfe0ff; }
+.step-idx .pick { margin: 0; }
+
 .subtask-panel {
   display: flex;
   flex-direction: column;
