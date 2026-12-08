@@ -27,10 +27,16 @@
   - **一次性消费 + 数量对不上 = 假性过期**：登录成功后每次都换了新图、但前端拿到的 `captcha_id` 与图不同步时也会报过期。前端约定：① 回车只绑在用户名/密码/验证码**输入框**上（`el-form` 不绑表单级 `keyup.enter`）；② 用户点图换图必须 toast「已更换验证码」；③ 验证码被拒（`detail.need_captcha`）后自动换图；④ 密码错但已填了验证码时也要换图（那张图已被消费）；⑤ **锁定（423）在消费验证码之前返回**，不消费图片
 - 前端 401 约定：`http.ts` 只在**请求带了 token** 且非 `/auth/login|refresh|logout` 时按"会话过期"处理（清 token + 跳 `#/login`）；登录接口的 401 正常弹 toast，否则用户看不到"用户名或密码错误"
 - 侧边栏约定：分组**手风琴**（任意时刻最多展开一个，`el-menu` 的 `unique-opened`），登录后默认全收起，路由变化时展开项跟随当前页面所在分组；`el-menu-item` **不支持 `#title` 插槽**（仅 `el-sub-menu` 支持），顶层菜单标题必须内联，否则只渲染图标没有文字
-- **权限码唯一口径（强制）**：菜单 `perm`、路由 `meta.perm`、页面 `v-has-perm` 用到的码**必须存在于 `backend/app/modules/user/permissions_def.py` 的 `PERMISSIONS`**，否则该菜单/按钮对非管理员**永远不显示**（`auth.has()` 恒为 false）。
-  - 前端**不要臆造** `xxx:read` / `xxx:manage` 这类"读权限"码——本系统按**动作**授权：`resource:read`、`inspect:plan`、`alert:ack`、`task:create|edit|share|close`、`board:personal`、`report:view:team|all`、`project:write`、`datasource:write`、`system:config`。
-  - 常用映射：巡检计划/采集记录→`inspect:plan`，预警列表→`alert:ack`，我的任务→`task:create`，全部任务→`task:edit`，我的/专项看板→`board:personal`，报告中心→`report:view:team`，专项管理→`project:write`，分类与标签→`system:config`。
-  - `tests/test_permission_catalog.py` 会校验"每个权限点都有分组"，**新增菜单/页面时必须同步** ①`PERMISSIONS` ②`ROLE_MATRIX` ③前端引用同一 code。
+- **权限模型三层化（第 6 轮，权威口径取代旧的"按动作码"口径）**：权限分 **菜单码 `menu:<menu_key>`** / **页面码 `menu:<page_key>`** / **操作码 `<module>:<verb>`** 三层。
+  - 唯一事实来源：`backend/app/modules/user/permission_def.py`（`PAGES` / `ACTIONS` / `DEFAULT_NAV` / `ALIASES` / `ROLE_DEFAULT_CODES`）；`permissions_def.py` 只做兼容重导出。
+  - 接口鉴权统一用 **`require_page("task.list")`**（页面级 GET）与 **`require_action("task.detail.confirm")`**（按钮/写操作），**禁止再新增 `require_perm("某个读码")`**——老调用点已全部替换，`require_perm` 仅作兼容保留。
+  - **双闸门（不可放宽）**：操作权限只决定"这个角色能不能做这个动作"，"这个人能不能对这张单做"仍由业务层（`task/flow.py` 的 `_may_confirm/_may_submit` 等）判定；把 `task:confirm` 授给某角色**不会**让他能确认别人的单。
+  - 菜单树在数据库 `sys_menu`（`GET /nav/menu` 下发），**不再有前端 `menuTree` 常量**；`seed` 首次写入出厂默认树（`DEFAULT_NAV`），之后只补新增 key，**不覆盖管理员改过的菜单**（`is_dirty`）。
+  - 老码保留为**双向别名**（`ALIASES` + `_REVERSE_ALIASES`）：老库里只授了 `task:create` 的角色升级后仍能进任务列表；`resource:owner`（变更负责人）**故意不给别名**，避免运维人员升级后自动获得。
+  - 契约测试 `tests/test_access_catalog.py`：`require_action/require_page` 引用的 key 必须存在、页面路由必须存在于前端、内置角色默认授权不能漏页面、级联/防锁死/别名/双闸门/R4 均有断言。
+  - 过渡开关 `ACCESS_STRICT`（`.env`，默认 `strict`）：设为 `off` 时 `require_page/require_action` 只保留登录校验，用于"先上线再逐个角色确认授权"；`python -m app.cli access-sync --report` 可列出各角色待补授权。
+  - **授权入口只有一个**：「权限配置」`/system/access`。「用户与角色 → 角色管理」tab **只做角色 CRUD**，不含权限矩阵——历史上两处都能改授权、且走两套后端逻辑（老的直写 `sys_role_permission` **不带级联**），互相覆盖导致"勾了操作却看不到菜单"。
+  - **写授权必须收敛到 `access_service.set_role_permissions`**：`PUT /access/roles/{id}/permissions`、`PUT /roles/{id}/permissions`、`PUT /roles/{id}`（带 `permission_codes`）、`POST /roles`（带 `permission_codes`）全部转调它，保证级联与防锁死一致；`tests/test_access_catalog.py::TestLegacyGrantEndpointsUseCascade` 锁死该契约。
 - 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
 - 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
 - **系统名称统一为「运维支撑平台」**（旧称"数据资源巡检运维平台"已废弃）：页面标题取 `system_config.pref.brand_name`（默认值见 `settings.APP_NAME`、`audit/schemas.PreferencesOut.brand_name`），登录页/分享页/侧栏兜底文案均为「运维支撑平台」
@@ -40,6 +46,7 @@
 - **运维任务实施步骤**（第 4 轮）：接收人可把「问题描述」交给 **AI 拆解**成可指派的实施步骤（AI 不可用时规则降级）；指派后处理人**自动加入主任务协作者**并收通知；接收人可增删改指派。见 `docs/19`
 - **AI 评审问题描述**（第 5 轮）：在「问题描述」卡片右上角提供**可选**的「AI 评审」——AI 逐条反问、用户逐条作答，直到 AI 判定清晰（或 6 轮上限），用户点「一键并入问题描述」才写回；**不推进状态机、不改流程**。见 `docs/19 §3.7.1`
 - **运维任务流程改造**（第 3 轮）：任务分 `ops`（7 态工单闭环）/`project`（旧 6 态）两类；**反馈人结构化**（支持三方人员自由输入）；**流程图**（后端算好、前端只渲染，含「提出·接收」合并帧）；**节点处理记录** `task_progress` 取代运维任务的 Markdown 正文；D6 超期 7 天兜底提醒组长；报告统计口径修正（新建 ∪ 关闭 ∪ 有处理动作）。见 `docs/18`
+- **权限三层模型**（第 6 轮，**P1 后端 + P2 前端已全部落地**）：菜单 / 页面 / 操作 三层分离，菜单树进库、不再硬编码在前端。权威定义 `app/modules/user/permission_def.py`（`PAGES` / `ACTIONS` / `DEFAULT_NAV` / `ALIASES` / `ROLE_DEFAULT_CODES`），接口 `require_page()` / `require_action()`；**新增菜单不再需要改代码或迁移**，管理员在「权限配置」里维护。前端 `stores/menu.ts` 拉 `GET /nav/menu` 渲染侧栏、`router` 用 `meta.page_key` + `auth.hasPage()` 守卫、`views/system/AccessView.vue` 为权限配置页（菜单树 + 页面/操作×角色 + 角色预览 + 代码同步），**`menuTree` 常量已删除**（接口失败时用 `FALLBACK_NAV` 兜底并亮红色横幅，不静默降级）。方案见 `DSJ_PERMISSION_REDESIGN_PLAN.md`，清单见 `DSJ_PERMISSION_ACTIONS.md`
 
 ---
 
@@ -114,7 +121,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 597 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 627 passed / 1 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 
@@ -204,14 +211,15 @@ dsj-helper/
 ├── web/                          # Vue 3 前端
 │   └── src/
 │       ├── api/                  # http.ts（axios 封装）+ 各模块 api 文件
-│       ├── router/               # 路由 + menuTree 菜单（按权限过滤）
-│       ├── stores/               # Pinia（auth）
+│       ├── router/               # 路由表（meta.page_key + auth.hasPage 守卫；菜单不在这里，见 stores/menu.ts）
+│       ├── stores/               # Pinia（auth 权限判定 / menu 服务端菜单树）
 │       ├── layouts/              # DefaultLayout（侧边栏+顶栏）
 │       ├── directives/           # v-has-perm
 │       ├── utils/                # format/constants
 │       ├── styles/               # tokens.scss（设计令牌）+ index.scss
 │       ├── components/           # common / charts / markdown / board / task（TaskFlowChart、TaskOpsDetail、TaskProgressList、AddProgressDialog）
 │       └── views/                # 页面：workbench/resource/alert/task/board/report/project/applink/system/share/login
+│                                 #   （system/AccessView.vue = 权限配置：菜单树 + 页面/操作授权 + 角色预览）
 ├── deploy/                       # Docker 部署
 │   ├── Dockerfile.api / Dockerfile.web / nginx.conf
 │   ├── compose.yaml              # 生产编排（4 容器，复用宿主机 MySQL/Redis）
@@ -282,7 +290,7 @@ dsj-helper/
 
 - `api/http.ts`：`get/post/put/del`，自动带 token、401 跳登录、统一错误 toast；`PageResult<T>`
 - `stores/auth.ts`：token / me / permissions / isAdmin / dataScope
-- `router/index.ts`：全部路由 + `menuTree`（带 `perm`，无权限的菜单自动隐藏）；**使用 hash 路由（`createWebHashHistory`，URL 形如 `/#/workbench`）**——菜单跳转只切 hash 不整页刷新，内网 Nginx 无需 history fallback；分享链接为 `{APP_BASE_URL}/#/s/{token}`
+- `router/index.ts`：**只有路由**（每个业务路由带 `meta.page_key`，守卫用 `auth.hasPage()`；**不再有 `menuTree` 常量、不再用 `meta.perm`**）；菜单来自 `stores/menu.ts` 的 `GET /nav/menu`；**使用 hash 路由（`createWebHashHistory`，URL 形如 `/#/workbench`）**——菜单跳转只切 hash 不整页刷新，内网 Nginx 无需 history fallback；分享链接为 `{APP_BASE_URL}/#/s/{token}`
 - `utils/format.ts`（fmtTime/fromNow/fmtNumber/fmtCompact/pct）、`utils/constants.ts`（资源状态/预警类型/任务状态等枚举与 `labelOf/typeOf`）
 - 组件：`PageContainer/StateTag/EmptyState/DeltaNumber/RelativeTime/EChart/MarkdownView/DiffView/BoardShell/GridBoard/WidgetCard/WidgetRenderer/AddWidgetDialog/ConfigFieldForm`
   + **任务流程图相关**（docs/18）：`components/task/TaskFlowChart.vue`（**纯展示**，不内置业务判定）、`TaskOpsDetail.vue`（运维任务详情）、`TaskProgressList.vue`（处理记录时间线）、`AddProgressDialog.vue`（补记/提交/打回共用）
@@ -440,8 +448,13 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
   权限矩阵里勾选保存报"未知权限点"422、所有非管理员没有任何权限、可能连管理员都进不去。
   **只执行 alembic 迁移 ≠ 数据就绪**——迁移只建表，内置数据（权限点/内置角色/角色权限矩阵/管理员/模板/节假日）全部来自 `seed`。
   `seed` 幂等且**只增不删**，重复启动 / 升级重跑都安全，不会覆盖页面上手工调过的授权。改启动命令时必须同步本条。
-- **升级后必核**：`docker compose -f deploy/compose.yaml exec -T api python -c "...count sys_permission/sys_role..."` 依次为 **34 / 3 / 76**；
+- **升级后必核**：`docker compose -f deploy/compose.yaml exec -T api python -c "...count sys_permission/sys_menu/sys_role..."` ——
+  `sys_permission` 应为 **138**（三层权限码：菜单 33 + 页面码 + 操作码 78）、`sys_menu` **33**、`sys_page` **30**、`sys_action` **78**、`sys_role` **3**；
   若是低版本（无自动 seed）升级上来的空库，手工补一次 `docker compose exec -T api python -m app.cli seed`（可重跑）。
+- **权限模型升级（第 6 轮）**：`alembic upgrade head` 自动建 `sys_menu/sys_page/sys_action` 三张表并给 `sys_permission` 加 `perm_type/deprecated/sort` 三列；
+  **菜单树/页面/操作/内置角色默认授权由 `seed` 写入**（只增不删、不覆盖管理员改过的项）。
+  升级后建议跑一次 `docker compose exec -T api python -m app.cli access-sync --report` 查看各角色授权差异；
+  若希望"先上线再逐个角色确认授权"，可在 `.env` 设 `ACCESS_STRICT=off`（过渡期放行，仅保留登录校验），确认完成后改回 `strict`（默认）。
 - 外部依赖：**已有 MySQL 8.0/8.4**（DBA 预建库 `dsj_helper` 与账号）；Redis 可选（不配置自动降级）
 - 附件：默认本地卷 `./data/files`（`STORAGE_BACKEND=local`），如需对象存储改 `STORAGE_BACKEND=minio`
 - 接口文档：`http://<IP>/api/docs`（ReDoc/OpenAPI：`/api/openapi.json`）
@@ -478,7 +491,8 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 | 新增一个数据源适配器 | `app/adapters/xxx.py` 继承 `BaseAdapter` → `adapters/registry.py` 注册 → 前端数据源类型下拉（`utils/constants.ts`）→ 更新本文件 §3.1 |
 | 新增看板组件 | `dashboard/registry.py` 注册（type/label/dataset/config_schema）→ `datasets.py` 实现查询 → 前端 `WidgetRenderer.vue` 加分派 → 更新本文件 |
 | 改预警口径 | `alert/rulespec.py`（默认值/合并）+ `alert/engine.py`（判定）+ `docs/06` 说明 + 本文件 §5.4 |
-| 改前端菜单 | `web/src/router/index.ts` 的 `menuTree`（注意 `perm`） |
+| 改菜单 | **不改代码**：管理员在「权限配置」页维护（`sys_menu` 表）；出厂默认树改 `backend/app/modules/user/permission_def.py` 的 `DEFAULT_NAV`（seed 只补新增、不覆盖管理员改动） |
+| 新增页面/操作权限 | `permission_def.py` 的 `PAGES` / `ACTIONS`（key 必须与前端 `meta.page_key`、`v-has-perm` 一致）+ 前端路由 `meta.page_key` + `python -m app.cli access-sync` |
 | 看板组件布局 | 模板定义在 `backend/app/db/seed_templates.py` 的 `BOARD_TEMPLATES`（行高 40px；**KPI 卡至少 `h:4`**，否则数字会被裁掉）；已有看板改布局需写一次性脚本同步；前端 `WidgetRenderer.vue` 的 `.kpi` 用容器查询自适应字号 |
 | 扩展图片识别字段 | `app/modules/ai/image_recognize.py` 的 `SYSTEM_PROMPT_IMAGE` + `_normalize()` → 前端 `views/task/ImageTaskDialog.vue` 表单 → 更新 `docs/10 §8.1` 与本文件 |
 | 改日历判定（节假日/月结/请假/值班） | `ops` 模块（`calendar/service.py` 的 `effective_hours` / `is_holiday`）+ `alert/engine.py` 调用点 + `docs/17` + 本文件 §5.13 |
