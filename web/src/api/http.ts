@@ -139,14 +139,39 @@ export async function upload<T = unknown>(url: string, file: File, field = 'file
   return resp.data
 }
 
+/**
+ * 从 `Content-Disposition` 解析文件名。
+ *
+ * ⚠️ **必须先取 `filename*=`（RFC 5987）再退回 `filename=`**。
+ * 后端对中文名会双写：`filename="__.txt"; filename*=UTF-8''%E6%B5%8B%E8%AF%95.txt`
+ * —— `filename=` 只是给老客户端的 **ASCII 兜底**（中文被换成 `_`）。
+ * 历史正则 `/filename\*?=/` 里的 `\*?` 可省，会**先命中** `filename=`，
+ * 于是下载下来文件名变成 `__.txt`，和界面上显示的中文名对不上。
+ * 正确顺序与浏览器一致：filename* 优先，且解码失败再回退。
+ */
 function filenameFrom(resp: { headers?: Record<string, unknown> }, fallback: string) {
   const cd = (resp.headers?.['content-disposition'] as string) || ''
-  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd)
-  if (!m) return fallback
+  if (!cd) return fallback
+
+  // ① RFC 5987：filename*=UTF-8''%E4%B8%AD%E6%96%87.txt（可能带 charset/lang）
+  const ext = /filename\*\s*=\s*([\w-]+)?'[\w-]*'([^;]+)/i.exec(cd)
+  if (ext?.[2]) {
+    const raw = ext[2].trim().replace(/^"|"$/g, '')
+    try {
+      return decodeURIComponent(raw)
+    } catch {
+      // 编码损坏时继续尝试普通 filename=
+    }
+  }
+
+  // ② 普通 filename="name.txt"（纯 ASCII 才有意义）
+  const plain = /filename\s*=\s*("([^"]*)"|([^;]+))/i.exec(cd)
+  const name = (plain?.[2] ?? plain?.[3] ?? '').trim()
+  if (!name) return fallback
   try {
-    return decodeURIComponent(m[1])
+    return decodeURIComponent(name)
   } catch {
-    return m[1]
+    return name
   }
 }
 
@@ -216,7 +241,9 @@ export async function downloadFile(fileId: number, filename?: string): Promise<v
       }
       return
     }
-    const name = filenameFrom(resp, filename || `file-${fileId}`)
+    // **界面已知文件名时以界面为准**（用户要求"不要改变附件下载时的文件名称"）：
+    // 列表/详情里显示的就是 `f.name`，下载必须同名，不能被响应头的兜底名覆盖。
+    const name = filename || filenameFrom(resp, `file-${fileId}`)
     const href = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = href

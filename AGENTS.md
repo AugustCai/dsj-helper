@@ -388,6 +388,7 @@ dsj-helper/
       ⑨ **不得阻塞事件循环**：这两个接口用同步 Session + 最长约 3 分钟的 AI 调用，路由必须经 `run_in_threadpool`（`_review_start_sync` / `_review_answer_sync`），否则全站请求会被一起卡住。
       ⑩ `start(force=True)` 必须把旧 active 会话置 `canceled`，保证每任务最多 1 条 active。
     - **建单附件（v1.8）**：建单表单的「问题截图」已改为「**问题描述附件**」——不限图片（截图/日志/明细都可），**上限 10 个**（`MAX_TASK_ATTACHMENTS`，与详情页附件同口径）；处理记录里的截图仍是 5 张（`_assert_files_attachable(limit=...)` 按场景区分）。**详情接口的附件必须返回 `is_image`**，前端靠它决定「在线预览」还是「下载」。
+    - **下载文件名优先级（v1.10）**：`downloadFile()` 解析 `Content-Disposition` 必须 **`filename*=` 优先、`filename=` 兜底**（与浏览器一致）。历史正则 `/filename\*?=/` 里的 `\*?` 可省，会先命中 ASCII 兜底名 → 下载到 `__.txt`、与界面显示的中文名对不上。**且界面已知文件名时要直接用它**（`filename || filenameFrom(...)`）——用户要求"不要改变附件下载时的文件名称"，显示什么就下载成什么。
     - **下载响应头必须支持中文名（v1.9 踩坑）**：`Content-Disposition` 只能是 latin-1，直接写 `filename="测试.txt"` 会让 Starlette 抛 `UnicodeEncodeError` → **500**，表现为"下载附件报错"，**文件名带中文就必挂**。必须用 `file/router._content_disposition()`（RFC 6266/5987：`filename=` ASCII 兜底 + `filename*=UTF-8''<urlencoded>`）。`tests/test_file_download.py` 守回归。
     - **上传后缩略图不能直连（v1.8 踩坑）**：建单页曾经用 `<el-image :src="/api/v1/files/N">` 显示刚上传的截图 → 该接口要 Bearer token、`<img>` 不带 → **401**，用户看到的就是「上传图片失败」（其实已经上传成功）。一律用 `AuthImage`（blob 预览）与 `downloadFile()`（下载）。
     - **详情基本信息字段（v1.5）**：提出人 / 提出时间 / **责任人**（=接收人，负责最终确认）/ **接收时间** / **实施人**（=被派发的 `assignee_id`，未派发显示「未派发」）/ **实际完成时间**（已闭环取 `confirmed_at`；待确认显示 `submitted_at` 并标「待确认」）/ 截止日期 / 打回次数 / 来源 / 关联资源 / 关联预警。**不展示联系方式**（`reporter_contact`）。
