@@ -209,7 +209,7 @@ import RelativeTime from '@/components/common/RelativeTime.vue'
 import SeverityTag from '@/components/common/SeverityTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
-import { ALERT_CATEGORIES, RESOURCE_STATES, TASK_STATUS, labelOf, typeOf } from '@/utils/constants'
+import { ALERT_CATEGORIES, RESOURCE_STATES, TASK_ACTIVE_STATUSES, TASK_STATUS, labelOf, typeOf } from '@/utils/constants'
 import { fmtNumber, fromNow, isOverdue } from '@/utils/format'
 
 const auth = useAuthStore()
@@ -366,11 +366,14 @@ async function loadAll() {
     const [o, a, t, tr] = await Promise.all([
       safeGet<any>('/home/overview', { scope: scope.value }, {}),
       safeGet<any>('/alerts', { page: 1, page_size: 6, status: 'open', sort: '-first_fired_at', scope: team ? 'team' : 'mine' }, { items: [] }),
+      // ⚠️ 状态口径必须用「未闭环」全集：运维任务是 7 态
+      // （pending_receive/received/assigned/processing），旧写的 open,in_progress,pending 是专项任务旧态，
+      // 导致运维任务永远查不到 → 「我的待办任务」恒为空。统一取后端 TASK_STATUS_ACTIVE。
       safeGet<any>('/tasks', {
         page: 1,
         page_size: 6,
         mine: !team,
-        status: 'open,in_progress,pending',
+        status: TASK_ACTIVE_STATUSES.join(','),
         sort: '-updated_at',
         scope: scope.value,
       }, { items: [] }),
