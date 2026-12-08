@@ -40,6 +40,48 @@
 - 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
 - 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
 - **系统名称统一为「运维支撑平台」**（旧称"数据资源巡检运维平台"已废弃）：页面标题取 `system_config.pref.brand_name`（默认值见 `settings.APP_NAME`、`audit/schemas.PreferencesOut.brand_name`），登录页/分享页/侧栏兜底文案均为「运维支撑平台」
+- **任务列表置顶与排序、批量处理**（第 7 轮）：
+  - **排序默认「优先级 → 截止日期」**（`DEFAULT_TASK_SORT = "priority,due_at"`）。排序是**业务语义**，
+    不能交给 `apply_sort` 按字符串排：`priority` 用 `CASE` 映射 P1<P2<P3；`due_at` **为空恒排最后**
+    （MySQL 默认 NULL 排最前，会让「没设截止」的顶到列表头）。可选字段 `priority / due_at / updated_at / created_at`，
+    非法字段静默忽略并退回默认（`?sort=` 不能注入）。
+  - **置顶是用户维度**：`task.pinned_by` 记录置顶人，排序用
+    `CASE WHEN pinned_at IS NOT NULL AND pinned_by = 当前用户 THEN 0 ELSE 1`。
+    **第二排序键也必须带这个条件**（`CASE WHEN 我置顶 THEN pinned_at END DESC`），否则别人置顶的任务
+    会因 `pinned_at` 非空而在「未置顶」分组里也被提前 —— 实现时踩到并修掉的 bug（`test_pin_is_per_user` 守回归）。
+  - **批量处理**（`POST /tasks/batch`，前端勾选后出操作栏）：接收 / 派发 / 确认 / 打回，单次上限 100 条。
+    **逐单独立处理**：每条一个 savepoint，单条失败不影响其它条，响应回传 `succeeded` / `failed_items{code,message}`。
+    整批一个事务是错的——一批里必然混着没资格的单，整批回滚会让用户一条都办不成。
+  - **双闸门在批量里同样生效**：`task:confirm` 给了角色级权限，处理人批量确认**自己提交的单**仍然失败
+    （进 `failed_items`），`_may_confirm` 不会因为「批量」而放宽。
+  - 行点击进详情要排除勾选列（`onRowClick` 判 `column.type === 'selection'`），
+    否则点勾选框会跳详情，批量选择没法用。
+  - **批量状态闸门（v2.2）**：批量操作要求「勾选的任务**同一状态**、且该状态能执行这个动作」——
+    待接收→批量接收 / 已接收→批量派发 / 待确认→批量确认·打回（`BATCH_ACTION_FROM_STATUS`，
+    必须与 `flow.py` 各动作的 `if row.status != X` 一致，有测试守）。混合状态或状态不符在**提交前就 422**，
+    不存在的 id 例外（交给逐单 `NOT_FOUND`，避免一条脏 id 废掉整批）。
+    `GET /tasks/batch/precheck` 返回同一状态判定与可用动作，前端据此启用/禁用按钮。
+  - **批量栏常驻 + 防闪烁**：批量栏**一直显示**（未勾选时按钮禁用），不要用 `v-if` 在勾选变化时显示/隐藏。
+    勾选变化会触发 precheck 请求，**只有首次**进 loading（之后静默刷新），否则每勾一次按钮都会先变灰再恢复；
+    状态 tag 也只在拿到新结果后更新，loading 期间保持旧值 —— 这些都会表现为"一闪一闪"。
+  - **置顶交互（v2.2）**：列头图钉是说明，**行内图钉才是开关**（点正常，再点取消），不要放回"更多"下拉。
+    置顶用乐观更新，失败必须回滚 `row.pinned`，否则界面会显示成置顶成功。
+  - **子任务批量指派（v2.3）**：`POST /tasks/{id}/subtasks/batch-assign`，把勾选的多个步骤一次性指派给同一批实施人。
+    逐条独立（单条失败进 `failed_items`），**整批只发一条通知**（不是每步骤一条，否则刷满消息中心），
+    已取消的步骤跳过。注意 `_assign_side_effects` 之外，`_auto_advance_main` 还会另发一条「任务状态自动更新」，
+    统计"通知合并"时只数标题含「步骤指派」的那些。
+  - **整单派发 vs 步骤指派（v2.4）**：**有实施步骤时禁止整单派发**
+    （`flow_assign` → `_assert_no_subtasks_for_assign`，422 `HAS_SUBTASKS`），
+    因为两处都写 `task.assignee_id`（只有一个值）会互相覆盖，形成"双重派发"。
+    **没有步骤时保留整单派发**（兜底"一个人干完"的简单单子）；**步骤全取消 = 视同没有步骤**。
+    列表/详情返回 `has_subtasks`，前端据此隐藏「派发」并提示"去步骤里指派"。
+    批量派发同样生效（`batch_precheck` 里全部有子任务时剔除 assign；执行时逐条拒绝但单条失败）。
+  - **内置角色可编辑（v2.5）**：`admin/leader/operator` 的**名称/说明/数据范围可以改**，
+    只有 `code` 不可改。前端 `roleRules.code` 的"内置标识"校验**必须只在新建时生效**
+    （`if (roleEditing.value) return cb()`）——无条件拦会让用户根本改不了内置角色（真实踩到）。
+  - **报告区间测试必须用业务口径日期**：算报告 `period_start/period_end` 要用 `today_local()`（北京时间自然日），
+    不能用 `datetime.now(timezone.utc).date()` —— 在北京时间 00:00–08:00 之间 UTC 还停在前一天，
+    区间会漏掉刚创建的任务（跨零点跑测试必挂，真实踩到过）。
 - 详细设计：`docs/`（19 篇，从需求到部署）｜开发约定：`DEVDOC.md`、`docs/dev/`
 - **单部门单租户**：只服务一个运维部门，**只有一张部门级运维日历**（管理员与组长维护同一张表，不存在多组口径冲突）
 - **运维日历与排班**（第 2 轮）：农历重大节日展示 + 法定节假日/调休维护 + 请假审核 + 值班排班 + 资源分类 A/B 角与通讯录，见 `docs/17`
@@ -121,7 +163,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 627 passed / 1 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 673 passed / 1 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 

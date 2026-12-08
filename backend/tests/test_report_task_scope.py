@@ -177,8 +177,13 @@ def test_report_api_includes_ops_stats(b3):
     finally:
         db.close()
 
-    # 生成报告：显式给定本周区间（今天往前 6 天），覆盖刚建并关闭的任务
-    today = datetime.now(timezone.utc).date()
+    # 生成报告：显式给定本周区间，覆盖刚建并关闭的任务。
+    # ⚠️ 必须用**业务口径**的日期（`today_local()` 按北京时间算自然日），
+    # 不能用 `datetime.now(timezone.utc).date()`：在北京时间 00:00–08:00 之间，
+    # UTC 还停在前一天，报告区间会漏掉刚创建的任务（跨零点跑测试必挂，真实踩到过）。
+    from app.core.timeutil import today_local
+
+    today = today_local()
     resp = b3.client().post(
         f"{BASE}/reports",
         json={
