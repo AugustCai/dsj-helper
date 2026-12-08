@@ -171,7 +171,8 @@
           </template>
         </el-table-column>
         <el-table-column label="负责资源" width="110" align="right">
-          <template #default="{ row }"><span class="num">{{ row.resources }}</span></template>
+          <!-- 后端 team_load 暂不返回 resources：显示「—」而不是空白，保持各列对齐 -->
+          <template #default="{ row }"><span class="num" :class="{ 'text-3': row.resources == null }">{{ row.resources ?? '—' }}</span></template>
         </el-table-column>
         <el-table-column label="进行中任务" width="110" align="right">
           <template #default="{ row }"><span class="num">{{ row.open }}</span></template>
@@ -182,7 +183,7 @@
           </template>
         </el-table-column>
         <el-table-column label="本周完成" width="110" align="right">
-          <template #default="{ row }"><span class="num text-success">{{ row.weekDone }}</span></template>
+          <template #default="{ row }"><span class="num" :class="row.weekDone ? 'text-success' : 'text-3'">{{ row.weekDone || 0 }}</span></template>
         </el-table-column>
         <el-table-column label="负载" min-width="160">
           <template #default="{ row }">
