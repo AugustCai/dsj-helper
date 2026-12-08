@@ -137,6 +137,23 @@ class FlowCancelIn(BaseModel):
     reason: str = Field(min_length=1, max_length=2000, description="撤销理由（必填）")
 
 
+# ---------------------------------------------------------------- 置顶 / 批量（需求 v2.1）
+class TaskPinIn(BaseModel):
+    """置顶 / 取消置顶。"""
+
+    pinned: bool = Field(description="true=置顶，false=取消置顶")
+
+
+class BatchFlowIn(BaseModel):
+    """批量处理：同时作用于勾选的多条任务（逐单独立校验，单条失败不影响其它条）。"""
+
+    action: str = Field(description="receive / assign / confirm / reject")
+    task_ids: list[int] = Field(min_length=1, max_length=100, description="勾选的任务 id")
+    assignee_id: int | None = Field(default=None, description="批量派发时的处理人（action=assign 必填）")
+    reason: str | None = Field(default=None, max_length=2000, description="批量打回理由（action=reject 必填）")
+    comment: str | None = Field(default=None, max_length=5000, description="批量确认时的说明（可选）")
+
+
 class ProgressIn(BaseModel):
     """补记：不改状态，仅追加一条处理记录（docs/18 §13.3.3）。"""
 
@@ -202,6 +219,13 @@ class SubtaskSplitIn(BaseModel):
     replace: bool = Field(default=False, description="替换尚未开始的步骤（避免重复拆分堆叠）")
     assignee_id: int | None = Field(default=None, description="可选：把所有新步骤统一指派给该用户（单个）")
     assignee_ids: list[int] | None = Field(default=None, max_length=10, description="可选：统一指派给这几位实施人")
+
+
+class SubtaskBatchAssignIn(BaseModel):
+    """批量指派实施步骤（把勾选的多个步骤一次性指派给同一批实施人）。"""
+
+    subtask_ids: list[int] = Field(min_length=1, max_length=100, description="勾选的步骤 id")
+    assignee_ids: list[int] = Field(min_length=1, max_length=10, description="统一指派给这几位实施人")
 
 
 class TemplateCreateIn(BaseModel):

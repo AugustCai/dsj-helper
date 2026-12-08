@@ -181,6 +181,9 @@ class Task(PkMixin, TimestampMixin, Base):
     ai_model: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="生成/润色所用模型")
     owner_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="主责人")
     due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="截止时间(UTC)")
+    # ---- 置顶（任务列表）：按用户维度，每人在列表里置顶自己关心的任务 ----
+    pinned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="置顶时间(UTC)，空=未置顶")
+    pinned_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="置顶人（每个用户独立置顶）")
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="解决时间(UTC)")
     closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="关闭时间(UTC)")
     risk_level: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="风险等级")

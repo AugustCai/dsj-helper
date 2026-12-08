@@ -588,6 +588,120 @@ def update_subtask(
     return _one(db, row.id)
 
 
+
+# ====================================================================== 批量指派（需求 v2.3）
+#: 单次批量指派的步骤上限（与任务批量一致）
+BATCH_ASSIGN_MAX = 100
+
+
+def batch_assign(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    subtask_ids: list[int],
+    assignee_ids: list[int],
+) -> dict[str, Any]:
+    """**批量指派实施步骤**（把多个步骤一次性指派给同一批实施人）。
+
+    设计要点：
+    - **逐条独立**：单条失败不影响其它条，回传 `succeeded` / `failed_items{code,message}`。
+      和任务批量一致 —— 一批里可能混着已取消/已完成的步骤，整批回滚会让用户一条都改不了。
+    - **通知合并**：整批只发**一条**通知给每个实施人（`指派了 N 个步骤`），
+      否则一次指派 10 个步骤会把人的消息中心刷满（沿用 `_assign_side_effects` 的既有约定）。
+    - **已取消的步骤跳过**（`canceled`），已完成的（`done`）允许改派但会提示。
+    - 权限：与单条改派同口径（接收人 / 组长 / 管理员），由 `_assert_can_manage` 判定。
+    """
+    main = task_service.get_task_or_404(db, task_id, user)
+    _assert_ops(main)
+    _assert_received(main)
+    _assert_can_manage(db, user, main)
+
+    ids: list[int] = []
+    seen: set[int] = set()
+    for i in subtask_ids or []:
+        n = int(i)
+        if n not in seen:
+            seen.add(n)
+            ids.append(n)
+    if not ids:
+        raise validation_error("请至少选择一个实施步骤")
+    if len(ids) > BATCH_ASSIGN_MAX:
+        raise validation_error(f"单次最多批量指派 {BATCH_ASSIGN_MAX} 个步骤，请分批处理", {"max": BATCH_ASSIGN_MAX})
+
+    wanted = _normalize_assignees(db, assignee_ids)
+    if not wanted:
+        raise validation_error("请至少选择一名实施人")
+
+    rows = {r.id: r for r in db.execute(select(TaskSubtask).where(TaskSubtask.task_id == task_id, TaskSubtask.id.in_(ids))).scalars().all()}
+
+    succeeded: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    # 汇总所有本次**新增**的实施人，用于合并成一条通知
+    all_added: list[int] = []
+    assigned_titles: list[str] = []
+
+    for sid in ids:
+        row = rows.get(sid)
+        if row is None:
+            failed.append({"id": sid, "code": "NOT_FOUND", "message": "步骤不存在或不属于该任务"})
+            continue
+        if row.status == SUBTASK_STATUS_CANCELED:
+            failed.append({"id": sid, "title": row.title, "code": "SUBTASK_CANCELED", "message": "已取消的步骤不能指派"})
+            continue
+        try:
+            old_ids = _assignee_ids_of(row)
+            _set_assignees(db, row, wanted)
+            row.updated_at = now_utc()
+            added = [i for i in wanted if i not in old_ids]
+            all_added.extend(added)
+            assigned_titles.append(row.title)
+            # 副作用里要发通知；这里先不发，循环结束后合并成一条（见下）
+            _assign_side_effects(db, user, main, row, notify=False, extra_uids=added)
+            succeeded.append({"id": row.id, "title": row.title, "assignee_ids": wanted, "added": added})
+        except Exception as exc:  # noqa: BLE001 - 单条失败不影响整批
+            logger.warning("批量指派步骤 %s 失败：%s", sid, exc)
+            failed.append({"id": sid, "code": "INTERNAL_ERROR", "message": f"指派失败：{exc.__class__.__name__}"})
+
+    # 合并通知：每个新实施人一条（不是每个步骤一条）
+    uniq_added = sorted(set(all_added))
+    if uniq_added and assigned_titles:
+        names = task_service.user_name_map(db, uniq_added)
+        preview = "、".join(f"「{t}」" for t in assigned_titles[:3])
+        more = "" if len(assigned_titles) <= 3 else f" 等 {len(assigned_titles)} 个步骤"
+        task_service._notify(
+            db,
+            user_ids=uniq_added,
+            title=f"任务步骤指派给你：{main.task_no}",
+            content=f"{user.display_name} 在任务「{main.title}」里给你指派了 {len(assigned_titles)} 个步骤：{preview}{more}",
+            biz_id=main.id,
+            link=f"/task/{main.id}",
+        )
+        logger.info("批量指派通知：步骤 %d 个 -> 新实施人 %s", len(assigned_titles), uniq_added)
+
+    _sync_main_assignees(db, main)
+    _touch_task(main)
+    db.flush()
+    task_service._audit(
+        db,
+        user,
+        "task.subtask_batch_assign",
+        "task",
+        main.id,
+        after={"subtask_ids": ids, "assignee_ids": wanted, "success": len(succeeded), "failed": len(failed)},
+    )
+    db.flush()
+    return {
+        "total": len(ids),
+        "success": len(succeeded),
+        "failed": len(failed),
+        "assignee_ids": wanted,
+        "succeeded": succeeded,
+        "failed_items": failed,
+        "stats": subtask_stats(list_subtasks(db, task_id)),
+    }
+
+
 def delete_subtask(db: Session, user: CurrentUser, task_id: int, subtask_id: int) -> dict[str, Any]:
     """删除步骤（物理删除；想保留痕迹可改状态为 canceled）。"""
     main = task_service.get_task_or_404(db, task_id, user)

@@ -13,7 +13,7 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -353,6 +353,10 @@ def serialize_brief(
         "task_type": getattr(row, "task_type", None) or TASK_TYPE_OPS,
         "owner_id": row.owner_id,
         "owner_name": names.get(row.owner_id) if names else None,
+        # 置顶（用户维度）：前端据此显示"置顶/取消置顶"按钮与列表里的钉标
+        "pinned": getattr(row, "pinned_at", None) is not None,
+        "pinned_at": as_iso(getattr(row, "pinned_at", None)),
+        "pinned_by": getattr(row, "pinned_by", None),
         "created_by": row.created_by,
         "created_by_name": names.get(row.created_by) if names else None,
         "reporter": _reporter_dict(row),
@@ -364,6 +368,11 @@ def serialize_brief(
         # 总体进度（docs/19 v1.1）：列表页由 list_tasks 批量传入子任务完成度
         # ⚠️ 字段名必须是 progress_info：`progress` 已是「处理记录时间线」的既有字段
         "progress_info": compute_progress(row, (progress_stats or {}).get(row.id)),
+        # 有无实施步骤（需求 v2.4）：决定「派发」按钮是否显示 ——
+        # 有子任务时实施人由步骤指派决定，主线不再允许整单派发（避免双重派发）。
+        # 列表页由 list_tasks 批量传入（`_subtask_stats_map` 的 `total`），不要逐行查。
+        # 注意 `total` 只算**未取消**的步骤：全部取消 = 视同没有子任务，可整单派发。
+        "has_subtasks": bool(((progress_stats or {}).get(row.id) or {}).get("total", 0)),
         # 最近进展（v1.4）：列表列 + 悬停详情
         "last_progress": (last_progress or {}).get(row.id),
         "members": member_list,
@@ -451,7 +460,11 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
         }
     )
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
-    base["progress_info"] = compute_progress(row, (base.get("subtasks") or {}).get("stats"))
+    sub_summary = base.get("subtasks") or {}
+    base["progress_info"] = compute_progress(row, sub_summary.get("stats"))
+    # 有无实施步骤（需求 v2.4）：详情页据此隐藏「派发」按钮并提示去步骤里指派。
+    # 详情页是单条查询，直接用已算好的 subtasks 汇总，不额外查库。
+    base["has_subtasks"] = bool((sub_summary.get("stats") or {}).get("total", 0))
     return base
 
 
@@ -1017,6 +1030,73 @@ def _detach_files(db: Session, task_id: int, file_ids: list[int]) -> None:
 
 
 # ====================================================================== 列表 / 创建
+# ---------------------------------------------------------------- 排序口径（需求 v2.1）
+# 任务列表的排序是**业务语义**，不能直接丢给 apply_sort 按字符串排：
+# - 优先级 P1 < P2 < P3 是自定义顺序（字符串序碰巧对，但语义脆弱、将来加 P0 就错）
+# - 截止日期为空表示"未设置"，必须固定排在**最后**（否则 NULL 在 MySQL 排最前，
+#   会让一堆"没设截止"的任务顶到列表头）
+# - 置顶优先于一切：置顶的任务永远在最前，置顶内部再按同样的业务顺序
+SORT_PRIORITY = "priority"
+SORT_DUE_AT = "due_at"
+SORT_UPDATED = "updated_at"
+SORT_CREATED = "created_at"
+#: 允许的排序键（前端下拉与后端校验同一份）
+TASK_SORT_FIELDS: tuple[str, ...] = (SORT_PRIORITY, SORT_DUE_AT, SORT_UPDATED, SORT_CREATED)
+#: 默认排序：先优先级、再截止日期（用户需求原文）
+DEFAULT_TASK_SORT = f"{SORT_PRIORITY},{SORT_DUE_AT}"
+
+_PRIORITY_RANK = case({p: i for i, p in enumerate(PRIORITIES)}, value=Task.priority, else_=len(PRIORITIES))
+
+
+def _parse_sort_specs(sort: str | None) -> list[tuple[str, bool]]:
+    """把 `"priority,-due_at"` 解析成 `[("priority", False), ("due_at", True)]`。
+
+    只接受 `TASK_SORT_FIELDS` 里的字段（白名单），非法项静默忽略（与 apply_sort 一致）。
+    返回空列表时调用方使用 `DEFAULT_TASK_SORT`。
+    """
+    out: list[tuple[str, bool]] = []
+    for part in [p.strip() for p in (sort or "").split(",") if p.strip()]:
+        desc_flag = part.startswith("-")
+        name = part.lstrip("-").strip()
+        if name in TASK_SORT_FIELDS and name not in {f for f, _ in out}:
+            out.append((name, desc_flag))
+    return out
+
+
+def _order_clauses(specs: list[tuple[str, bool]], me_id: int | None) -> list[Any]:
+    """业务排序表达式。
+
+    `me_id` 用于"置顶"判定：**置顶是用户维度的**（`task.pinned_by = 当前用户`），
+    所以排序里必须带它，否则别人置顶的任务会排到你列表最前面。
+    """
+    clauses: list[Any] = []
+    # 1) 置顶永远最前：**我**置顶的排 0，其余（含别人置顶的）一律排 1
+    if me_id is not None:
+        mine = and_(Task.pinned_at.isnot(None), Task.pinned_by == me_id)
+        clauses.append(case((mine, 0), else_=1).asc())
+        # 置顶内部：最近置顶的靠前。⚠️ **必须带 `mine` 条件**，否则别人置顶的任务
+        # 会因 pinned_at 非空而在"未置顶"分组里也被提前（踩过：A 置顶影响了 B 的列表）。
+        clauses.append(case((mine, Task.pinned_at), else_=None).desc())
+        # 同一毫秒内置顶两条时 pinned_at 相同，用 id 兜底保证顺序稳定
+        clauses.append(case((mine, Task.id), else_=None).desc())
+    # 2) 业务排序字段
+    for name, desc_flag in specs:
+        if name == SORT_PRIORITY:
+            col = _PRIORITY_RANK.desc() if desc_flag else _PRIORITY_RANK.asc()
+            clauses.append(col)
+        elif name == SORT_DUE_AT:
+            # 截止日期：**未设置恒排最后**（升序=最早在前，降序=最晚在前）
+            # 先按"是否有值"分组（有值=0、空=1），再按时间本身排序
+            clauses.append(Task.due_at.is_(None).asc())
+            clauses.append(Task.due_at.desc() if desc_flag else Task.due_at.asc())
+        else:
+            column = getattr(Task, name)
+            clauses.append(column.desc() if desc_flag else column.asc())
+    # 3) 稳定兜底：业务顺序相同时按创建时间倒序，避免分页翻页时行序抖动
+    clauses.append(Task.id.desc())
+    return clauses
+
+
 def list_tasks(
     db: Session,
     user: CurrentUser,
@@ -1089,8 +1169,11 @@ def list_tasks(
         stmt = stmt.where(Task.id.notin_(select(TaskMember.task_id).where(TaskMember.user_id == user.id)))
 
     total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
-    sort = params.sort if params.sort and params.sort != "-created_at" else "-updated_at"
-    stmt = apply_sort(stmt, Task, sort, allowed={"id", "created_at", "updated_at", "due_at", "priority", "status", "task_no"})
+    # 排序口径（需求 1）：默认「优先级 → 截止日期」；置顶恒在最前。
+    # 入参 `params.sort` 由路由层从 `?sort=` 透传；不是白名单字段时退回默认。
+    specs = _parse_sort_specs(params.sort) or _parse_sort_specs(DEFAULT_TASK_SORT)
+    for clause in _order_clauses(specs, user.id):
+        stmt = stmt.order_by(clause)
     rows = list(db.execute(stmt.offset(params.offset).limit(params.limit)).scalars().all())
 
     names = user_name_map(db, [r.owner_id for r in rows] + [r.created_by for r in rows])
@@ -2952,6 +3035,255 @@ def reset_template(db: Session, user: CurrentUser, code: str) -> dict[str, Any]:
     return get_template(db, code)
 
 
+# ====================================================================== 置顶（需求 1）
+def set_pin(db: Session, user: CurrentUser, task_id: int, *, pinned: bool) -> dict[str, Any]:
+    """置顶 / 取消置顶（**用户维度**）。
+
+    - `task.pinned_by` 记录"谁置顶的"，列表排序只把 `pinned_by == 当前用户` 的排最前，
+      因此 A 置顶不会影响 B 的列表；
+    - 同一条任务**只有一个置顶人**：B 置顶时改 `pinned_by = B`，A 的置顶随之失效
+      （单字段实现的取舍：需求是"置顶某条任务"，不是"每人各自置顶同一任务"）。
+    - 权限：能看见这条任务就能置顶（`can_view`），不需要额外的操作权限 ——
+      置顶只是个人视图偏好，不改任务数据、不发通知、不写处理记录。
+    """
+    row = get_task_or_404(db, task_id, user)
+    if pinned:
+        row.pinned_at = now_utc()
+        row.pinned_by = user.id
+    else:
+        # 取消置顶：只有置顶人本人（或管理员）能取消，避免把别人的置顶干掉
+        if row.pinned_by is not None and row.pinned_by != user.id and not user.is_admin:
+            raise forbidden("只有置顶人可以取消置顶")
+        row.pinned_at = None
+        row.pinned_by = None
+    db.flush()
+    return {"id": row.id, "task_no": row.task_no, "pinned": pinned, "pinned_at": as_iso(row.pinned_at)}
+
+
+# ====================================================================== 批量处理（需求 2）
+#: 允许批量的动作（与 flow.flow_<action> 一一对应）
+BATCH_ACTIONS: tuple[str, ...] = ("receive", "assign", "confirm", "reject")
+#: 单次批量上限：太多会让"逐单事务 + 逐单通知"耗时过长，且前端勾选超过一屏也没意义
+BATCH_MAX_ITEMS = 100
+
+#: **每个批量动作要求的前置状态**（需求 v2.2）。
+#: 批量操作的前提是"勾选的任务处于同一状态、且该状态能执行这个动作"——
+#: 混合状态里一定有一部分会失败，与其让用户提交后看一堆失败原因，不如**提交前就拦住**。
+#: 这里的值与 `flow.py` 里各动作的 `if row.status != X` 判定必须一致（有测试守）。
+BATCH_ACTION_FROM_STATUS: dict[str, str] = {
+    "receive": TASK_STATUS_PENDING_RECEIVE,  # 待接收 → 批量接收
+    "assign": TASK_STATUS_RECEIVED,  # 已接收 → 批量派发
+    "confirm": TASK_STATUS_RESOLVED,  # 待确认 → 批量确认
+    "reject": TASK_STATUS_RESOLVED,  # 待确认 → 批量打回
+}
+#: 状态的中文名（报错要用，别让用户看到 pending_receive）
+BATCH_STATUS_LABELS: dict[str, str] = {
+    TASK_STATUS_PENDING_RECEIVE: "待接收",
+    TASK_STATUS_RECEIVED: "已接收",
+    TASK_STATUS_ASSIGNED: "已派发",
+    TASK_STATUS_PROCESSING: "处理中",
+    TASK_STATUS_RESOLVED: "待确认",
+    TASK_STATUS_CLOSED: "已关闭",
+}
+
+
+def batch_capability(status: str | None) -> list[str]:
+    """某个任务状态下**允许**的批量动作（前端据此禁用按钮）。"""
+    if not status:
+        return []
+    return [a for a, need in BATCH_ACTION_FROM_STATUS.items() if need == status]
+
+
+def batch_precheck(db: Session, user: CurrentUser, *, task_ids: list[int]) -> dict[str, Any]:
+    """勾选任务的**批量可操作性预检**（需求 v2.2，前端据此启用/禁用按钮）。
+
+    返回：
+        {
+          "same_status": true,          # 勾选的任务是否同一状态
+          "status": "resolved",         # 同一状态时的状态值（不一致时为 null）
+          "status_label": "待确认",
+          "statuses": {"待确认": 3, "处理中": 1},   # 不一致时各状态的条数分布
+          "available_actions": ["confirm", "reject"],  # 同一状态时该状态允许的批量动作
+          "blocked_reason": "",         # 不可批量时的中文原因（直接可展示）
+          "total": 4
+        }
+    """
+    ids = [int(i) for i in (task_ids or []) if i]
+    if not ids:
+        return {
+            "same_status": False,
+            "status": None,
+            "status_label": "",
+            "statuses": {},
+            "available_actions": [],
+            "blocked_reason": "请先勾选任务",
+            "total": 0,
+        }
+    rows = db.execute(select(Task.id, Task.status).where(Task.id.in_(ids))).all()
+    found = {r[0]: r[1] for r in rows}
+    if len(found) != len(set(ids)):
+        return {
+            "same_status": False,
+            "status": None,
+            "status_label": "",
+            "statuses": {},
+            "available_actions": [],
+            "blocked_reason": "有任务已被删除或你无权查看，请刷新后重试",
+            "total": len(ids),
+        }
+    dist: dict[str, int] = {}
+    for st in found.values():
+        label = BATCH_STATUS_LABELS.get(st, st)
+        dist[label] = dist.get(label, 0) + 1
+    if len(dist) > 1:
+        return {
+            "same_status": False,
+            "status": None,
+            "status_label": "",
+            "statuses": dist,
+            "available_actions": [],
+            "blocked_reason": f"勾选的任务状态不一致（{'、'.join(f'{k} {v} 条' for k, v in dist.items())}），批量操作要求同一状态",
+            "total": len(ids),
+        }
+    only = next(iter(found.values()))
+    actions = batch_capability(only)
+    label = BATCH_STATUS_LABELS.get(only, only)
+    # 批量派发额外排除"已有实施步骤"的任务（需求 v2.4）：这类任务的实施人由步骤指派决定，
+    # 整单派发会与步骤指派冲突。若勾选里**全部**都有子任务，就不提供批量派发。
+    with_sub = 0
+    if "assign" in actions:
+        stats = _subtask_stats_map(db, list(ids))
+        with_sub = sum(1 for i in ids if int((stats.get(int(i)) or {}).get("total", 0) or 0) > 0)
+        if with_sub >= len(ids):
+            actions = [a for a in actions if a != "assign"]
+    return {
+        "same_status": True,
+        "status": only,
+        "status_label": label,
+        "statuses": dist,
+        "available_actions": actions,
+        "blocked_reason": "" if actions else f"「{label}」状态的任务没有可用的批量操作",
+        "has_subtasks": with_sub,
+        "total": len(ids),
+    }
+
+
+def batch_flow(
+    db: Session,
+    user: CurrentUser,
+    *,
+    action: str,
+    task_ids: list[int],
+    assignee_id: int | None = None,
+    reason: str | None = None,
+    comment: str | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """批量执行流程动作（接收 / 派发 / 确认 / 打回）。
+
+    **核心原则：逐单独立处理，单条失败不影响其它条。**
+
+    为什么不能整批一个事务：任务流程是"双闸门"设计（角色级操作权限 ∩ 任务级资格判定），
+    一批里必然混着"我没资格处理的单"（状态不对、不是接收人、处理人想确认自己的单）。
+    整批回滚会让用户一条都办不成，还得逐条试错才知道哪条不行。
+    因此这里对每条任务单独 try + 独立 savepoint，**逐单提交并回传结果**，
+    前端按"成功 N 条 / 失败 M 条 + 每条的失败原因"展示。
+
+    返回：
+        {
+          "action": "receive",
+          "total": 10, "success": 7, "failed": 3,
+          "succeeded": [{"id":1,"task_no":"TSK-...","status":"received"}],
+          "failed_items": [{"id":2,"task_no":"TSK-...","code":"INVALID_TRANSITION","message":"..."}]
+        }
+    """
+    from app.modules.task import flow as flow_service
+
+    if action not in BATCH_ACTIONS:
+        raise validation_error(f"不支持的批量动作：{action}（仅支持 {'/'.join(BATCH_ACTIONS)}）")
+    ids = [int(i) for i in (task_ids or []) if i]
+    # 去重但保序
+    seen: set[int] = set()
+    ids = [i for i in ids if not (i in seen or seen.add(i))]
+    if not ids:
+        raise validation_error("请至少选择一条任务")
+    if len(ids) > BATCH_MAX_ITEMS:
+        raise validation_error(f"单次最多批量 {BATCH_MAX_ITEMS} 条，请分批处理", {"max": BATCH_MAX_ITEMS})
+    if action == "assign" and not assignee_id:
+        raise validation_error("批量派发需要指定处理人")
+
+    # ---- 状态闸门（需求 v2.2）：勾选的任务必须**同一状态**，且该状态能执行本动作 ----
+    # 注意：**只对存在的任务做状态判定**；不存在的 id 交给下面的逐单处理报 NOT_FOUND，
+    # 否则一条脏 id 会让整批 422（用户在界面上勾的都是列表里的行，理论上不会出现，
+    # 但并发删除/跨页勾选可能造成，不该因此废掉整批）。
+    required = BATCH_ACTION_FROM_STATUS[action]
+    status_map = dict(db.execute(select(Task.id, Task.status).where(Task.id.in_(ids))).all())
+    existing = [i for i in ids if i in status_map]
+    statuses = {status_map[i] for i in existing}
+    if len(statuses) > 1:
+        detail = {}
+        for st in sorted(statuses):
+            detail[BATCH_STATUS_LABELS.get(st, st)] = [i for i in ids if status_map[i] == st]
+        raise validation_error(
+            f"勾选的任务状态不一致（{'、'.join(BATCH_STATUS_LABELS.get(s, s) for s in sorted(statuses))}），"
+            "批量操作要求勾选的任务处于同一状态，请只勾选同状态的任务",
+            {"statuses": detail, "action": action},
+        )
+    actual = statuses.pop() if statuses else None
+    if actual is not None and actual != required:
+        raise validation_error(
+            f"当前选中任务的状态是「{BATCH_STATUS_LABELS.get(actual, actual)}」，"
+            f"不能执行「{ACTION_LABELS.get(action, action)}」——"
+            f"该操作只适用于「{BATCH_STATUS_LABELS.get(required, required)}」状态的任务",
+            {"status": actual, "required": required, "action": action},
+        )
+
+    # 预取任务号，便于失败时也回传可读的单号
+    no_map = dict(db.execute(select(Task.id, Task.task_no).where(Task.id.in_(ids))).all())
+
+    succeeded: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for tid in ids:
+        task_no = no_map.get(tid)
+        try:
+            # 每条一个 savepoint：失败的改动随 savepoint 回滚，不影响已成功的以及后续的
+            with db.begin_nested():
+                if action == "receive":
+                    out = flow_service.flow_receive(db, user, tid, request=request)
+                elif action == "assign":
+                    # 有子任务的任务不允许整单派发（需求 v2.4），单条拒绝、不拖垮整批
+                    out = flow_service.flow_assign(db, user, tid, assignee_id=int(assignee_id or 0), request=request)
+                elif action == "confirm":
+                    out = flow_service.flow_confirm(db, user, tid, comment=comment, request=request)
+                else:  # reject
+                    out = flow_service.flow_reject(db, user, tid, reason=reason, request=request)
+            succeeded.append({"id": tid, "task_no": out.get("task_no", task_no), "status": out.get("status")})
+        except AppError as exc:
+            failed.append(
+                {
+                    "id": tid,
+                    "task_no": task_no,
+                    "code": exc.code,
+                    "message": exc.message,
+                    "detail": exc.detail,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 单条异常不能拖垮整批
+            logger.warning("批量 %s 处理任务 %s 失败：%s", action, tid, exc)
+            failed.append(
+                {"id": tid, "task_no": task_no, "code": "INTERNAL_ERROR", "message": f"处理失败：{exc.__class__.__name__}"}
+            )
+    db.flush()
+    return {
+        "action": action,
+        "total": len(ids),
+        "success": len(succeeded),
+        "failed": len(failed),
+        "succeeded": succeeded,
+        "failed_items": failed,
+    }
+
+
 __all__ = [
     "ACTION_LABELS",
     "LEGACY_TRANSITIONS",
@@ -2996,4 +3328,14 @@ __all__ = [
     "revoke_share",
     "save_version",
     "scope_clause",
+    "set_pin",
+    "batch_flow",
+    "batch_precheck",
+    "batch_capability",
+    "BATCH_ACTION_FROM_STATUS",
+    "BATCH_STATUS_LABELS",
+    "BATCH_ACTIONS",
+    "BATCH_MAX_ITEMS",
+    "TASK_SORT_FIELDS",
+    "DEFAULT_TASK_SORT",
 ]

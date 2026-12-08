@@ -25,6 +25,7 @@ from app.modules.task.schemas import (
     AiPolishIn,
     AiSummaryIn,
     AutosaveIn,
+    BatchFlowIn,
     FlowAssignIn,
     FlowCancelIn,
     FlowContentIn,
@@ -47,10 +48,12 @@ from app.modules.task.schemas import (
     ShareVerifyIn,
     StatusIn,
     SubtaskCreateIn,
+    SubtaskBatchAssignIn,
     SubtaskSplitIn,
     SubtaskUpdateIn,
     TaskCreateIn,
     TaskMetaIn,
+    TaskPinIn,
     TaskUpdateIn,
     TemplateCreateIn,
     TemplateUpdateIn,
@@ -88,7 +91,14 @@ def list_tasks(
     my_role: str | None = Query(default=None, description="receiver/assignee/creator/reporter"),
     page: int = 1,
     page_size: int = 20,
-    sort: str = "-updated_at",
+    sort: str = Query(
+        default="priority,due_at",
+        description=(
+            "排序：逗号分隔，`-` 前缀降序。可选 priority(优先级) / due_at(截止日期) / "
+            "updated_at(更新时间) / created_at(创建时间)；默认「优先级 → 截止日期」。"
+            "置顶任务恒排最前（按当前用户自己的置顶）"
+        ),
+    ),
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_page("task.list")),
 ):
@@ -130,6 +140,22 @@ def flow_meta(_: CurrentUser = Depends(require_page("task.list"))):
         ],
     }
 
+
+
+@router.get("/tasks/batch/precheck")
+def batch_precheck(
+    task_ids: str = Query(description="逗号分隔的任务 id（勾选的那些）"),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**批量操作预检**（需求 v2.2）：勾选的任务是否同一状态、该状态允许哪些批量动作。
+
+    批量操作要求「勾选的任务处于同一状态，且该状态能执行这个动作」：
+    待接收 → 批量接收；已接收 → 批量派发；待确认 → 批量确认/打回。
+    前端用本接口在勾选变化时启用/禁用按钮，避免用户提交后才发现整批都做不了。
+    """
+    ids = [int(x) for x in (task_ids or "").split(",") if x.strip().isdigit()]
+    return service.batch_precheck(db, current, task_ids=ids)
 
 @router.post("/tasks", status_code=201)
 async def create_task(
@@ -415,6 +441,56 @@ def edit_log_diff(task_id: int, log_id: int, db: Session = Depends(get_db), curr
     return service.log_diff(db, current, task_id, log_id)
 
 
+# ====================================================================== 置顶 / 批量（需求 v2.1）
+# 注意：这两个路由必须在 `/tasks/{task_id}` 系列之前声明吗？—— 不需要：
+# `/tasks/pin` 与 `/tasks/batch` 不带 `{task_id}`，而 `/tasks/{task_id}` 只匹配数字
+# （`task_id: int`），所以不存在"静态路径被动态路由抢占"的问题。
+# 但为了与既有惯例一致，仍放在流程动作区块之前。
+@router.post("/tasks/batch")
+def batch_flow(
+    payload: BatchFlowIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**批量处理**（需求 2）：批量接收 / 派发 / 确认 / 打回勾选的任务。
+
+    - 逐单独立处理：**单条失败不影响其它条**，响应回传成功/失败明细与失败原因；
+    - 每条仍然走完整的双闸门（角色操作权限 ∩ 任务级资格判定），
+      例如"处理人不能确认自己提交的单"在批量里同样生效 —— 该条会进 `failed_items`；
+    - 单次上限 100 条。
+    """
+    out = service.batch_flow(
+        db,
+        current,
+        action=payload.action,
+        task_ids=payload.task_ids,
+        assignee_id=payload.assignee_id,
+        reason=payload.reason,
+        comment=payload.comment,
+        request=request,
+    )
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/pin")
+def pin_task(
+    task_id: int,
+    payload: TaskPinIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """置顶 / 取消置顶（需求 1）。
+
+    **用户维度**：只影响自己的列表顺序，不改任务数据、不发通知。
+    置顶的任务在列表里恒排最前，置顶内部按「最近置顶优先」。
+    """
+    out = service.set_pin(db, current, task_id, pinned=payload.pinned)
+    db.commit()
+    return out
+
+
 # ====================================================================== 运维流程动作（docs/18 §6.3）
 # 每个动作固定：校验状态（非法 → 409 INVALID_TRANSITION, {from,to,allowed}）/ 权限（403）/
 # 写 task_progress / 写 task_activity / 发通知 / 写审计 —— 全部在 service.flow 里。
@@ -679,6 +755,30 @@ def list_subtasks(task_id: int, db: Session = Depends(get_db), current: CurrentU
     """实施步骤列表 + 完成度。"""
     service.get_task_or_404(db, task_id, current)
     return subtask_service.subtask_summary(db, task_id)
+
+
+@router.post("/tasks/{task_id}/subtasks/batch-assign")
+def batch_assign_subtasks(
+    task_id: int,
+    payload: SubtaskBatchAssignIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**批量指派实施步骤**（需求 v2.3）：把勾选的多个步骤一次性指派给同一批实施人。
+
+    - 逐条独立：单条失败不影响其它条，回传 `succeeded` / `failed_items`；
+    - 整批只发**一条**通知给每个实施人（避免一次指派 10 个步骤刷满消息中心）；
+    - 已取消的步骤跳过；权限与单条改派同口径（接收人/组长/管理员）。
+    """
+    out = subtask_service.batch_assign(
+        db,
+        current,
+        task_id,
+        subtask_ids=payload.subtask_ids,
+        assignee_ids=payload.assignee_ids,
+    )
+    db.commit()
+    return out
 
 
 @router.post("/tasks/{task_id}/subtasks", status_code=201)
