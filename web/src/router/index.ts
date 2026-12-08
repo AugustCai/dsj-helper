@@ -16,6 +16,19 @@ export interface MenuNode {
 export const menuTree: MenuNode[] = [
   { path: '/workbench', title: '工作台', icon: 'HomeFilled' },
   {
+    // docs/18 D7/D8/D11（§19）：菜单不区分运维/专项；报告中心从一级移入
+    path: '/task',
+    title: '工作任务',
+    icon: 'Document',
+    children: [
+      // 合并「我的任务 / 全部任务」为一个入口（docs/19 v1.3）：
+      // 默认只看与"我"有关的任务；组长/管理员可在页面内切换「全部任务」视角。
+      { path: '/task/list', title: '任务列表', perm: 'task:create' },
+      { path: '/task/templates', title: '任务模板', perm: 'task:edit' },
+      { path: '/report', title: '报告中心', perm: 'report:view:team' },
+    ],
+  },
+  {
     path: '/resource',
     title: '数据资源',
     icon: 'Coin',
@@ -32,19 +45,6 @@ export const menuTree: MenuNode[] = [
     children: [
       { path: '/alert/list', title: '预警列表', perm: 'alert:ack' },
       { path: '/alert/rules', title: '规则模板', perm: 'alert_rule:write' },
-    ],
-  },
-  {
-    // docs/18 D7/D8/D11（§19）：菜单不区分运维/专项；报告中心从一级移入
-    path: '/task',
-    title: '工作任务',
-    icon: 'Document',
-    children: [
-      // 合并「我的任务 / 全部任务」为一个入口（docs/19 v1.3）：
-      // 默认只看与"我"有关的任务；组长/管理员可在页面内切换「全部任务」视角。
-      { path: '/task/list', title: '任务列表', perm: 'task:create' },
-      { path: '/task/templates', title: '任务模板', perm: 'task:edit' },
-      { path: '/report', title: '报告中心', perm: 'report:view:team' },
     ],
   },
   {
