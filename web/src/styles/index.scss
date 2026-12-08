@@ -55,6 +55,12 @@ a { color: var(--dsj-primary); text-decoration: none; }
   &.tight { padding: 12px; }
 }
 .card + .card { margin-top: 16px; }
+/* ⚠️ 网格里的卡片**不能用** `.card + .card` 的纵向间距：
+   grid 同类兄弟会命中该规则 → 第 2 张卡被多推 16px，同排卡片顶边错位（工作台实拍踩过：
+   「最新预警」top=338 / 「我的待办任务」top=354，高度同为 352 但看着一高一低）。
+   网格的间距由 `.grid { gap }` 负责，这里必须清零。 */
+.grid > .card + .card,
+.grid > * > .card + .card { margin-top: 0; }
 .card-title { font-size: 14px; font-weight: 600; margin: 0 0 12px; line-height: 20px; }
 .card-head {
   display: flex; align-items: center; justify-content: space-between;

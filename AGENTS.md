@@ -255,7 +255,7 @@ dsj-helper/
 | # | 约定 | 做法 |
 |---|------|------|
 | **F1 术语必须自解释** | 界面上出现**字母/代码/缩写**（`A/B/C` 更新模式、`P1/P2/P3` 优先级、`auto/exact/estimate` 计数策略、`SELF/TEAM/ALL`、`NO_UPDATE` 等）时，**必须同时给出中文名称 + 一句话说明**，不得只显示代号 | 术语元数据统一放 `web/src/utils/constants.ts`（如 `UPDATE_MODES[].detail`、`SEVERITY_OPTIONS[].help`、`SEVERITY_HELP`、`COUNT_STRATEGIES[].help`）；下拉用 `.opt-row/.opt-help` 双列，表单项用 `.term-hint`；**新增任何代号枚举必须在这里同时补中文与说明** |
-| **F2 卡片必须对齐** | 同一排的卡片（KPI 卡、指标卡、统计卡）**内容行数不同也必须等高、文字基线对齐** | 复用 `.kpi-card` / `StatCard.vue` 的等高样式（已内置 `height:100% + space-between + 最小行高`）；容器加 `align-items: stretch`；**不要自己另写一套卡片** |
+| **F2 卡片必须对齐** | 同一排的卡片（KPI 卡、指标卡、统计卡）**内容行数不同也必须等高、文字基线对齐** | 复用 `.kpi-card` / `StatCard.vue` 的等高样式（已内置 `height:100% + space-between + 最小行高`）；容器加 `align-items: stretch`；**不要自己另写一套卡片**。<br>⚠️ **`.card + .card { margin-top:16px }` 会命中网格里的同类兄弟**——同在 `.grid` 里的第 2 张卡被多推 16px，表现为「高度一样但顶边错开」（工作台实拍：「最新预警」top=338 / 「我的待办任务」top=354）。已用 `.grid > .card + .card { margin-top: 0 }` 清零，**网格间距一律靠 `.grid{gap}`**，不要再在网格卡片上加外边距 |
 | **F3 新增页面/权限必须进权限体系** | **任何新增页面、菜单、按钮级功能，都必须同时定义权限点并接入角色权限矩阵**，否则"配不了权限" | ① 后端 `app/modules/user/permissions_def.py` 的 `PERMISSIONS` 加权限点（**必须带 `group`**）；② 加入 `ROLE_MATRIX` 对应角色；③ 路由 `meta.perm` / 菜单 `perm` 用同一 code；④ 前端**不得硬编码权限目录**——权限矩阵从 `GET /roles/permissions` 拉取（`groupPermissions()` 分组渲染）。⑤ `tests/test_permission_catalog.py` 会校验"每个权限点都有分组且接口能返回"，新增权限点漏了会红 |
 
 ### 4.1 后端 `app/core/`
