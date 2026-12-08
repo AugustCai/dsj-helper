@@ -77,6 +77,37 @@ def _invalid_transition(row: Task, action: str) -> AppError:
     )
 
 
+def _assert_no_subtasks_for_assign(db: Session, row: Task) -> None:
+    """有实施步骤时禁止整单派发（需求 v2.4）。
+
+    为什么：子任务指派才是"把活分给谁"的正式方式，主线再派一次形成**双重派发**——
+    两处都写 `task.assignee_id`（只有一个值），后操作的会覆盖前面的，
+    而列表「实施人」列读的就是它，结果是谁最后点的谁生效，语义混乱。
+
+    取的是**未取消**的步骤数（与 `subtask_stats` 的 `total` 同口径）：
+    步骤全被取消 = 视同没有步骤，允许整单派发作为兜底。
+    """
+    if (getattr(row, "task_type", None) or "ops") != "ops":
+        return  # 专项任务没有实施步骤，不受此限
+    try:
+        from app.modules.task import subtasks as subtask_service
+
+        stats = subtask_service.subtask_stats(subtask_service.list_subtasks(db, row.id))
+    except Exception as exc:  # noqa: BLE001 - 表未迁移等情况按"没有子任务"处理，不阻塞派发
+        logger.debug("subtask check failed, allow assign: %s", exc)
+        return
+    total = int(stats.get("total", 0) or 0)
+    if total > 0:
+        raise validation_error(
+            f"该任务已有 {total} 个实施步骤，请在「实施步骤」里指派给对应的人，不要整单派发",
+            {
+                "reason": "HAS_SUBTASKS",
+                "subtask_total": total,
+                "hint": "有实施步骤时，实施人由步骤指派决定；如需整单派发请先删除所有步骤",
+            },
+        )
+
+
 def _is_team_leader(db: Session, user: CurrentUser, row: Task) -> bool:
     """组内处理人（TEAM 数据范围且属于同组）——用于「组长可代处理/代确认」判定。
 
@@ -354,13 +385,21 @@ def flow_assign(
     file_ids: list[int] | None = None,
     request: Any | None = None,
 ) -> dict[str, Any]:
-    """派发（`received → assigned`）：接收人/组长/管理员选定处理人。"""
+    """派发（`received → assigned`）：接收人/组长/管理员选定处理人。
+
+    ⚠️ **有实施步骤时不允许整单派发（需求 v2.4）**：步骤的指派才是分配实施人的方式，
+    再允许主线派发就变成"双重派发"——两处都能设定处理人，互相覆盖，
+    且 `task.assignee_id` 只有一个值，会被最后一次操作冲掉。
+    这种情况引导用户去步骤面板指派（每个步骤可以给不同的人）。
+    """
     row = get_task_or_404(db, task_id, user)
     _assert_flow_task(row)
     if row.status != TASK_STATUS_RECEIVED:
         raise _invalid_transition(row, ACT_ASSIGN)
     if not _may_confirm(db, user, row):  # 派发权 = 接收人本人 / 组长 / 管理员
         raise forbidden("仅接收人、组长或管理员可派发任务")
+    # 有子任务 → 拒绝整单派发，提示去实施步骤里指派
+    _assert_no_subtasks_for_assign(db, row)
     if not assignee_id:
         raise validation_error("请选择处理人")
     _ensure_user(db, int(assignee_id))
