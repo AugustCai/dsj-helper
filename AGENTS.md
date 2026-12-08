@@ -114,7 +114,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 590 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 592 passed / 1 skipped（新增 `test_auth_captcha.py` 12 例：验证码原因区分/一次性消费/过期/填错/锁定不消费/门禁与解锁）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 
@@ -390,6 +390,7 @@ dsj-helper/
     - **建单附件（v1.8）**：建单表单的「问题截图」已改为「**问题描述附件**」——不限图片（截图/日志/明细都可），**上限 10 个**（`MAX_TASK_ATTACHMENTS`，与详情页附件同口径）；处理记录里的截图仍是 5 张（`_assert_files_attachable(limit=...)` 按场景区分）。**详情接口的附件必须返回 `is_image`**，前端靠它决定「在线预览」还是「下载」。
     - **下载文件名优先级（v1.10）**：`downloadFile()` 解析 `Content-Disposition` 必须 **`filename*=` 优先、`filename=` 兜底**（与浏览器一致）。历史正则 `/filename\*?=/` 里的 `\*?` 可省，会先命中 ASCII 兜底名 → 下载到 `__.txt`、与界面显示的中文名对不上。**且界面已知文件名时要直接用它**（`filename || filenameFrom(...)`）——用户要求"不要改变附件下载时的文件名称"，显示什么就下载成什么。
     - **下载响应头必须支持中文名（v1.9 踩坑）**：`Content-Disposition` 只能是 latin-1，直接写 `filename="测试.txt"` 会让 Starlette 抛 `UnicodeEncodeError` → **500**，表现为"下载附件报错"，**文件名带中文就必挂**。必须用 `file/router._content_disposition()`（RFC 6266/5987：`filename=` ASCII 兜底 + `filename*=UTF-8''<urlencoded>`）。`tests/test_file_download.py` 守回归。
+    - **附件目录属主（v1.11 生产踩坑）**：容器以 **uid 10001 非 root** 运行（`Dockerfile.api`），附件目录是**宿主卷** `./data/files:/app/data/files`。install 若以 root 执行，目录属 root:root → 容器内写入被拒 → **上传附件 500**。`install.sh` / `upgrade.sh` 必须 `chown -R 10001:10001 data/files logs`；`LocalFileStore` 的 `put/put_stream` 把 `PermissionError` 转成 `STORAGE_PERMISSION_DENIED`（带修复命令），**不要裸抛 OSError**——裸抛只会在日志里留一行 traceback，现场看不出是权限问题。
     - **上传后缩略图不能直连（v1.8 踩坑）**：建单页曾经用 `<el-image :src="/api/v1/files/N">` 显示刚上传的截图 → 该接口要 Bearer token、`<img>` 不带 → **401**，用户看到的就是「上传图片失败」（其实已经上传成功）。一律用 `AuthImage`（blob 预览）与 `downloadFile()`（下载）。
     - **详情基本信息字段（v1.5）**：提出人 / 提出时间 / **责任人**（=接收人，负责最终确认）/ **接收时间** / **实施人**（=被派发的 `assignee_id`，未派发显示「未派发」）/ **实际完成时间**（已闭环取 `confirmed_at`；待确认显示 `submitted_at` 并标「待确认」）/ 截止日期 / 打回次数 / 来源 / 关联资源 / 关联预警。**不展示联系方式**（`reporter_contact`）。
 

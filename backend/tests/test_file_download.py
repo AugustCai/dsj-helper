@@ -82,3 +82,53 @@ def test_download_without_param_on_document_forces_attachment(b3):
     resp = b3.client().get(f"{BASE}/files/{fid}", headers=b3.headers("alice"))
     assert resp.status_code == 200
     assert "attachment" in _disposition(resp)
+
+
+# ====================================================================== 存储写入失败（v1.11）
+def test_local_store_permission_denied_is_readable(tmp_path):
+    """附件目录不可写时，必须返回**可读的错误码**，而不是裸 500 traceback。
+
+    生产环境以 uid 10001 非 root 跑容器、附件目录是宿主卷；
+    宿主目录属 root:root 时写入被拒，现场只看到"上传附件 500"。
+    """
+    import os
+
+    from app.core.errors import AppError
+    from app.core.storage import LocalFileStore
+
+    d = tmp_path / "files"
+    d.mkdir()
+    store = LocalFileStore(str(d))
+    os.chmod(d, 0o500)  # r-x：不可写
+    try:
+        import pytest
+
+        with pytest.raises(AppError) as ei:
+            store.put(b"x", "a.txt", "text/plain")
+        assert ei.value.code == "STORAGE_PERMISSION_DENIED"
+        assert "10001" in ei.value.message  # 提示里给出修复命令
+    finally:
+        os.chmod(d, 0o700)
+
+
+def test_local_store_put_stream_permission_denied_is_readable(tmp_path):
+    import io
+    import os
+
+    import pytest
+
+    from app.core.errors import AppError
+    from app.core.storage import LocalFileStore
+
+    d = tmp_path / "files2"
+    d.mkdir()
+    store = LocalFileStore(str(d))
+    os.chmod(d, 0o500)
+    try:
+        with pytest.raises(AppError) as ei:
+            store.put_stream(io.BytesIO(b"x"), "a.txt", "text/plain")
+        assert ei.value.code == "STORAGE_PERMISSION_DENIED"
+    finally:
+        os.chmod(d, 0o700)
+        # 临时文件不能残留
+        assert [p.name for p in d.iterdir() if p.name.endswith(".part")] == []

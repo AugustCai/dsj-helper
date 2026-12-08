@@ -134,6 +134,31 @@ def _hash_and_copy(src: BinaryIO, dst: BinaryIO, *, max_bytes: int | None = None
     return total, digest.hexdigest()
 
 
+def _write_or_fail(path: Any, data: bytes) -> None:
+    """写文件；权限/磁盘问题转成**可读的 500 提示**，不要裸抛 OSError。
+
+    生产环境附件目录是宿主卷（`./data/files:/app/data/files`），容器内以 uid 10001 非 root 运行。
+    若宿主目录属 root:root，写入会抛 `PermissionError` → 直接被全局 handler 当成未知 500，
+    日志里只有一行 traceback，现场很难判断是权限问题。
+    """
+    try:
+        path.write_bytes(data)
+    except PermissionError as exc:
+        raise AppError(
+            "STORAGE_PERMISSION_DENIED",
+            "附件目录不可写（容器内用户 uid 10001 无权限）。请在部署目录执行：chown -R 10001:10001 data/files logs",
+            500,
+            {"path": str(path)},
+        ) from exc
+    except OSError as exc:
+        raise AppError(
+            "STORAGE_WRITE_FAILED",
+            f"附件写入失败：{exc.strerror or exc}",
+            500,
+            {"path": str(path)},
+        ) from exc
+
+
 class LocalFileStore:
     """开发/测试实现：存本地目录，行为与对象存储一致。"""
 
@@ -151,7 +176,7 @@ class LocalFileStore:
     def put(self, data: bytes, filename: str, mime: str | None = None) -> StoredFile:
         key = _object_key(filename)
         path = self._path(key)
-        path.write_bytes(data)
+        _write_or_fail(path, data)
         return StoredFile(
             key=key,
             size=len(data),
@@ -176,6 +201,21 @@ class LocalFileStore:
             if size is not None and total != size:
                 raise AppError("UPLOAD_INCOMPLETE", f"文件大小不一致（声明 {size}，实际 {total}）", 400)
             os.replace(tmp, path)
+        except PermissionError as exc:
+            tmp.unlink(missing_ok=True)
+            raise AppError(
+                "STORAGE_PERMISSION_DENIED",
+                "附件目录不可写（容器内用户 uid 10001 无权限）。请在部署目录执行：chown -R 10001:10001 data/files logs",
+                500,
+                {"path": str(path)},
+            ) from exc
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            if isinstance(exc, FileNotFoundError):
+                raise
+            raise AppError(
+                "STORAGE_WRITE_FAILED", f"附件写入失败：{exc.strerror or exc}", 500, {"path": str(path)}
+            ) from exc
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
