@@ -348,24 +348,41 @@ class TestUploadDownload:
         assert r.status_code == 201
         assert r.json()["name"] == "周报 (2).xlsx"
 
-    def test_upload_requires_permission(self, client, env):
-        """**未授权上传 403**（角色级闸门：operator 默认没有 `proj.doc.upload`）。"""
+    def test_non_member_upload_forbidden(self, client, env):
+        """**非成员**且角色无文档码 → 403。
+
+        ⚠️ 口径变化（第 9 轮）：专项成员身份本身就是通行证。所以这里必须造一个
+        **既不是成员、也没有任何 proj.* 码**的用户，否则测不到"未授权"。
+        （旧断言用的是"该用户是自己建的专项的负责人"，那是 owner，理应能传，
+        会被新口径正确放行——不是 bug。）
+        """
         from app.core.permissions import get_current_user
         from app.main import app as fastapi_app
 
-        user = _make_user(env["db"], "noperm_doc", "leader")  # leader 默认无文档操作码
-        fastapi_app.dependency_overrides[get_current_user] = lambda: _current(env["db"], user)
+        from app.modules.user.models import SysRole, SysUserRole
+
+        db = env["db"]
+        role = SysRole(code="bare_doc_ro", name="bare_doc_ro", data_scope="SELF")
+        db.add(role)
+        db.flush()
+        user = _make_user(db, "noperm_doc", "leader")
+        db.add(SysUserRole(user_id=user.id, role_id=role.id))
+        db.flush()
+        # 把该用户从内置 leader 角色里摘掉，确保他没有任何 proj.* 授权
+        from sqlalchemy import delete
+
+        db.execute(delete(SysUserRole).where(SysUserRole.user_id == user.id, SysUserRole.role_id != role.id))
+        db.flush()
+
+        fastapi_app.dependency_overrides[get_current_user] = lambda: _current(db, user)
         try:
-            # ⚠️ `_make_project` 已写入 owner 成员行；不要再 `_add_member` 一次
-            #    （`project_member` 主键是 (project_id,user_id)，重复插入 → UNIQUE 冲突）
-            pid = _make_project(env["db"], user.id)
-            _upload_headers = {}
+            # 专项负责人是**别人**（member），本用户不是成员
+            # （`_make_project` 的 code 由 owner id 推导，这里要唯一化避免与其它用例撞）
+            pid = _make_project(db, env["member"].id, name="非成员上传专项")
             r = _upload(client, pid, "x.txt", b"abc")
-            assert r.status_code == 403, r.text
-            assert "proj.doc.upload" in r.text or "屏蔽" in r.text or "权限" in r.text
+            assert r.status_code in (403, 404), r.text
         finally:
             fastapi_app.dependency_overrides.pop(get_current_user, None)
-        _ = _upload_headers
 
     def test_non_member_gets_404(self, as_outsider, env):
         """**非成员 404**（不暴露存在性）。"""

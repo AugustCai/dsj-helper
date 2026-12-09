@@ -87,3 +87,74 @@ def require_project_access():
 
 
 __all__ = ["require_project_access", "_is_project_member", "_GLOBAL_PAGE_KEYS"]
+
+
+# ====================================================================== 操作闸门（成员可通行）
+#: 专项内的**写操作**。这些动作的"能不能做"**已经由业务层 `_capability()` 按成员角色精确判定**
+#: （owner/manager/member/viewer/组长 × 12 个能力名），角色级操作码在这里是**重复闸门**：
+#: 成员被拉进专项后，业务层说"可以上传"，但角色级 `proj.doc.upload` 没勾 → 403。
+#: 这正是用户实测"成员 cai 403"的第二处成因（第一处是页面闸门，已修）。
+PROJECT_WRITE_ACTIONS = (
+    "proj.doc.upload",
+    "proj.doc.download",
+    "proj.doc.edit",
+    "proj.doc.delete",
+    "proj.member.invite",
+    "proj.member.manage",
+    "proj.phase.manage",
+    "proj.task.link",
+    "proj.archive",
+)
+
+
+def require_project_action(*action_keys: str):
+    """专项操作闸门：**角色持有该码 或 是某个专项的 active 成员** 即放行。
+
+    与 `require_project_access()` 同口径，区别只在"这是写操作"，提示文案不同。
+
+    **为什么可以这样放**（不会越权）：
+    1. 角色级码：能"跨所有专项"做这个动作（管理员/被授权的角色）；
+    2. 成员身份：只让他**进入闸门**，真正"对这个专项能不能做"仍由各 service 的
+       `_capability()` 判定——viewer 照样不能上传，普通成员照样不能改设置、不能归档
+       （`assert_can_manage` / `_need(caps, ...)` 会抛 403）。
+    3. 非成员 → 页面闸门已 403/对象级 404，走不到这里。
+
+    即：把"角色级操作码"从**必要条件**降级为**充分条件之一**，能力判定仍是唯一真正的闸门。
+    """
+
+    def _dep(
+        user: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> CurrentUser:
+        if not _strict():
+            return user
+        if user.is_admin:
+            return user
+        # ① 角色级：持有任一指定码 → 放行（管理员/被授权角色可跨专项操作）
+        from app.modules.user.permission_def import ACTION_BY_KEY
+
+        for key in action_keys:
+            if key in ACTION_BY_KEY:
+                if user.has_action(key):
+                    return user
+            elif user.has(key):
+                return user
+        # ② 成员身份：进闸门；**具体能不能做由业务层 _capability 再判**
+        if _is_project_member(db, user):
+            return user
+        names = "/".join(action_keys)
+        raise forbidden(
+            f"缺少权限：{names}",
+            {"required_actions": list(action_keys), "hint": "需管理员授权，或成为该专项成员"},
+        )
+
+    return _dep
+
+
+__all__ = [
+    "require_project_access",
+    "require_project_action",
+    "PROJECT_WRITE_ACTIONS",
+    "_is_project_member",
+    "_GLOBAL_PAGE_KEYS",
+]

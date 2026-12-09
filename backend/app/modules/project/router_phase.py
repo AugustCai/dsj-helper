@@ -8,7 +8,7 @@
   但同层的 `/projects/phases/x` 这类路径必须让静态段先匹配）。
 
 鉴权（双闸门）：
-- 路由层 `require_project_access()` / `require_action("proj.phase.manage")` / `require_action("proj.task.link")`；
+- 路由层 `require_project_access()` / `require_project_action("proj.phase.manage")` / `require_project_action("proj.task.link")`；
 - 人级资格（负责人 / 专项管理员 / 管理员）在 `phase_service.assert_can_manage` 里二次判定。
 """
 from __future__ import annotations
@@ -20,8 +20,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, require_action
-from app.modules.project.access import require_project_access
+from app.core.permissions import CurrentUser
+from app.modules.project.access import require_project_access, require_project_action
 from app.db.session import get_db
 from app.modules.project import phase_service
 
@@ -88,7 +88,7 @@ def create_phase(
     project_id: int,
     data: PhaseCreateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     ph = phase_service.create_phase(db, project_id, data.model_dump(exclude_unset=True), user)
     db.commit()
@@ -100,7 +100,7 @@ def create_phase(
 def start_phase(
     phase_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     ph = phase_service.start_phase(db, phase_id, user)
     db.commit()
@@ -112,7 +112,7 @@ def achieve_phase(
     phase_id: int,
     data: PhaseAchieveIn | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     result = phase_service.achieve_phase(db, phase_id, (data or PhaseAchieveIn()).model_dump(exclude_unset=True), user)
     db.commit()
@@ -124,7 +124,7 @@ def close_phase(
     phase_id: int,
     data: PhaseCloseIn | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     result = phase_service.close_phase(db, phase_id, (data or PhaseCloseIn()).model_dump(exclude_unset=True), user)
     db.commit()
@@ -136,7 +136,7 @@ def next_phase(
     phase_id: int,
     data: PhaseNextIn | None = None,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     ph = phase_service.next_phase(db, phase_id, (data or PhaseNextIn()).model_dump(exclude_unset=True), user)
     db.commit()
@@ -148,7 +148,7 @@ def add_phase_tasks(
     phase_id: int,
     data: PhaseTasksIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     result = phase_service.add_phase_tasks(db, phase_id, data.task_ids, user)
     db.commit()
@@ -160,7 +160,7 @@ def remove_phase_task(
     phase_id: int,
     task_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     result = phase_service.remove_phase_task(db, phase_id, task_id, user)
     db.commit()
@@ -182,7 +182,7 @@ def update_phase(
     phase_id: int,
     data: PhaseUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.phase.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.phase.manage")),
 ) -> dict[str, Any]:
     ph = phase_service.update_phase(db, phase_id, data.model_dump(exclude_unset=True), user)
     db.commit()
@@ -236,7 +236,7 @@ def link_project_tasks(
     project_id: int,
     data: TaskLinkIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.task.link")),
+    user: CurrentUser = Depends(require_project_action("proj.task.link")),
 ) -> dict[str, Any]:
     result = phase_service.link_project_tasks(db, project_id, data.task_ids, user)
     db.commit()

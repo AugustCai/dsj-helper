@@ -746,3 +746,92 @@ class TestMemberAccess:
         db.flush()
         _login_as(client, db, pending)
         assert client.get(f"/api/v1/projects/{p.id}").status_code == 403
+
+
+class TestMemberCanUpload:
+    """用户实测第二轮：成员 cai 仍然 403 无访问权限。
+
+    第二处成因：文档上传等**写操作**挂在角色级 `require_action("proj.doc.upload")`，
+    成员的角色没有这个码 → 403。改为 `require_project_action()`：
+    **角色持有码 或 是 active 成员** 即进闸门，真正能不能做由 `_capability()` 判。
+    """
+
+    def _bare_user(self, db, username: str, data_scope: str = "SELF"):
+        from app.core.security import hash_password
+        from app.modules.user.models import SysRole, SysUser, SysUserRole
+
+        role = SysRole(code=f"bare_{username}", name=username, data_scope=data_scope)
+        db.add(role)
+        db.flush()
+        user = SysUser(username=username, display_name=username,
+                       password_hash=hash_password("Dev@12345"), status=1)
+        db.add(user)
+        db.flush()
+        db.add(SysUserRole(user_id=user.id, role_id=role.id))
+        db.flush()
+        return user
+
+    def _mk(self, db, owner, name):
+        p = Project(code=f"MU-{name}-{owner.id}", name=name, owner_id=owner.id,
+                    status="active", created_by=owner.id)
+        db.add(p)
+        db.flush()
+        db.add(ProjectMember(project_id=p.id, user_id=owner.id, role="owner", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+        return p
+
+    def test_member_can_upload_document(self, env, client):
+        """**核心场景**：成员（角色无任何 proj.* 码）能上传文档。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"], "成员上传专项")
+        cai = self._bare_user(db, "mu_cai")
+        db.add(ProjectMember(project_id=p.id, user_id=cai.id, role="member", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+
+        _login_as(client, db, cai)
+        r = client.post(f"/api/v1/projects/{p.id}/documents",
+                        files={"file": ("cai上传.md", b"# hi\n", "text/markdown")})
+        assert r.status_code == 201, f"成员上传应成功：{r.status_code} {r.text[:200]}"
+
+    def test_member_can_read_and_download(self, env, client):
+        """成员能列目录、看内容、下载（读路径也不能因角色码被拒）。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"], "成员读专项")
+        cai = self._bare_user(db, "mu_cai2")
+        db.add(ProjectMember(project_id=p.id, user_id=cai.id, role="member", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+        # 负责人先传一个
+        _login_as(client, db, env["owner"])
+        up = client.post(f"/api/v1/projects/{p.id}/documents",
+                         files={"file": ("base.sql", b"select 1;\n", "text/plain")})
+        assert up.status_code == 201, up.text
+        did = up.json()["id"]
+
+        _login_as(client, db, cai)
+        assert client.get(f"/api/v1/projects/{p.id}/documents").status_code == 200
+        assert client.get(f"/api/v1/projects/{p.id}/folders/tree").status_code == 200
+        assert client.get(f"/api/v1/documents/{did}/content").status_code == 200
+        assert client.get(f"/api/v1/documents/{did}/download").status_code == 200
+
+    def test_viewer_still_cannot_upload(self, env, client):
+        """放行闸门后，**能力判定仍是硬闸门**：只读成员(viewer)上传必须 403。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"], "只读成员专项")
+        viewer = self._bare_user(db, "mu_viewer")
+        db.add(ProjectMember(project_id=p.id, user_id=viewer.id, role="viewer", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+
+        _login_as(client, db, viewer)
+        r = client.post(f"/api/v1/projects/{p.id}/documents",
+                        files={"file": ("x.md", b"x\n", "text/markdown")})
+        assert r.status_code == 403, f"viewer 不应能上传：{r.status_code} {r.text[:150]}"
+
+    def test_non_member_still_403(self, env, client):
+        """非成员上传仍 403/404（不能因为成员放行就让所有人能传）。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"], "非成员专项")
+        outsider = self._bare_user(db, "mu_out")
+        _login_as(client, db, outsider)
+        r = client.post(f"/api/v1/projects/{p.id}/documents",
+                        files={"file": ("y.md", b"y\n", "text/markdown")})
+        assert r.status_code in (403, 404), f"非成员不应能上传：{r.status_code}"

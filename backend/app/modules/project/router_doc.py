@@ -20,8 +20,8 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError, not_found
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, require_action
-from app.modules.project.access import require_project_access
+from app.core.permissions import CurrentUser
+from app.modules.project.access import require_project_access, require_project_action
 from app.core.storage import STREAM_CHUNK_BYTES
 from app.db.session import get_db
 from app.modules.project import document_service as svc
@@ -69,7 +69,7 @@ def create_folder(
     project_id: int,
     payload: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_UPLOAD)),
+    current: CurrentUser = Depends(require_project_action(ACT_UPLOAD)),
 ) -> dict[str, Any]:
     out = svc.create_folder(
         db,
@@ -129,7 +129,7 @@ async def upload_document(
     on_conflict: str = Form(default="rename"),
     description: str | None = Form(default=None),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_UPLOAD)),
+    current: CurrentUser = Depends(require_project_action(ACT_UPLOAD)),
 ) -> dict[str, Any]:
     """上传文档（**流式**：直接传 `UploadFile.file` 给 `store.put_stream`，禁止 `await file.read()`）。
 
@@ -173,7 +173,7 @@ def _content_length(request: Request) -> int | None:
 def list_trash(
     project_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DELETE)),
+    current: CurrentUser = Depends(require_project_action(ACT_DELETE)),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
 ) -> Any:
@@ -188,7 +188,7 @@ def update_folder(
     folder_id: int,
     payload: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     out = svc.update_folder(
         db,
@@ -208,7 +208,7 @@ def update_folder(
 def delete_folder(
     folder_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DELETE)),
+    current: CurrentUser = Depends(require_project_action(ACT_DELETE)),
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
     out = svc.delete_folder(db, folder_id, current, force=force)
@@ -231,7 +231,7 @@ def set_folder_rule(
     folder_id: int,
     payload: dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     rule = payload.get("rule") if isinstance(payload.get("rule"), dict) else payload
     out = svc.set_folder_rule(db, folder_id, current, rule or None)
@@ -254,7 +254,7 @@ def update_document(
     doc_id: int,
     payload: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     out = svc.update_document(
         db,
@@ -276,7 +276,7 @@ def move_document(
     doc_id: int,
     payload: dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     out = svc.update_document(db, doc_id, current, folder_id=payload.get("folder_id"), move=True, set_description=False)
     db.commit()
@@ -289,7 +289,7 @@ async def replace_document(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_UPLOAD)),
+    current: CurrentUser = Depends(require_project_action(ACT_UPLOAD)),
 ) -> dict[str, Any]:
     """重传为新版本（流式）。"""
     declared = _content_length(request)
@@ -306,7 +306,7 @@ async def replace_document(
 def trash_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DELETE)),
+    current: CurrentUser = Depends(require_project_action(ACT_DELETE)),
 ) -> dict[str, Any]:
     out = svc.trash_document(db, doc_id, current)
     db.commit()
@@ -317,7 +317,7 @@ def trash_document(
 def purge_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DELETE)),
+    current: CurrentUser = Depends(require_project_action(ACT_DELETE)),
     confirm_name: str | None = Query(default=None, description="必须与文件名完全一致"),
 ) -> dict[str, Any]:
     out = svc.purge_document(db, doc_id, current, confirm_name=confirm_name)
@@ -329,7 +329,7 @@ def purge_document(
 def restore_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DELETE)),
+    current: CurrentUser = Depends(require_project_action(ACT_DELETE)),
 ) -> dict[str, Any]:
     out = svc.restore_document(db, doc_id, current)
     db.commit()
@@ -343,7 +343,7 @@ def restore_document(
 def download_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DOWNLOAD)),
+    current: CurrentUser = Depends(require_project_action(ACT_DOWNLOAD)),
 ) -> StreamingResponse:
     """流式下载。`Content-Disposition` 用 RFC 5987 双写（**中文名必须**，否则编码响应头报 500）。"""
     fp, doc, mime = svc.open_document_stream(db, doc_id, current, count_download=True)
@@ -361,7 +361,7 @@ def download_document(
 def raw_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_DOWNLOAD)),
+    current: CurrentUser = Depends(require_project_action(ACT_DOWNLOAD)),
 ) -> StreamingResponse:
     """内联字节（预览用）：`Content-Disposition: inline` + `X-Content-Type-Options: nosniff`
     + `Content-Security-Policy: sandbox`（docs/20 §5.7 / 任务要求 8）。"""
@@ -415,7 +415,7 @@ def render_html(
 def get_text_content(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     return svc.get_text(db, doc_id, current)
 
@@ -425,7 +425,7 @@ def save_text_content(
     doc_id: int,
     payload: dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     if not isinstance(payload.get("text"), str):
         from app.core.errors import validation_error
@@ -480,7 +480,7 @@ def restore_version(
     version: int,
     payload: dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     out = svc.restore_version(db, doc_id, version, current, base_version=payload.get("base_version"))
     db.commit()
@@ -505,7 +505,7 @@ def acquire_lock(
     doc_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     ua = (request.headers.get("user-agent") or "")[:128] or None
     out = svc.acquire_lock(db, doc_id, current, client_info=ua)
@@ -528,7 +528,7 @@ def heartbeat_lock(
     doc_id: int,
     payload: dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     out = svc.heartbeat_lock(
         db,
@@ -546,7 +546,7 @@ def heartbeat_lock_alias(
     doc_id: int,
     payload: dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
 ) -> dict[str, Any]:
     """`POST .../lock/heartbeat` 与 `PATCH .../lock` 等价（docs/20 §3.7 提到 heartbeat 路径）。"""
     return heartbeat_lock(doc_id, payload, db, current)
@@ -556,7 +556,7 @@ def heartbeat_lock_alias(
 def release_lock(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_action(ACT_EDIT)),
+    current: CurrentUser = Depends(require_project_action(ACT_EDIT)),
     lock_token: str | None = Query(default=None),
     force: bool = Query(default=False),
 ) -> dict[str, Any]:

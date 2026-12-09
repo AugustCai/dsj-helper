@@ -608,7 +608,8 @@ class TestProjectCenterCatalog:
         assert member_router.exists(), "router_member.py 缺失"
         text = member_router.read_text(encoding="utf-8")
         assert "require_project_access()" in text, "成员接口缺少专项访问闸门"
-        assert 'require_action("proj.member.manage"' in text
+        # 写操作闸门要"成员可通行"（第 9 轮）：角色码 OR 成员身份，具体能力由 _capability 判。
+        assert "require_project_action(" in text, "成员写接口缺少成员可通行的操作闸门"
         # 闸门模块本身要存在且语义正确（页面码 OR 成员身份）
         gate = MODULES / "project" / "access.py"
         assert gate.exists(), "access.py（专项访问闸门）缺失"

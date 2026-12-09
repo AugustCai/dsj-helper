@@ -5,7 +5,7 @@
 期与里程碑在 `router_phase.py`。
 
 权限设计（docs/20 §4.1 / §4.3 双闸门）：
-- 路由层 `require_project_access()` / `require_action("proj.member.manage")`
+- 路由层 `require_project_access()` / `require_project_action("proj.member.manage")`
   只管"这个**角色**能不能做"；
 - "这个**人**能不能对**这个专项**做"由 `service._capability()` 在业务层判定（403）。
   **授了 proj.member.invite 的普通成员也只能邀请（进 pending）**，不能直接把人变 active。
@@ -25,8 +25,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
-from app.core.permissions import CurrentUser, require_action
-from app.modules.project.access import require_project_access
+from app.core.permissions import CurrentUser
+from app.modules.project.access import require_project_access, require_project_action
 from app.db.session import get_db
 from app.modules.project import service
 from app.modules.project.schemas import MemberAddIn, MemberUpdateIn
@@ -101,7 +101,7 @@ def add_members(
     project_id: int,
     data: MemberAddIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.member.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.member.manage")),
 ) -> dict[str, Any]:
     """拉人（docs/20 §4.4）。
 
@@ -119,7 +119,7 @@ def confirm_member(
     project_id: int,
     user_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.member.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.member.manage")),
 ) -> dict[str, Any]:
     """一键确认待加入成员（`pending → active`）。幂等：已是 active 直接成功。"""
     service.confirm_member(db, project_id, user_id, user)
@@ -133,7 +133,7 @@ def update_member(
     user_id: int,
     data: MemberUpdateIn,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.member.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.member.manage")),
 ) -> dict[str, Any]:
     """改角色 / 确认（`status='active'`）/ 拒绝（`status='left'`）。负责人行不可改（409）。"""
     payload = data.model_dump(exclude_unset=True)
@@ -154,7 +154,7 @@ def remove_member(
     project_id: int,
     user_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_action("proj.member.manage")),
+    user: CurrentUser = Depends(require_project_action("proj.member.manage")),
 ) -> dict[str, Any]:
     """软移出：`status='left'` + `left_at`，**不删行**；对方已上传的文档保留（属专项资产）。"""
     service.remove_member(db, project_id, user_id, user)
