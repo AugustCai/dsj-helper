@@ -421,9 +421,33 @@ class TestLegacyGrantEndpointsUseCascade:
     """
 
     def _admin_headers(self, client, seeded):
-        from app.modules.user import service as user_service
+        """造一个**已知密码**的管理员再登录。
 
-        token = user_service.login(seeded, "admin", "Dev@12345")["access_token"]
+        ⚠️ 不能直接登录 seed 出来的 admin：`seed_admin()` 的初始密码取自
+        `settings.INIT_ADMIN_PASSWORD`，**未配置时是随机生成的**（只出现一次在返回值/日志里），
+        写死 `Dev@12345` 的用例必然 401「用户名或密码错误」。
+        这里显式建一个 is_admin 用户，`seed_admin()` 之后就不会再重复创建。
+        """
+        from app.core.security import hash_password
+        from app.modules.user import service as user_service
+        from app.modules.user.models import SysUser, SysUserRole
+
+        from app.db.seed import _ensure_admin_role
+
+        user = seeded.execute(select(SysUser).where(SysUser.username == "admin_test")).scalars().first()
+        if user is None:
+            user = SysUser(
+                username="admin_test",
+                display_name="测试管理员",
+                password_hash=hash_password("Dev@12345"),
+                is_admin=True,
+                status=1,
+                must_change_password=False,
+            )
+            seeded.add(user)
+            seeded.flush()
+            _ensure_admin_role(seeded, user)
+        token = user_service.login(seeded, "admin_test", "Dev@12345")["access_token"]
         return {"Authorization": f"Bearer {token}"}
 
     def test_legacy_roles_permissions_endpoint_cascades(self, client, seeded):

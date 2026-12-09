@@ -79,7 +79,7 @@
 
         <el-tabs v-model="tab" class="mt-8">
           <el-tab-pane :label="`按页面（${catalog.pages.length}）`" name="pages" />
-          <el-tab-pane :label="`按权限码（${allCodes.length}）`" name="codes" />
+          <el-tab-pane :label="`按权限码（${allCodes}）`" name="codes" />
         </el-tabs>
 
         <!-- 按页面分组：页面一行 + 操作若干行 -->
@@ -245,7 +245,7 @@ import {
   fetchAccessStatus,
   fetchRolePermissions,
   fetchRoles,
-  removeMenu,
+  removeMenu as removeMenuApi,
   saveRolePermissions,
   syncAccess,
   updateMenu,
@@ -541,9 +541,10 @@ async function removeMenu(row: AccessMenu) {
   }
 }
 
-// 明确区分"删除菜单"动作与从 api 导入的同名 `removeMenu`，避免递归误调
+// 本地 removeMenu(row) 是"带确认框的删除动作"，api 版本导入时已别名为 removeMenuApi，
+// 二者名字不再冲突（历史上同名导致 TS2440 + 递归误调风险）
 async function removeMenuReq(menuKey: string) {
-  await removeMenu(menuKey)
+  await removeMenuApi(menuKey)
 }
 
 // ---------------------------------------------------------------- 代码 → 库 同步

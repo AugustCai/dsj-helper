@@ -130,7 +130,7 @@
             里按页面/操作勾选；数据范围（本人/本组/全部）在角色上配置。
           </el-alert>
 
-          <el-table :data="roles" v-loading="loading" class="mt-12" row-key="id">
+          <el-table :data="roles" v-loading="rolesLoading" class="mt-12" row-key="id">
             <el-table-column prop="name" label="角色名" min-width="140" />
             <el-table-column prop="code" label="标识" width="140">
               <template #default="{ row }"><span class="mono text-12">{{ row.code }}</span></template>
@@ -306,7 +306,7 @@
 </template>
 
 <script setup lang="ts">
-import { Plus, Search } from '@element-plus/icons-vue'
+import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
@@ -328,11 +328,16 @@ const tab = ref<'users' | 'roles'>((route.query.tab as any) || 'users')
 const orgTree = ref<any[]>([])
 const roles = ref<any[]>([])
 
+const rolesLoading = ref(false)
+
 async function loadOptions() {
+  rolesLoading.value = true
   const [orgs, rs] = await Promise.all([
     safeGet<any>('/orgs', { tree: true }, []),
     safeGet<any>('/roles', undefined, []),
-  ])
+  ]).finally(() => {
+    rolesLoading.value = false
+  })
   orgTree.value = Array.isArray(orgs) ? orgs : (orgs as any)?.items || []
   const list = Array.isArray(rs) ? rs : (rs as any)?.items || []
   roles.value = list.map((r: any) => ({ ...r, code: r.code || r.role_code }))

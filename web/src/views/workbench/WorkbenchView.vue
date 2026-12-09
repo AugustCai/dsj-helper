@@ -199,6 +199,7 @@
 <script setup lang="ts">
 import { ArrowRight, Document, InfoFilled, Plus, Refresh } from '@element-plus/icons-vue'
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 
 import { safeGet } from '@/api/http'
 import EChart from '@/components/charts/EChart.vue'
@@ -213,6 +214,7 @@ import { ALERT_CATEGORIES, RESOURCE_STATES, TASK_ACTIVE_STATUSES, TASK_STATUS, l
 import { fmtNumber, fromNow, isOverdue } from '@/utils/format'
 
 const auth = useAuthStore()
+const router = useRouter()
 const loading = ref(false)
 const loaded = ref(false)
 const scope = ref<'mine' | 'team'>('mine')
