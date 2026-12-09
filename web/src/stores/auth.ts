@@ -62,6 +62,10 @@ export const useAuthStore = defineStore('auth', {
      */
     hasPage(pageKey: string | undefined) {
       if (!pageKey) return true
+      // 专项详情：持有页面码 **或** 是某个专项的成员（与后端 `require_project_access()` 同口径）。
+      // 只查权限码会让"被拉进专项的成员"在路由守卫就被拦下、跳 403 页，
+      // 后端那道"成员可通行"的闸门根本不会被调用到（真实踩坑）。
+      if (pageKey === 'proj.detail' && this.user?.is_project_member) return true
       return this.has(pageCode(pageKey))
     },
     /** 是否有某个**操作**权（三层模型的操作层，用于按钮显隐 `v-has-perm="'task:create'"`） */

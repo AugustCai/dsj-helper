@@ -835,3 +835,70 @@ class TestMemberCanUpload:
         r = client.post(f"/api/v1/projects/{p.id}/documents",
                         files={"file": ("y.md", b"y\n", "text/markdown")})
         assert r.status_code in (403, 404), f"非成员不应能上传：{r.status_code}"
+
+
+class TestMeExposesProjectMembership:
+    """用户实测第三轮：`无页面访问权限：专项详情`（trace e942e3ce）。
+
+    根因在**前端路由守卫**：`auth.hasPage('proj.detail')` 只查角色权限码，
+    成员没有该码 → 守卫直接跳 403 页，**后端那道"成员可通行"的闸门根本不会被调用**。
+    修法：`/auth/me` 下发 `is_project_member`，前端据此放行。
+    """
+
+    def _bare_user(self, db, username: str):
+        from app.core.security import hash_password
+        from app.modules.user.models import SysRole, SysUser, SysUserRole
+
+        role = SysRole(code=f"bare_{username}", name=username, data_scope="SELF")
+        db.add(role)
+        db.flush()
+        user = SysUser(username=username, display_name=username,
+                       password_hash=hash_password("Dev@12345"), status=1)
+        db.add(user)
+        db.flush()
+        db.add(SysUserRole(user_id=user.id, role_id=role.id))
+        db.flush()
+        return user
+
+    def test_me_reports_membership_after_join(self, env, client):
+        """加入专项前 False、加入后 True（前端守卫据此放行 /project/:id）。"""
+        from app.modules.user.service import build_me
+        from app.modules.user.models import SysUser
+
+        db = env["db"]
+        cai = self._bare_user(db, "me_cai")
+        before = build_me(db, db.get(SysUser, cai.id))
+        assert before["is_project_member"] is False, "未加入任何专项时应为 False"
+        assert "menu:proj.detail" not in before["permissions"], "不应凭空获得权限码"
+
+        p = Project(code="ME-1", name="me专项", owner_id=env["owner"].id, status="active", created_by=env["owner"].id)
+        db.add(p)
+        db.flush()
+        db.add(ProjectMember(project_id=p.id, user_id=cai.id, role="member", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+
+        after = build_me(db, db.get(SysUser, cai.id))
+        assert after["is_project_member"] is True, "加入后必须为 True（否则前端仍 403）"
+        assert "menu:proj.detail" not in after["permissions"], "**靠成员身份放行，不靠授权码**"
+
+    def test_me_admin_is_member_true(self, env):
+        """管理员恒为 True（可跨所有专项）。"""
+        from app.modules.user.service import build_me
+        from app.modules.user.models import SysUser
+
+        db = env["db"]
+        assert build_me(db, db.get(SysUser, env["admin"].id))["is_project_member"] is True
+
+    def test_pending_membership_not_counted(self, env):
+        """待确认成员不算（与后端闸门同口径）。"""
+        from app.modules.user.service import build_me
+        from app.modules.user.models import SysUser
+
+        db = env["db"]
+        cai = self._bare_user(db, "me_pending")
+        p = Project(code="ME-2", name="me专项2", owner_id=env["owner"].id, status="active", created_by=env["owner"].id)
+        db.add(p)
+        db.flush()
+        db.add(ProjectMember(project_id=p.id, user_id=cai.id, role="member", status=MEMBER_STATUS_PENDING))
+        db.flush()
+        assert build_me(db, db.get(SysUser, cai.id))["is_project_member"] is False

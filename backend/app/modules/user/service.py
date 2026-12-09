@@ -157,7 +157,22 @@ def build_me(db: Session, user: SysUser) -> dict[str, Any]:
         "data_scope": _data_scope(user, roles),
         "must_change_password": bool(user.must_change_password),
         "last_login_at": as_iso(user.last_login_at),
+        # 专项成员身份（供前端路由守卫放行 /project/:id）。查不到一律 False，不影响登录。
+        "is_project_member": _is_project_member(db, user),
     }
+
+
+def _is_project_member(db: Session, user: SysUser) -> bool:
+    """该用户是否是任意专项的 active 成员或负责人（与 `project/access.py` 同口径，失败返回 False）。"""
+    if bool(user.is_admin):
+        return True
+    try:
+        from app.modules.project.access import _is_project_member as _chk
+        from app.core.permissions import _load_user
+
+        return bool(_chk(db, _load_user(db, user.id)))
+    except Exception:  # noqa: BLE001 - 专项模块未就绪/未迁移时不影响登录
+        return False
 
 
 def _issue_tokens(

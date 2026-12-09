@@ -65,6 +65,10 @@ class MeOut(BaseModel):
     data_scope: str = "SELF"
     must_change_password: bool = False
     last_login_at: str | None = None
+    #: 是否是**任意专项**的 active 成员/负责人。
+    #: 前端路由守卫用它放行 `/project/:id`（专项详情页）：成员身份本身就是"能进专项"的凭据，
+    #: 不该要求管理员额外给角色勾 `proj.detail`（详见 `project/access.py` 的说明）。
+    is_project_member: bool = False
 
 
 class TokenOut(BaseModel):
