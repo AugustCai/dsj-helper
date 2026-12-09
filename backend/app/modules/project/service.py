@@ -32,6 +32,7 @@ from typing import Any, Iterable
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.errors import AppError, conflict, forbidden, not_found, validation_error
 from app.core.logging import get_logger
 from app.core.permissions import SCOPE_ALL, SCOPE_TEAM, CurrentUser, team_user_ids
@@ -144,6 +145,8 @@ def serialize_project(
     member_count: int = 0,
     pending_member_count: int = 0,
     capabilities: Iterable[str] | None = None,
+    doc_count: int = 0,
+    storage_bytes: int = 0,
 ) -> dict[str, Any]:
     owner = member_map.get(p.owner_id)
     eff = effective_status(p)
@@ -170,6 +173,10 @@ def serialize_project(
         "resource_count": resource_count,
         "member_count": member_count,
         "pending_member_count": pending_member_count,
+        # 文档库统计（docs/20 §9.1）：列表卡片显示"文档数 + 占用进度条"
+        "doc_count": doc_count,
+        "storage_bytes": storage_bytes,
+        "storage_quota_bytes": int(getattr(settings, "PROJECT_QUOTA_BYTES", 20 * 1024**3) or 0),
         "my_capabilities": sorted(capabilities) if capabilities is not None else [],
         "created_at": as_iso(p.created_at),
         "updated_at": as_iso(p.updated_at),
@@ -202,6 +209,32 @@ def _counts(db: Session, project_ids: list[int]) -> tuple[dict[int, int], dict[i
         else:  # active 或历史空值（老库未回填时也不能把成员数算丢）
             active[int(pid)] = active.get(int(pid), 0) + int(cnt)
     return {int(k): int(v) for k, v in rc.items()}, active, pending
+
+
+def _doc_stats(db: Session, project_ids: list[int]) -> tuple[dict[int, int], dict[int, int]]:
+    """(文档数, 字节数)——**只算未删除的文档**，一次分组查询（禁止逐行查，N+1）。
+
+    博客列表/详情都要显示"文档数 + 占用"，前端已按缺失显示"—"，但既然是网盘就该给真实值。
+    文档模块的表可能尚未迁移（老库）→ 异常时返回空字典，列表照常出（不因统计失败白屏）。
+    """
+    if not project_ids:
+        return {}, {}
+    try:
+        from app.modules.project.document_models import ProjectDocument
+    except Exception:  # noqa: BLE001
+        return {}, {}
+    try:
+        rows = db.execute(
+            select(ProjectDocument.project_id, func.count(), func.coalesce(func.sum(ProjectDocument.size), 0))
+            .where(ProjectDocument.project_id.in_(project_ids), ProjectDocument.deleted_at.is_(None))
+            .group_by(ProjectDocument.project_id)
+        ).all()
+    except Exception:  # noqa: BLE001 - 表不存在（未迁移）时不影响列表
+        db.rollback()
+        return {}, {}
+    counts = {int(pid): int(cnt) for pid, cnt, _sz in rows}
+    sizes = {int(pid): int(sz or 0) for pid, _cnt, sz in rows}
+    return counts, sizes
 
 
 # ====================================================================== 可见性（docs/20 §4.5）
@@ -550,6 +583,7 @@ def list_projects(
 
     ids = [r.id for r in rows]
     rc, active_cnt, pending_cnt = _counts(db, ids)
+    doc_cnt, doc_bytes = _doc_stats(db, ids)
     umap = _user_map(db, {r.owner_id for r in rows})
     # 能力快照按行算（列表也就 20~200 行，每人每行 ≤4 次小查询；不做缓存，避免权限变更后陈旧）
     items = [
@@ -561,6 +595,8 @@ def list_projects(
             member_count=active_cnt.get(r.id, 0),
             pending_member_count=pending_cnt.get(r.id, 0),
             capabilities=_capability(db, r, user),
+            doc_count=doc_cnt.get(r.id, 0),
+            storage_bytes=doc_bytes.get(r.id, 0),
         )
         for r in rows
     ]
@@ -1309,3 +1345,135 @@ __all__ = [
     "remove_resources",
     "serialize_project",
 ]
+
+
+# ====================================================================== 专项动态（docs/20 §3.9 / §9.1）
+#: 动作码 → 中文名（前端 `action_label` 直接用，避免前端再维护一份映射 —— F1 术语自解释）
+LOG_ACTION_LABEL: dict[str, str] = {
+    "create": "创建专项",
+    "archive": "归档专项",
+    "restore": "恢复专项",
+    "renew": "续期",
+    "member_add": "加入成员",
+    "member_remove": "移出成员",
+    "member_confirm": "确认加入",
+    "doc_upload": "上传文档",
+    "doc_edit": "编辑文档",
+    "doc_trash": "删除文档",
+    "doc_restore": "恢复文档",
+    "phase_create": "新建期",
+    "phase_start": "发起期",
+    "phase_achieve": "里程碑达成",
+    "phase_close": "关闭期",
+}
+
+
+def list_logs(
+    db: Session, project_id: int, user: CurrentUser, *, page: int = 1, page_size: int = 20
+) -> tuple[list[dict[str, Any]], int]:
+    """专项动态时间线（**由既有数据聚合，不新建表**）。
+
+    为什么不在 `project_log` 建表：`audit_log` 已经记录了文档上传/编辑/删除/归档等全部写入动作，
+    `project_document` / `project_phase` / `project_member` 也各自带时间戳 —— 再建一张"动态表"就要
+    在每个写路径里双写、还得处理补写/漂移，收益不抵成本（docs/20 §3.9 的 `project_log` **本期不建**）。
+
+    聚合口径（按时间倒序、内存合并后分页）：
+    - 专项本身：创建 / 归档 / 恢复 / 续期（取 `created_at` 与 `archived_at`）；
+    - 文档：上传（`created_at`，仅 v1）与最后修改（`updated_at`，v>1 视为编辑）；回收站内标记删除；
+    - 期：创建 / 达成 / 关闭；
+    - 成员：加入（`joined_at`）/ 移出（`left_at`）。
+
+    单项目数据量上限 = 文档数 + 期数 + 成员数（几十~几千行），**一次性取后内存排序**，
+    不做跨表 UNION（SQLite/MySQL 方言差异 + 无复合索引，UNION 反而更慢）。
+    """
+    p = get_project(db, project_id, user)
+    entries: list[dict[str, Any]] = []
+
+    def add(action: str, at: Any, *, actor_id: int | None = None, summary: str | None = None,
+            target_type: str | None = None, target_id: Any = None, detail: dict[str, Any] | None = None) -> None:
+        ts = as_iso(at)
+        if not ts:
+            return
+        entries.append(
+            {
+                "id": f"{action}:{target_type}:{target_id}:{ts}",
+                "project_id": p.id,
+                "action": action,
+                "action_label": LOG_ACTION_LABEL.get(action, action),
+                "actor_id": actor_id,
+                "summary": summary,
+                "target_type": target_type,
+                "target_id": target_id,
+                "detail": detail or {},
+                "created_at": ts,
+                "_ts": at,
+            }
+        )
+
+    add("create", p.created_at, actor_id=p.created_by, summary=f"创建专项「{p.name}」")
+    if p.archived_at:
+        add("archive", p.archived_at, actor_id=p.archived_by,
+            summary=f"归档专项" + (f"：{p.archive_note}" if p.archive_note else ""))
+
+    # ---- 成员
+    try:
+        for m in db.execute(select(ProjectMember).where(ProjectMember.project_id == p.id)).scalars().all():
+            # `joined_at` 在早期数据/脚本建的行上可能为空 → 用专项创建时间兜底（宁可时间粗略，
+            # 也不要"负责人在成员列表里却没有加入动态"这种明显缺失）
+            joined = m.joined_at or p.created_at
+            if joined:
+                add("member_add", joined, actor_id=m.invited_by or m.user_id,
+                    summary="加入专项", target_type="member", target_id=m.user_id,
+                    detail={"role": m.role, "status": m.status})
+            if m.left_at:
+                add("member_remove", m.left_at, actor_id=m.user_id, summary="移出专项",
+                    target_type="member", target_id=m.user_id)
+    except Exception:  # noqa: BLE001 - 老库缺列时忽略该段
+        logger.warning("专项动态：成员聚合失败 project=%s", p.id)
+
+    # ---- 文档
+    try:
+        from app.modules.project.document_models import ProjectDocument
+
+        docs = db.execute(
+            select(ProjectDocument).where(ProjectDocument.project_id == p.id).order_by(ProjectDocument.id.desc()).limit(2000)
+        ).scalars().all()
+        for d in docs:
+            add("doc_upload", d.created_at, actor_id=d.uploaded_by, summary=f"上传「{d.name}」",
+                target_type="doc", target_id=d.id, detail={"size": d.size, "kind": d.kind})
+            if (d.current_version or 1) > 1 or (d.updated_by and d.updated_by != d.uploaded_by):
+                add("doc_edit", d.updated_at, actor_id=d.updated_by or d.uploaded_by,
+                    summary=f"修改「{d.name}」（v{d.current_version}）",
+                    target_type="doc", target_id=d.id, detail={"version": d.current_version})
+            if d.deleted_at:
+                add("doc_trash", d.deleted_at, actor_id=d.deleted_by, summary=f"删除「{d.name}」",
+                    target_type="doc", target_id=d.id)
+    except Exception:  # noqa: BLE001 - 文档模块未就绪/未迁移
+        logger.warning("专项动态：文档聚合失败 project=%s", p.id)
+
+    # ---- 期
+    try:
+        from app.modules.project.phase_models import ProjectPhase
+
+        for ph in db.execute(select(ProjectPhase).where(ProjectPhase.project_id == p.id)).scalars().all():
+            add("phase_create", ph.created_at, actor_id=ph.created_by, summary=f"新建「{ph.name}」",
+                target_type="phase", target_id=ph.id, detail={"kind": ph.kind})
+            if ph.achieved_at:
+                add("phase_achieve", ph.achieved_at, actor_id=ph.achieved_by,
+                    summary=f"里程碑达成：{ph.name}（{ph.task_done}/{ph.task_total}）",
+                    target_type="phase", target_id=ph.id, detail={"source": ph.achieved_source})
+    except Exception:  # noqa: BLE001
+        logger.warning("专项动态：期聚合失败 project=%s", p.id)
+
+    # 名字映射（操作人展示名）
+    uids = {e["actor_id"] for e in entries if e.get("actor_id")}
+    umap = _user_map(db, uids)
+    for e in entries:
+        e["actor_name"] = umap.get(e.get("actor_id") or 0, {}).get("display_name")
+
+    entries.sort(key=lambda e: e["_ts"], reverse=True)
+    for e in entries:
+        e.pop("_ts", None)
+    total = len(entries)
+    start = (max(page, 1) - 1) * page_size
+    return entries[start : start + page_size], total

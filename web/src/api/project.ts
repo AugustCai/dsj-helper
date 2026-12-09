@@ -172,6 +172,66 @@ export function listAllProjects(query: Omit<ProjectListQuery, 'page' | 'page_siz
   return get<Project[]>('/projects', { ...query, all: true } as Record<string, unknown>)
 }
 
+/* ---------------------------------------------------------------- 任务标题带专项前缀（需求 4c） */
+
+/**
+ * `project_id → 专项名` 映射（`projectNameMap()` 的返回值）。
+ *
+ * 任务接口（列表 `serialize_brief` / 详情 `serialize_detail`）**只返回 `project_id`，不返回专项名**，
+ * 所以标题前缀需要的名字由调用方用 {@link projectNameMap} 一次性拉全后做缓存。
+ */
+export type ProjectNameMap = Map<number, string>
+
+/**
+ * 拉全量专项并生成 `id → name` 映射（下拉选择 + 标题前缀共用，**进页面时拉一次**）。
+ *
+ * `listAllProjects()` 走 `GET /projects?all=true`，需要 `proj.list` 页面码——没被授权的角色
+ * （运维人员默认没有专项菜单）会 403。这里**吞掉错误返回空 Map**，不让"没有专项权限"的人
+ * 打开任务列表就吃一个红色 toast；代价是标题不加前缀（本来就看不到那个专项，符合预期）。
+ */
+export async function projectNameMap(): Promise<ProjectNameMap> {
+  const map: ProjectNameMap = new Map()
+  try {
+    const list = await listAllProjects()
+    for (const p of list || []) map.set(Number(p.id), p.name)
+  } catch {
+    /* 无专项权限 / 接口暂时不可用：退化为不加前缀 */
+  }
+  return map
+}
+
+/** 横幅里包裹专项名的左/右括号（全角方括号，与需求文案「【xx专项】xx任务」一致） */
+const PROJECT_TITLE_OPEN = '【'
+const PROJECT_TITLE_CLOSE = '】'
+
+/**
+ * 展示层标题前缀：有归属专项时返回 `【专项名】原标题`，否则原样返回。
+ *
+ * **只用于展示**——数据库里存的仍是原始 `task.title`，不要把本函数的结果写回 `title`
+ * 再提交（否则每保存一次就多一层前缀）。
+ *
+ * @param title      任务原始标题（`task.title`）
+ * @param projectId  任务归属专项 id（`task.project_id`，可为空）
+ * @param names      {@link projectNameMap} 得到的 `id → name` 映射
+ * @param projectName 后端偶尔会直接带 `project_name`（有就优先用，省一次映射）
+ */
+export function taskTitleWithProject(
+  title: string | null | undefined,
+  projectId?: number | string | null,
+  names?: ProjectNameMap | null,
+  projectName?: string | null,
+): string {
+  const raw = title ?? ''
+  if (!projectId) return raw
+  const id = Number(projectId)
+  const name = (projectName || '').trim() || names?.get(id) || ''
+  if (!name) return raw
+  // 已经带了前缀的不重复加（详情页/分享页可能复用同一份已处理过的字符串）
+  const prefix = `${PROJECT_TITLE_OPEN}${name}${PROJECT_TITLE_CLOSE}`
+  if (raw.startsWith(prefix)) return raw
+  return `${prefix}${raw}`
+}
+
 /** 新建专项（页面按钮绑 `proj.create`；没被授权的角色后端 403，前端不做兜底放开） */
 export function createProject(payload: ProjectCreatePayload): Promise<Project> {
   return post<Project>('/projects', payload)
@@ -473,11 +533,59 @@ export function getDocument(docId: number): Promise<ProjectDocument> {
   return get<ProjectDocument>(`/documents/${docId}`)
 }
 
+/**
+ * 改名 / 改说明 / 改标签。
+ *
+ * ⚠️ **`name` 改扩展名会重新判定档位**（后端 `classify()`）：把 `方案.md` 改成 `方案.png`
+ * 之后它就不再可编辑——前端下拉菜单按新名字重算能做什么，不要沿用原名缓存的 kind。
+ */
 export function updateDocument(
   docId: number,
   payload: { name?: string; description?: string | null; tags?: string[] },
 ): Promise<ProjectDocument> {
   return put<ProjectDocument>(`/documents/${docId}`, payload)
+}
+
+/** 新建文本文档时与服务端 `MAX_DOC_BYTES` 对齐的保守上限（只用于前端预检，最终以后端为准） */
+export const NEW_DOC_MAX_BYTES = 200 * 1024 * 1024
+
+export interface NewTextDocOptions {
+  /** 目标文件夹（`null` / 省略 = 当前根目录） */
+  folderId?: number | null
+  /** 同名时的策略：默认 `rename`（后端自动改名 `xxx (2).md`） */
+  onConflict?: UploadConflictPolicy
+  description?: string
+}
+
+/**
+ * 新建文本文档（工具栏「新建文档」）。
+ *
+ * **实现 = 用 `uploadDocument` 传一份"模板内容"的文本文件**，而不是另造一个后端接口：
+ * 1. 后端没有 `POST /documents`（新建只会发生在上传、编辑保存、版本回滚三处），
+ *    为"新建空文档"单开一个接口会引入第二条落库/写版本/写审计的路径，容易与上传口径漂移；
+ * 2. 上传接口已经处理好：类型判定（`classify(name)`）、同名自动改名、首版本 `change_type=upload`、配额校验。
+ *
+ * ⚠️ **同一份字节 + 同名 = 秒传**：后端 `upload_document` 遇到「同名同 sha256」会直接返回**已有文档**
+ * （`deduplicated=true`，不新建）。所以调用方必须用 `isDeduplicated()` 判断，并在命中时
+ * **换一句唯一内容**（如插入当前时间）重试一次，否则会把用户"新建"变成"打开了旧文件"。
+ */
+export function createTextDocument(
+  projectId: number,
+  filename: string,
+  content: string,
+  opts: NewTextDocOptions = {},
+): Promise<ProjectDocument> {
+  const file = new File([content], filename, { type: 'text/plain;charset=utf-8' })
+  return uploadDocument(projectId, file, {
+    folderId: opts.folderId ?? null,
+    onConflict: opts.onConflict || 'rename',
+    description: opts.description,
+  })
+}
+
+/** 上传/新建接口返回里的"秒传"标记（类型上没有该字段，集中一处做类型收窄） */
+export function isDeduplicated(doc: ProjectDocument | null | undefined): boolean {
+  return Boolean((doc as unknown as { deduplicated?: boolean } | null | undefined)?.deduplicated)
 }
 
 /** 移动文档（`folderId=null` 表示移到根目录） */

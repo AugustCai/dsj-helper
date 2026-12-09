@@ -1,11 +1,14 @@
 <template>
-  <el-tooltip :content="name || '未分配'" placement="top" :disabled="!name">
+  <!-- 头像：用户主动悬停才看名字，不需要等；但它是表格里最密集的元素之一，用 INSTANT 档（短显示延迟 + 快速消失） -->
+  <el-tooltip v-bind="TOOLTIP_INSTANT" :content="name || '未分配'" placement="top" :disabled="!name">
     <el-avatar :size="size" :style="{ background: bg, fontSize: Math.round(size * 0.42) + 'px' }">{{ initial }}</el-avatar>
   </el-tooltip>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+
+import { TOOLTIP_INSTANT } from '@/utils/tooltip'
 
 /** 用户头像：取显示名首字 + 由名字哈希出稳定颜色（同一人始终同色，便于扫读）。 */
 const props = withDefaults(defineProps<{ name?: string | null; size?: number }>(), { size: 24 })

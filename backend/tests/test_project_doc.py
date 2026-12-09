@@ -390,7 +390,7 @@ class TestUploadDownload:
         calls: list[str] = []
         store = svc.get_store()
 
-        def fake_put_stream(fp, filename, mime=None, *, size=None):
+        def fake_put_stream(fp, filename, mime=None, *, size=None, prefix=None):
             calls.append("put_stream")
             from app.core.storage import StoredFile
             import hashlib
@@ -814,3 +814,68 @@ def _read_object(env, doc_id: int) -> bytes:
 
 def _unused():
     _ = (zipfile, ProjectDocument if False else None)  # noqa: F821
+
+
+# ====================================================================== 存储真实路径（分目录）
+class TestStoragePaths:
+    """用户需求：上传的文件/附件/图片要按专项/任务分目录，不能全平铺在一个目录。
+
+    文档：`projects/<pid>/docs/<uuid>.ext`；任务附件：`tasks/<tid>/` 或 `projects/<pid>/task-<tid>/`。
+    """
+
+    def test_document_object_key_has_project_dir(self, env, as_member):
+        """专项文档的 object_key 必须落在 `projects/<pid>/docs/` 下（真实目录隔离）。"""
+        from app.modules.project.document_models import ProjectDocument
+
+        pid = env["project_id"]
+        r = as_member.post(
+            f"/api/v1/projects/{pid}/documents",
+            files={"file": ("建表.sql", b"select 1;\n", "text/plain")},
+        )
+        assert r.status_code == 201, r.text
+        doc = env["db"].get(ProjectDocument, r.json()["id"])
+        assert doc is not None
+        assert doc.object_key.startswith(f"projects/{pid}/docs/"), doc.object_key
+
+    def test_version_keys_also_in_project_dir(self, env, as_member):
+        """在线编辑产生的新版本也要进同一个专项目录（不能回落到根目录）。"""
+        from app.modules.project.document_models import ProjectDocumentVersion
+
+        pid = env["project_id"]
+        r = as_member.post(
+            f"/api/v1/projects/{pid}/documents",
+            files={"file": ("a.md", b"# hi\n", "text/markdown")},
+        )
+        did = r.json()["id"]
+        content = as_member.get(f"/api/v1/documents/{did}/content").json()
+        r2 = as_member.put(
+            f"/api/v1/documents/{did}/content",
+            json={"text": "# hi\nedit\n", "base_version": content["version"]},
+        )
+        assert r2.status_code == 200, r2.text
+        from sqlalchemy import select
+
+        row = env["db"].execute(
+            select(ProjectDocumentVersion)
+            .where(ProjectDocumentVersion.document_id == did)
+            .order_by(ProjectDocumentVersion.version.desc())
+        ).scalars().first()
+        assert row is not None and row.object_key.startswith(f"projects/{pid}/docs/"), row.object_key
+
+    def test_legacy_flat_key_still_readable(self, env, as_member):
+        """历史平铺 key（无目录）必须仍然可下载——不能因为改了路径就导致老文件 404。"""
+        from app.core.storage import get_store
+        from app.modules.project.document_models import ProjectDocument
+
+        db, pid = env["db"], env["project_id"]
+        stored = get_store().put(b"legacy-bytes", "old.txt", "text/plain")  # 无 prefix → 根目录平铺
+        doc = ProjectDocument(
+            project_id=pid, folder_id=None, name="old.txt", kind="editable", ext="txt",
+            mime="text/plain", size=stored.size, sha256=stored.sha256, object_key=stored.key,
+            current_version=1, uploaded_by=env["member"].id, updated_by=env["member"].id,
+        )
+        db.add(doc)
+        db.flush()
+        r = as_member.get(f"/api/v1/documents/{doc.id}/download")
+        assert r.status_code == 200
+        assert r.content == b"legacy-bytes"

@@ -8,7 +8,7 @@
   但同层的 `/projects/phases/x` 这类路径必须让静态段先匹配）。
 
 鉴权（双闸门）：
-- 路由层 `require_page("proj.detail")` / `require_action("proj.phase.manage")` / `require_action("proj.task.link")`；
+- 路由层 `require_project_access()` / `require_action("proj.phase.manage")` / `require_action("proj.task.link")`；
 - 人级资格（负责人 / 专项管理员 / 管理员）在 `phase_service.assert_can_manage` 里二次判定。
 """
 from __future__ import annotations
@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.pagination import parse_page
-from app.core.permissions import CurrentUser, require_action, require_page
+from app.core.permissions import CurrentUser, require_action
+from app.modules.project.access import require_project_access
 from app.db.session import get_db
 from app.modules.project import phase_service
 
@@ -77,7 +78,7 @@ class TaskLinkIn(BaseModel):
 def list_phases(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> list[dict[str, Any]]:
     return phase_service.list_phases(db, project_id, user)
 
@@ -171,7 +172,7 @@ def remove_phase_task(
 def get_phase(
     phase_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     return phase_service.get_phase_detail(db, phase_id, user)
 
@@ -195,7 +196,7 @@ def list_phase_tasks(
     page_size: int = Query(default=20, ge=1, le=200),
     sort: str | None = Query(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """期内任务列表（参与口径：只返回我可见的任务；非参与成员为空列表，属预期）。"""
     params = parse_page(page=page, page_size=page_size, sort=sort or "priority,due_at")
@@ -214,7 +215,7 @@ def list_project_tasks(
     page_size: int = Query(default=20, ge=1, le=200),
     sort: str | None = Query(default=None),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """专项任务列表：内部转调 `task_service.list_tasks(project_id=...)`，**参与口径不变**。"""
     params = parse_page(page=page, page_size=page_size, sort=sort or "priority,due_at")

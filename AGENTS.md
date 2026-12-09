@@ -291,7 +291,7 @@ dsj-helper/
 | `user` | `sys_organization/sys_user/sys_role/sys_permission/sys_role_permission/sys_user_role/sys_refresh_token` | `/auth/*`, `/users*`（含 `POST /users/{id}/reset-password`）, `/roles*`（`POST /roles` 新建自定义角色、`DELETE /roles/{id}` 删自定义角色（内置/在用 → 409）、`GET/PUT /roles/{id}/permissions`）, `/orgs*` |
 | `datasource` | `ds_datasource` | `/datasources*` |
 | `resource` | `resource_category/tag/resource/resource_owner/resource_tag` | `/resources*`, `/categories*`, `/tags*` |
-| `project` | `project/project_member/project_resource` | `/projects*` |
+| `project` | `project/project_member/project_resource` + **专项文档库**：`project_folder/project_document/project_document_version/project_folder_rule/project_doc_lock` + **分期里程碑**：`project_phase` | `/projects*`<br>**专项中心（docs/20，第 8 轮）**：<br>**本体**：`POST/PUT /projects`、`GET /projects/{id}`、`POST /projects/{id}/archive|restore|renew`、`DELETE` → **410 `PROJECT_ARCHIVE_ONLY`（专项只能归档不能删除）**；`GET /projects/{id}/member-capabilities`<br>**成员**（`router_member.py`）：`GET/POST /projects/{id}/members`、`POST .../members/{uid}/confirm`、`PUT/DELETE .../members/{uid}`、`POST /projects/{id}/leave`<br>**文档库**（`router_doc.py`，**必须注册在 `project.router` 之前**，否则 `GET /projects/doc-kinds` 被 `{project_id}` 抢占 → 422）：`GET /projects/doc-kinds`（文件类型三档唯一事实来源）、`GET /projects/{id}/folders/tree`、`POST /projects/{id}/folders`、`GET/POST /projects/{id}/documents`（**流式上传**）、`GET /projects/{id}/trash`、`PUT/DELETE /folders/{fid}`、`GET/PUT /folders/{fid}/rule`、`GET/PUT /documents/{did}`、`PUT /documents/{did}/move`、`POST /documents/{did}/replace`、`DELETE /documents/{did}`、`POST /documents/{did}/restore`、`DELETE /documents/{did}/purge?confirm_name=`、`GET /documents/{did}/download|raw|render/html`、`GET/PUT /documents/{did}/content`、`GET /documents/{did}/versions`、`GET /documents/{did}/versions/{v}`、`GET /documents/{did}/versions/{v}/diff`、`POST /documents/{did}/versions/{v}/restore`、`GET/POST/PATCH/DELETE /documents/{did}/lock`（编辑锁 TTL 90s）<br>**分期里程碑**（`router_phase.py`）：`GET/POST /projects/{id}/phases`、`GET/PUT /phases/{pid}`、`POST /phases/{pid}/start|achieve|close|next`、`POST /phases/{pid}/tasks`、`GET /phases/{pid}/tasks`、`DELETE /phases/{pid}/tasks/{task_id}`、`GET /projects/{id}/tasks`、`POST /projects/{id}/tasks/link`<br>**模块文件**：`service.py`（`_capability()` 12 个能力名：`view/upload/download/edit/delete_doc/purge_doc/manage_member/invite/archive/settings/manage_phase/link_task`；`visible_filter()`）、`document_service.py`（`doc_kinds_payload/purge_trash/trim_all_versions`）、`phase_service.py`（`on_task_closed/on_task_phase_changed` 钩子、`recalc_all_phases`） |
 | `applink` | `app_link` | `/app-links*` |
 | `audit` | `audit_log`, `system_config`（含 `/system/preferences`） | `/audit-logs`, `/system/preferences`；写审计统一调用 `audit.service.record()` |
 | `inspect` | `inspect_plan/inspect_job/inspect_snapshot/resource_daily_metric/resource_state_event` | `/inspect/*`, `/resources/{id}/timeline|series|partitions|check-now` |
@@ -458,6 +458,58 @@ dsj-helper/
     - **附件目录属主（v1.11 生产踩坑）**：容器以 **uid 10001 非 root** 运行（`Dockerfile.api`），附件目录是**宿主卷** `./data/files:/app/data/files`。install 若以 root 执行，目录属 root:root → 容器内写入被拒 → **上传附件 500**。`install.sh` / `upgrade.sh` 必须 `chown -R 10001:10001 data/files logs`；`LocalFileStore` 的 `put/put_stream` 把 `PermissionError` 转成 `STORAGE_PERMISSION_DENIED`（带修复命令），**不要裸抛 OSError**——裸抛只会在日志里留一行 traceback，现场看不出是权限问题。
     - **上传后缩略图不能直连（v1.8 踩坑）**：建单页曾经用 `<el-image :src="/api/v1/files/N">` 显示刚上传的截图 → 该接口要 Bearer token、`<img>` 不带 → **401**，用户看到的就是「上传图片失败」（其实已经上传成功）。一律用 `AuthImage`（blob 预览）与 `downloadFile()`（下载）。
     - **详情基本信息字段（v1.5）**：提出人 / 提出时间 / **责任人**（=接收人，负责最终确认）/ **接收时间** / **实施人**（=被派发的 `assignee_id`，未派发显示「未派发」）/ **实际完成时间**（已闭环取 `confirmed_at`；待确认显示 `submitted_at` 并标「待确认」）/ 截止日期 / 打回次数 / 来源 / 关联资源 / 关联预警。**不展示联系方式**（`reporter_contact`）。
+
+20. **专项中心（docs/20，第 8 轮，迁移 `0012_project_center` → `0012a_project_docs` → `0012b_project_phase`）**：
+    - **专项只能归档、不能删除（硬约束）**：`DELETE /projects/{id}` 保留路由但返回 **410 `PROJECT_ARCHIVE_ONLY`**，
+      归档/恢复走 `POST /projects/{id}/archive|restore`（留痕 `archived_at/by/note`）。**前端不得出现任何"删除专项"入口**。
+      文档层才有"删除"概念，且是**回收站**（软删 30 天，`DOC_TRASH_DAYS`），彻底删除需 `confirm_name` 与文件名完全一致。
+    - **期限两态**：`duration_type = ongoing`（长期，`end_at` 必须为空）/ `fixed`（有期限，`end_at` 必填，否则 422 `DURATION_MISMATCH`）。
+      到期后 `status=expired`（**读取时惰性派生 + worker 每日固化**，两处口径都以 `local_date_of/today_local` 为准），
+      到期/归档后**写能力全部收回**（只读可下载），负责人仍可续期/归档。
+    - **两条可见性线，绝不能混**（用户决策 D2）：① **文档/资料 = 全体 active 成员可见可下载**；
+      ② **任务 = 只看自己参与的**（创建/接收/处理/负责人/协作者）。**因此 `task/service.scope_clause()` 与 `can_view()` 一行不改**——
+      专项归属**不**带来任务可见性；专项详情「任务」tab 对非参与成员**必须显示"任务只对参与人可见"+ 跳文档库**，不能显示成"还没有任务"。
+      里程碑进度/达成通知**只给聚合数字**（`task_total/task_done/progress`），**绝不带任务标题/处理人**（否则等于绕过可见性）。
+    - **授权由管理员在「权限配置」授予，代码不改 `ROLE_DEFAULT_CODES`**（用户决策 D1）：新增的 10 个 `proj.*` 操作码
+      **默认没有任何内置角色持有**——上线后必须由管理员勾选，否则**所有成员上传文档都会 403**。
+      代码的责任只有：① 把新权限点声明进 `PAGES/ACTIONS`（漏了管理员就勾不到，F3）；② 按钮绑到正确的码；③ 业务层 `_capability` 双闸门照常。
+    - **双闸门在专项里是三层**：`require_action("proj.doc.upload")`（角色能不能上传）+ `_capability()`（这个人对这个专项能不能上传）
+      + `_capability` 还会按 `status` 砍掉写能力。**前端一律用后端返回的 `capabilities[]`（12 个能力名）显隐按钮，不要自己判断 status**。
+    - **文件类型三档唯一事实来源是后端** `GET /projects/doc-kinds`：前端**禁止硬编码扩展名**，按
+      `binary_only → kind_order(editable/preview/legacy) → 兜底 binary` 判定；`kinds.binary` 恒为空数组（它是兜底档不是枚举）。
+      **含宏容器（`docm/xlsm/pptm/dotm/xltm/potm`）硬性归 `binary`，只下载绝不在线渲染**；`pptx/odt/ods/odp` 目前也只下载。
+    - **docx 走服务端渲染（第 9 轮修正）**：`RENDER["docx"] = "server_html"`（原来写 `client_mammoth`，
+      但**前端从未接入 mammoth**→ 等于没人处理，用户实测"Word 不能预览"）。
+      实现 `document_service.render_docx()`：**零依赖**，只用标准库 `zipfile` + `xml.etree.ElementTree`
+      解析 `word/document.xml`（**不引 `python-docx`/`lxml`**——会多两个 wheel 含 C 扩展，破坏离线交付面）。
+      支持：h1~h6 标题（宽松匹配 `Heading1`/`标题 2`/纯数字）、粗/斜/下划线、表格（首行 thead、`gridSpan`→colspan）、
+      内联图片 base64（单图 ≤5MB / 总量 ≤20MB，**svg/emf/wmf 跳过**）、有序/无序列表、3000 块截断。
+      **安全**：所有文本与属性值 `html.escape(quote=True)`，标签全部自拼，**绝不透传原始 XML**；
+      **不输出 `href`/`on*`/`<script>`**。损坏/超 20MB → `supported=false`（**绝不 500**），前端降级下载。
+      `xlsx/csv` 的 openpyxl 分支保持不变，`render_html()` 按 ext 分派。
+    - **"能预览"≠"能编辑"（第 9 轮踩坑）**：`DocPreviewDialog` 的编辑按钮必须 `canEdit && docEditable`——
+      `canEdit` 只是"这个人在本专项有 edit 权限位"，不代表"这个**文件类型**可编辑"。
+      只用前者会让 xlsx/csv（可预览档）在预览窗出现「编辑」按钮，点进去编辑器又打不开（用户实测反馈）。
+    - **文档字节与 `file_object` 完全分离**：文档独立建表（`project_document`），字节存 `core/storage`。
+      **不要复用 `/api/v1/files/{id}`**（它硬编码 `biz_type=='task'` 的鉴权）。下载走 `/documents/{did}/download`，
+      **必须流式 + RFC 5987 中文名双写**（照抄 `file/router._content_disposition`，否则中文名下载直接 500）。
+    - **预览一律走鉴权 blob**：`fetchDocumentBlob()` → `URL.createObjectURL` → `<img>/<iframe>`，**卸载必须 `revokeObjectURL`**；
+      **禁止**把 `/api/v1/...` 写进 `<iframe src>`/`<img src>`（无 token → 401 → 跳登录）。
+      xlsx/csv 的 `render/html` 返回的 HTML **已在服务端逐格 `html.escape`**，是**唯一允许 `v-html`** 的地方（需写注释）。
+    - **文本在线编辑的口径**：编码按 `utf-8 → utf-8-sig → gb18030` 探测并**按原编码回写**（gbk 的 `.sql` 存完仍是 gbk，否则下游脚本乱码）；
+      **保持原换行符**（CRLF 不能变 LF）；含 NUL → 422 `BINARY_CONTENT`；可编辑上限 2MB（`MAX_DOC_EDIT_BYTES`），更大只给下载。
+      并发靠**编辑锁（TTL 90s / 心跳 30s）+ `base_version` 乐观校验**，不一致 **409 `VERSION_CONFLICT`**，
+      前端必须给「载入最新 / 另存副本」两个选择，**绝不静默覆盖**。
+    - **里程碑 = 期（`project_phase`）**：同期只能一个 `active` 且 `kind=phase`（否则 409 `PHASE_ACTIVE_EXISTS`）；
+      期内任务**全部 `closed`**（含创建人撤销）→ 自动 `achieved`；`task_total=0` **不自动达成**（人工 422 `PHASE_NOT_ACHIEVABLE`）；
+      `maintenance`（维护期）**不自动达成**。自动达成的触发点：① 任务 `flow_confirm/flow_cancel/flow_reopen` 事务内**同步**调
+      `phase_service.on_task_closed`（钩子**内部吞异常且绝不 rollback**，避免反噬任务事务）；② worker `recalc_all_phases` 每日兜底。
+    - **专项任务一律 `task_type=ops`**：`project` 类型任务挂专项 → 422 `PROJECT_TASK_TYPE`；`task.project_id` 只做归属，
+      `task.task_phase_id` 表示归属期（NULL = 未分期池）。
+    - **ARC：`router_doc` 必须在 `registry.ROUTERS` 里排在 `project.router` 之前**，因为 `GET /projects/doc-kinds` 是静态子路径，
+      否则会被 `/projects/{project_id}` 当成 id 解析 → 422（与 §1 路由约定同源，`test_project_doc` 有断言）。
+    - **worker**：`app/worker/project_jobs.py` 四个每日 job（到期固化+提醒 / 回收站清理 / 版本瘦身到 50 版 / 期进度兜底），
+      单个 job 失败不影响其它；`purge_trash` 与 `trim_all_versions` 由 `document_service` 提供。
 
 ---
 

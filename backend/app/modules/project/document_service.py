@@ -32,6 +32,7 @@
 """
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import html
@@ -39,6 +40,8 @@ import io
 import mimetypes
 import re
 import secrets
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -88,7 +91,7 @@ BINARY_ONLY_EXTS = {"pptx", "odt", "ods", "odp", "zip", "rar", "7z", "tar", "gz"
 RENDER = {
     "xlsx": "server_html",
     "csv": "server_html",
-    "docx": "client_mammoth",
+    "docx": "server_html",
     "pptx": "none",
     "odt": "none",
     "ods": "none",
@@ -96,7 +99,7 @@ RENDER = {
 }
 
 # 服务端渲染（HTML）支持的扩展名
-SERVER_RENDER_EXTS = {"xlsx", "csv"}
+SERVER_RENDER_EXTS = {"xlsx", "csv", "docx"}
 
 # ---- 限额 ----
 # **唯一事实来源是 `app/core/config.py` 的 settings**（docs/20 §11.4）：
@@ -118,6 +121,18 @@ MAX_TAGS = 10
 RENDER_MAX_ROWS = 5000                       # 单 sheet 渲染行上限
 RENDER_MAX_COLS = 100                        # 单 sheet 渲染列上限
 CSV_MAX_ROWS = 2000                          # csv 渲染行上限（安全：防超大 csv 打爆内存）
+# ---- docx → HTML（零依赖：zipfile + xml.etree.ElementTree，**不引 python-docx / lxml**） ----
+DOCX_MAX_BLOCKS = 3000                       # docx 段落/表格块渲染上限（与 xlsx 5000 行同口径）
+DOCX_MAX_IMAGE_BYTES = 5 * 1024 * 1024       # 单张内联图片上限（超限跳过）
+DOCX_MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024  # 内联图片总字节上限（超限跳过）
+DOCX_MAX_TABLE_ROWS = 2000                   # 单表行上限（超限截断该表）
+DOCX_MAX_TABLE_COLS = 50                     # 单表列上限（超限截断该表）
+DOCX_MAX_ZIP_MEMBER_BYTES = 40 * 1024 * 1024  # 单个 zip 成员解压上限（防 zip 炸弹，document.xml 通常 <2MB）
+DOCX_IMAGE_MIME = {
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+    "bmp": "image/bmp", "webp": "image/webp", "tif": "image/tiff", "tiff": "image/tiff",
+    "emf": "image/emf", "wmf": "image/wmf", "svg": "image/svg+xml",
+}
 DIFF_KEEP_LINES = 200                        # diff 落库上限
 
 TRASH_KIND = "trash"
@@ -759,6 +774,13 @@ def set_folder_rule(db: Session, folder_id: int, user: CurrentUser, rule: dict[s
 # ====================================================================== 上传（流式）
 
 
+def _doc_prefix(project_id: int | None) -> str | None:
+    """专项文档的存储前缀：`projects/<pid>/docs`（见 `core/storage_paths`）。"""
+    from app.core import storage_paths
+
+    return storage_paths.project_docs(project_id)
+
+
 @dataclass
 class _Stored:
     key: str
@@ -767,11 +789,16 @@ class _Stored:
     mime: str
 
 
-def _store_stream(fp: BinaryIO, filename: str, mime: str, *, limit: int = MAX_DOC_BYTES) -> _Stored:
-    """流式落盘（**1MB 分块，不整体读内存**）+ 大小上限校验（超限 413）。"""
+def _store_stream(
+    fp: BinaryIO, filename: str, mime: str, *, limit: int = MAX_DOC_BYTES, prefix: str | None = None
+) -> _Stored:
+    """流式落盘（**1MB 分块，不整体读内存**）+ 大小上限校验（超限 413）。
+
+    `prefix` = 存储层虚拟目录，专项文档固定落在 `projects/<pid>/docs`（docs/AGENTS §存储路径）。
+    """
     store = get_store()
     try:
-        stored = store.put_stream(fp, filename, mime, size=None)
+        stored = store.put_stream(fp, filename, mime, size=None, prefix=prefix)
     except AppError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -931,7 +958,7 @@ def upload_document(
     norm_mime = normalize_mime(ext, name)
     if mime and mime.startswith("text/") and norm_mime == "application/octet-stream":
         norm_mime = mime.lower()[:128]
-    stored = _store_stream(fp, name, norm_mime)
+    stored = _store_stream(fp, name, norm_mime, prefix=_doc_prefix(project_id))
     now = now_utc()
     existing = _find_same_name(db, project_id, folder_id, name)
     if existing is not None and existing.sha256 == stored.sha256 and existing.size == stored.size:
@@ -1157,7 +1184,7 @@ def replace_document(
     name = _assert_uploadable(filename or doc.name)
     ext, kind = classify(name)
     old_text = _read_text_safe(doc) if doc.kind == KIND_EDITABLE else None
-    stored = _store_stream(fp, name, normalize_mime(ext, name))
+    stored = _store_stream(fp, name, normalize_mime(ext, name), prefix=_doc_prefix(doc.project_id))
     _attach_new_bytes(db, doc, stored, ext, kind, user.id, change_type="replace")
     new_text = _read_text_safe(doc) if kind == KIND_EDITABLE else None
     diff, stat, summary = _diff_fields(old_text, new_text, fallback="重传文件")
@@ -1476,7 +1503,7 @@ def save_text(
     if len(payload) > MAX_DOC_EDIT_BYTES:
         raise AppError(ERR_TEXT_TOO_LARGE, "内容超过在线编辑上限（2MB）", 422,
                        {"max_bytes": MAX_DOC_EDIT_BYTES, "size": len(payload)})
-    stored = _store_stream(io.BytesIO(payload), doc.name, doc.mime or "text/plain")
+    stored = _store_stream(io.BytesIO(payload), doc.name, doc.mime or "text/plain", prefix=_doc_prefix(doc.project_id))
     added, removed = diff_stats(old_text, norm)
     diff = unified_diff(old_text, norm)
     summary = (note or ("自动保存" if is_auto else "在线编辑"))[:200]
@@ -1583,7 +1610,8 @@ def restore_version(db: Session, doc_id: int, version: int, user: CurrentUser, *
     src = _version_or_404(db, doc.id, version)
     data, _mime = get_store().get(src.object_key)
     old_text = _read_text_safe(doc) if doc.kind == KIND_EDITABLE else None
-    stored = _store_stream(io.BytesIO(data), doc.name, src.mime or doc.mime or "application/octet-stream")
+    stored = _store_stream(io.BytesIO(data), doc.name, src.mime or doc.mime or "application/octet-stream",
+                           prefix=_doc_prefix(doc.project_id))
     _attach_new_bytes(db, doc, stored, doc.ext, doc.kind, user.id, change_type="restore")
     if doc.kind == KIND_EDITABLE:
         try:
@@ -1919,17 +1947,437 @@ def render_csv(data: bytes) -> list[dict[str, Any]]:
              "rows": len(rows)}]
 
 
+# ---------------------------------------------------------------- docx → HTML（零依赖）
+# docx = zip + OOXML。**只用标准库**（zipfile / xml.etree.ElementTree），不引 python-docx / lxml，
+# 避免为在线预览给离线交付面加两个 wheel（含 C 扩展）。
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _w(tag: str) -> str:
+    return f"{{{_W_NS}}}{tag}"
+
+
+def _r(tag: str) -> str:
+    return f"{{{_R_NS}}}{tag}"
+
+
+def _wp(tag: str) -> str:
+    return f"{{{_WP_NS}}}{tag}"
+
+
+def _a(tag: str) -> str:
+    return f"{{{_A_NS}}}{tag}"
+
+
+def _wval(node: ET.Element | None) -> str:
+    """读 `@w:val`（属性名带命名空间）。"""
+    if node is None:
+        return ""
+    return node.get(_w("val")) or ""
+
+
+def _escape(text: str) -> str:
+    """**所有文本与属性值都必须 html.escape**（XSS 唯一防线）。"""
+    return html.escape(text, quote=True)
+
+
+_HEADING_RE = re.compile(r"(?i)^\s*(?:heading|标题)\s*([1-6])\s*$")
+_HEADING_BARE_RE = re.compile(r"^\s*([1-6])\s*$")
+
+
+def _heading_level(style_id: str) -> int:
+    """样式 id → 标题级别（1~6），非标题返回 0。
+
+    宽松匹配：`Heading1` / `heading 2` / `标题 1` / 纯数字 `1`（中文 Word 常见 `1`/`2`）。
+    """
+    if not style_id:
+        return 0
+    style_id = style_id.strip()
+    m = _HEADING_RE.match(style_id)
+    if m:
+        return int(m.group(1))
+    # 纯数字（中文 Word 的样式 id 可能就叫 "1" / "2"）——但长度必须为 1，避免误伤 "11"
+    m = _HEADING_BARE_RE.match(style_id)
+    if m:
+        return int(m.group(1))
+    # 末尾带数字的样式（如 "HeadingLevel3" / "MyTitle4" 之类兜底不做，避免误判正文）
+    return 0
+
+
+_BULLET_RE = re.compile(r"(?i)list\s*(?:paragraph\s*)?bullet|bullet|项目符号")
+_NUMBER_RE = re.compile(r"(?i)list\s*(?:paragraph\s*)?number|numbering|编号")
+_LISTISH_RE = re.compile(r"(?i)list\s*paragraph")
+
+
+def _list_kind(style_id: str) -> str:
+    """列表样式 → `ul` / `ol` / ""（非列表）。
+
+    `List Bullet` → ul，`List Number` → ol，裸 `List Paragraph` → ul（Word 默认项目符号）。
+    **判定顺序重要**：先判 Bullet/Number，再判 ListParagraph。
+    """
+    if not style_id:
+        return ""
+    if _BULLET_RE.search(style_id):
+        return "ul"
+    if _NUMBER_RE.search(style_id):
+        return "ol"
+    if _LISTISH_RE.search(style_id):
+        return "ul"
+    return ""
+
+
+def _run_text(run: ET.Element) -> tuple[str, int]:
+    """收集一个 run 的文本；返回 `(转义前的文本, 换行数)`。
+
+    `w:t` → 文字；`w:tab` → 空格；`w:br` / `w:cr` → 换行占位（由调用方插 `<br>`）。
+    **只取文本节点，绝不透传任何原始 XML。**
+    """
+    buf: list[str] = []
+    breaks = 0
+    for child in run:
+        tag = child.tag
+        if tag == _w("t"):
+            buf.append(child.text or "")
+        elif tag == _w("tab"):
+            buf.append("\t")
+        elif tag in (_w("br"), _w("cr")):
+            buf.append("\n")
+            breaks += 1
+        elif tag == _w("noBreakHyphen"):
+            buf.append("-")
+    return "".join(buf), breaks
+
+
+def _render_run(run: ET.Element, *, image_ctx: "_DocxImageCtx") -> str:
+    """单个 run → HTML 片段（加粗/斜体/下划线 + 内联图片）。文本一律转义。"""
+    rpr = run.find(_w("rPr"))
+    text, _breaks = _run_text(run)
+    out: list[str] = []
+    if text:
+        # 换行 → <br>（先整体转义，再按 \n 切，保证标签不被转义掉）
+        escaped = _escape(text)
+        seg = "<br>".join(part.replace("\t", " ") for part in escaped.split("\n"))
+        if rpr is not None:
+            # 加粗：<w:b/> 或 <w:b w:val="1|true|on">；w:val="0|false|off" 表示取消加粗
+            b = rpr.find(_w("b"))
+            if b is not None and _wval(b).lower() not in ("0", "false", "off"):
+                seg = f"<strong>{seg}</strong>"
+            i = rpr.find(_w("i"))
+            if i is not None and _wval(i).lower() not in ("0", "false", "off"):
+                seg = f"<em>{seg}</em>"
+            u = rpr.find(_w("u"))
+            # <w:u w:val="none"> 表示无下划线
+            if u is not None and _wval(u).lower() != "none":
+                seg = f"<u>{seg}</u>"
+        out.append(seg)
+    out.extend(image_ctx.render_run_images(run))
+    return "".join(out)
+
+
+class _DocxImageCtx:
+    """内联图片上下文：持有 zip、关系表，做**尺寸限额**与 base64 内联。
+
+    限额：单图 ≤ 5MB、总量 ≤ 20MB；超限**跳过该图**并在文档末尾记一条提示。
+    """
+
+    def __init__(self, zf: zipfile.ZipFile, rels: dict[str, str]):
+        self._zf = zf
+        self._rels = rels
+        self.total_bytes = 0
+        self.skipped: list[str] = []          # 跳过原因（每条对应一张图）
+
+    def _rel_target(self, rid: str) -> str:
+        target = self._rels.get(rid, "")
+        if not target:
+            return ""
+        if target.startswith("/"):
+            return target.lstrip("/")
+        # 关系里的 target 相对 word/ 目录
+        return "word/" + target
+
+    def render_run_images(self, run: ET.Element) -> list[str]:
+        out: list[str] = []
+        for drawing in run.iter(_w("drawing")):
+            for blip in drawing.iter(_a("blip")):
+                rid = blip.get(_r("embed")) or blip.get(_r("link")) or ""
+                if not rid:
+                    continue
+                piece = self._one_image(rid)
+                if piece:
+                    out.append(piece)
+        # VML 老式图片（w:pict/v:imagedata）
+        for pict in run.iter(_w("pict")):
+            for img in pict.iter():
+                if not img.tag.endswith("}imagedata"):
+                    continue
+                rid = img.get(_r("id")) or ""
+                if rid:
+                    piece = self._one_image(rid)
+                    if piece:
+                        out.append(piece)
+        return out
+
+    def _one_image(self, rid: str) -> str:
+        path = self._rel_target(rid)
+        if not path:
+            self.skipped.append("图片关系缺失")
+            return ""
+        try:
+            info = self._zf.getinfo(path)
+        except KeyError:
+            self.skipped.append("图片文件缺失")
+            return ""
+        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+        mime = DOCX_IMAGE_MIME.get(ext)
+        if not mime:
+            self.skipped.append(f"不支持的图片格式 {ext or '未知'}")
+            return ""
+        # svg/emf/wmf 浏览器支持不稳（svg 还可能内嵌脚本）→ 直接跳过，绝不给 XSS 留口
+        if mime in ("image/svg+xml", "image/emf", "image/wmf"):
+            self.skipped.append("该图片格式不支持在线预览")
+            return ""
+        size = info.file_size
+        if size > DOCX_MAX_IMAGE_BYTES:
+            self.skipped.append(f"单张图片超过 {DOCX_MAX_IMAGE_BYTES // (1024 * 1024)}MB")
+            return ""
+        if self.total_bytes + size > DOCX_MAX_IMAGE_TOTAL_BYTES:
+            self.skipped.append(f"内联图片总量超过 {DOCX_MAX_IMAGE_TOTAL_BYTES // (1024 * 1024)}MB")
+            return ""
+        try:
+            raw = self._zf.read(path)
+        except Exception:  # noqa: BLE001 - 损坏的 zip 成员
+            self.skipped.append("图片读取失败")
+            return ""
+        if not raw or len(raw) != size:  # 解压后大小与声明不符 → 可疑，跳过
+            self.skipped.append("图片数据异常")
+            return ""
+        self.total_bytes += len(raw)
+        b64 = base64.b64encode(raw).decode("ascii")
+        # 属性值里只有 mime（来自白名单字典）与 base64（字符集安全），仍统一走 _escape
+        return f'<img class="dsj-docx-img" alt="图片" src="data:{_escape(mime)};base64,{b64}">'
+
+
+def _render_paragraph(p: ET.Element, *, image_ctx: "_DocxImageCtx") -> str:
+    """段落 → `<h1..6>` / `<p>` / `<li>`。列表项由调用方包 `<ul>/<ol>`。"""
+    ppr = p.find(_w("pPr"))
+    style_id = _wval(ppr.find(_w("pStyle"))) if ppr is not None else ""
+    inner = "".join(_render_run(run, image_ctx=image_ctx) for run in p.findall(_w("r")))
+    # 超链接里的 run 是 w:hyperlink 的子节点，也要渲染（**只取文字，不输出 href**，避免 javascript: 注入）
+    for link in p.findall(_w("hyperlink")):
+        inner += "".join(_render_run(run, image_ctx=image_ctx) for run in link.findall(_w("r")))
+    level = _heading_level(style_id)
+    if level:
+        return f"<h{level}>{inner}</h{level}>"
+    # 空段落 → 保留间距
+    if not inner.strip():
+        return '<p class="dsj-docx-empty">&nbsp;</p>'
+    return f"<p>{inner}</p>"
+
+
+def _render_table(tbl: ET.Element, *, image_ctx: "_DocxImageCtx") -> tuple[str, bool]:
+    """表格 → `<table>`（首行进 `<thead>`）。`gridSpan` → colspan；`vMerge` 的延续单元格跳过。
+
+    返回 `(html, truncated)`。
+    """
+    rows = tbl.findall(_w("tr"))
+    truncated = len(rows) > DOCX_MAX_TABLE_ROWS
+    body_rows = rows[:DOCX_MAX_TABLE_ROWS]
+    out: list[str] = ['<table class="dsj-docx-table">']
+    head_done = False
+    for ridx, tr in enumerate(body_rows):
+        cells_html: list[str] = []
+        col = 0
+        cell_truncated = False
+        # 首行进 <thead>（首行即表头是 docx 的通用约定；w:tblHeader 标记的也可作表头，这里统一用首行）
+        cell_tag = "th" if ridx == 0 else "td"
+        for tc in tr.findall(_w("tc")):
+            tcpr = tc.find(_w("tcPr"))
+            colspan = 1
+            if tcpr is not None:
+                span = _wval(tcpr.find(_w("gridSpan")))
+                if span.isdigit() and int(span) > 1:
+                    colspan = min(int(span), DOCX_MAX_TABLE_COLS)
+                # vMerge 延续格（只有 w:vMerge 无 w:val 或 val=continue）→ 已被上方跨行吃掉，跳过
+                vmerge = tcpr.find(_w("vMerge"))
+                if vmerge is not None and _wval(vmerge).lower() not in ("restart",):
+                    continue
+            if col >= DOCX_MAX_TABLE_COLS:
+                cell_truncated = True
+                break
+            inner = _cell_html(tc, image_ctx=image_ctx)
+            span_attr = f' colspan="{colspan}"' if colspan > 1 else ""
+            cells_html.append(f"<{cell_tag}{span_attr}>{inner}</{cell_tag}>")
+            col += colspan
+        if cell_truncated:
+            truncated = True
+        row_html = "<tr>" + "".join(cells_html) + "</tr>"
+        if ridx == 0 and not head_done:
+            head_done = True
+            out.append("<thead>" + row_html + "</thead>")
+        else:
+            out.append(row_html)
+    out.append("</table>")
+    if truncated:
+        out.append(f'<p class="dsj-docx-truncated">表格过长，仅预览前 {DOCX_MAX_TABLE_ROWS} 行 / {DOCX_MAX_TABLE_COLS} 列</p>')
+    return "".join(out), truncated
+
+
+def _cell_html(tc: ET.Element, *, image_ctx: "_DocxImageCtx") -> str:
+    """单元格内容：拼接内部段落（保持粗体/图片）。单元格内只有一个空段落时输出空串。"""
+    parts: list[str] = []
+    for child in tc:
+        if child.tag == _w("p"):
+            piece = _render_paragraph(child, image_ctx=image_ctx)
+            if piece.startswith('<p class="dsj-docx-empty"'):
+                continue
+            # 单元格里用 <p> 会带大间距 → 去掉外层 p，保留内联格式
+            if piece.startswith("<p>") and piece.endswith("</p>"):
+                piece = piece[3:-4]
+            parts.append(piece)
+        elif child.tag == _w("tbl"):
+            nested, _t = _render_table(child, image_ctx=image_ctx)
+            parts.append(nested)
+    return "<br>".join(parts)
+
+
+def _extract_rels(zf: zipfile.ZipFile) -> dict[str, str]:
+    """读 `word/_rels/document.xml.rels` → {rId: target}。缺失/损坏 → 空表（图片全跳过，不影响正文）。"""
+    try:
+        raw = _safe_read_member(zf, "word/_rels/document.xml.rels")
+    except Exception:  # noqa: BLE001
+        return {}
+    rels: dict[str, str] = {}
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return {}
+    for rel in root.iter(f"{{{_PKG_REL_NS}}}Relationship"):
+        rid = rel.get("Id")
+        target = rel.get("Target")
+        if rid and target:
+            rels[rid] = target
+    return rels
+
+
+def _safe_read_member(zf: zipfile.ZipFile, name: str) -> bytes:
+    """读 zip 成员并做**解压大小上限**校验（防 zip 炸弹）。"""
+    info = zf.getinfo(name)
+    if info.file_size > DOCX_MAX_ZIP_MEMBER_BYTES:
+        raise AppError("RENDER_FAILED", "文档内部数据过大，无法在线预览", 422)
+    return zf.read(name)
+
+
+def render_docx(data: bytes) -> dict[str, Any]:
+    """docx → 单个「正文」sheet 的 HTML。**零依赖**（标准库 zipfile + ElementTree）。
+
+    返回 `{"html": str, "truncated": bool, "message": str}`。
+    失败（非 zip / 无 document.xml / XML 损坏）→ 抛 `AppError(RENDER_FAILED)`，由 `render_html` 转成
+    `supported=false`（**不 500**）。
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise AppError("RENDER_FAILED", "文档无法解析（可能已损坏、加密或不是真正的 docx）", 422,
+                       {"reason": type(exc).__name__}) from exc
+    try:
+        try:
+            xml_bytes = _safe_read_member(zf, "word/document.xml")
+        except KeyError as exc:
+            raise AppError("RENDER_FAILED", "文档结构不完整（缺少正文），请下载后用 Word 打开", 422) from exc
+        try:
+            root = ET.fromstring(xml_bytes)
+        except ET.ParseError as exc:
+            raise AppError("RENDER_FAILED", "文档内容损坏，无法解析", 422,
+                           {"reason": "ParseError"}) from exc
+        image_ctx = _DocxImageCtx(zf, _extract_rels(zf))
+        body = root.find(_w("body"))
+        blocks = list(body) if body is not None else []
+
+        parts: list[str] = []
+        truncated = False
+        rendered_blocks = 0
+        list_open: str | None = None    # 当前打开的列表标签 ("ul"/"ol")
+        pending_li: list[str] = []
+
+        def flush_list() -> None:
+            nonlocal list_open, pending_li
+            if list_open and pending_li:
+                parts.append(f"<{list_open}>" + "".join(f"<li>{x}</li>" for x in pending_li) + f"</{list_open}>")
+            list_open = None
+            pending_li = []
+
+        for blk in blocks:
+            if rendered_blocks >= DOCX_MAX_BLOCKS:
+                truncated = True
+                break
+            if blk.tag == _w("p"):
+                ppr = blk.find(_w("pPr"))
+                style_id = _wval(ppr.find(_w("pStyle"))) if ppr is not None else ""
+                kind = _list_kind(style_id)
+                if kind:
+                    rendered_blocks += 1
+                    if list_open != kind:
+                        flush_list()
+                        list_open = kind
+                    # 列表项内部：去掉外层 <p>，保留内联格式
+                    item = _render_paragraph(blk, image_ctx=image_ctx)
+                    if item.startswith("<p>"):
+                        item = item[3:-4]
+                    elif item.startswith('<p class="dsj-docx-empty"'):
+                        item = ""
+                    pending_li.append(item)
+                    continue
+                flush_list()
+                rendered_blocks += 1
+                parts.append(_render_paragraph(blk, image_ctx=image_ctx))
+            elif blk.tag == _w("tbl"):
+                flush_list()
+                rendered_blocks += 1
+                tbl_html, tbl_trunc = _render_table(blk, image_ctx=image_ctx)
+                parts.append(tbl_html)
+                truncated = truncated or tbl_trunc
+            else:
+                # sectPr 等非内容节点直接忽略
+                continue
+        flush_list()
+
+        if truncated:
+            parts.append(f'<p class="dsj-docx-truncated">文档较长，仅预览前 {DOCX_MAX_BLOCKS} 个段落/表格</p>')
+        if image_ctx.skipped:
+            reasons = sorted(set(image_ctx.skipped))
+            parts.append(
+                '<p class="dsj-docx-truncated">以下图片未在线预览：'
+                + _escape("；".join(reasons))
+                + "（请下载原文档查看）</p>"
+            )
+        body_html = "".join(parts)
+        if not body_html.strip():
+            body_html = '<p class="dsj-docx-empty">（文档无正文内容）</p>'
+        message = "" if not truncated else f"文档较长，仅预览前 {DOCX_MAX_BLOCKS} 个段落/表格"
+        return {"html": f'<div class="dsj-docx">{body_html}</div>', "truncated": truncated, "message": message}
+    finally:
+        try:
+            zf.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def render_html(db: Session, doc_id: int, user: CurrentUser) -> dict[str, Any]:
     """`GET /documents/{did}/render/html`：**只读 GET、幂等**。
 
-    超 20MB / 不支持的类型 → `supported=false` + 提示（**不静默失败**，前端降级为下载）。
+    分派：`xlsx/csv` → openpyxl/csv 表格；`docx` → 标准库 OOXML 解析（单个「正文」sheet）。
+    超 20MB / 不支持的类型 / 文件损坏 → `supported=false` + 提示（**不静默失败、不 500**，前端降级为下载）。
     """
     doc, _project, caps = get_document_or_404(db, doc_id, user, allow_trash=False)
     need_download = CAP_DOWNLOAD not in caps
     base = {"document_id": doc.id, "name": doc.name, "ext": doc.ext, "kind": doc.kind, "size": doc.size}
     if doc.ext not in SERVER_RENDER_EXTS:
         return {**base, "supported": False, "reason": "TYPE_NOT_SUPPORTED", "sheets": [],
-                "message": "该格式不支持服务端渲染，请下载后查看"}
+                "message": "该格式不支持在线预览，请下载后用本地软件打开"}
     if need_download:
         raise forbidden("无权预览该文档")
     if doc.size > MAX_DOC_PREVIEW_BYTES:
@@ -1938,6 +2386,33 @@ def render_html(db: Session, doc_id: int, user: CurrentUser) -> dict[str, Any]:
                 "limit_bytes": MAX_DOC_PREVIEW_BYTES,
                 "sheets": [], "message": f"文件超过 {MAX_DOC_PREVIEW_BYTES // (1024 * 1024)}MB，已提供下载"}
     data, _ = get_store().get(doc.object_key)
+
+    # ---- docx：损坏/非法文件一律降级为"仅下载"，**不抛 500** ----
+    if doc.ext == "docx":
+        try:
+            rendered = render_docx(data)
+        except AppError as exc:
+            doc.preview_status = "failed"
+            db.flush()
+            return {**base, "supported": False, "reason": "RENDER_FAILED", "sheets": [],
+                    "message": exc.message}
+        except Exception as exc:  # noqa: BLE001 - 兜底：任何意外都降级，绝不 500
+            doc.preview_status = "failed"
+            db.flush()
+            logger.warning("docx 渲染异常 doc_id=%s: %s", doc.id, exc)
+            return {**base, "supported": False, "reason": "RENDER_FAILED", "sheets": [],
+                    "message": "文档无法解析（可能已损坏），请下载后用本地软件打开"}
+        doc.preview_status = "ready"
+        db.flush()
+        sheet = {"name": "正文", "html": rendered["html"], "truncated": rendered["truncated"]}
+        out = {**base, "supported": True, "render": "server_html", "sheets": [sheet],
+               "limits": {"max_blocks": DOCX_MAX_BLOCKS,
+                          "max_image_bytes": DOCX_MAX_IMAGE_BYTES,
+                          "max_image_total_bytes": DOCX_MAX_IMAGE_TOTAL_BYTES}}
+        if rendered["message"]:
+            out["message"] = rendered["message"]
+        return out
+
     try:
         sheets = render_xlsx(data) if doc.ext == "xlsx" else render_csv(data)
         doc.preview_status = "ready"

@@ -14,6 +14,8 @@ class TaskCreateIn(BaseModel):
     category: str = "incident"
     resource_id: int | None = None
     project_id: int | None = None
+    # 归属的"期"（里程碑，docs/20 §3.2）：在专项里建任务时可直接落进某一期
+    phase_id: int | None = None
     owner_id: int | None = None
     collaborator_ids: list[int] = Field(default_factory=list)
     due_at: datetime | None = Field(default=None, description="截止时间；运维任务必填，不传默认当日 23:59")

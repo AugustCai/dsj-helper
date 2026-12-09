@@ -32,7 +32,20 @@
 > 已归档 / 已到期的专项，后端会把写类能力（upload/edit/delete_doc/purge_doc/manage_member/invite/manage_phase/link_task）全部剔除，
 > 前端**直接用返回的 capabilities 显隐即可，不要再自己判断 status**。
 
-**项目对象关键字段**：`id, code, name, description, owner_id, owner_name, status(active|expired|archived), duration_type(ongoing|fixed), start_at, end_at, leader_policy(supervise|assist), member_invite, resource_count, member_count, doc_count, storage_bytes, capabilities[], created_at, updated_at`
+**项目对象关键字段**：
+```
+id, code, name, description, owner_id, owner_name,
+status(DB 原值 active|expired|archived), effective_status(展示口径，含惰性派生的 expired),
+duration_type(ongoing|fixed), start_at, end_at, days_left,   ← days_left 负数=已超期
+leader_policy(supervise|assist), member_invite(bool),
+archived_at, archived_by, archive_note,
+resource_count, member_count, pending_member_count,
+doc_count, storage_bytes, storage_quota_bytes,     ← ✅ 已实现（未删文档计数 + 字节数 + 配额）
+my_capabilities[],   ← 列表页用；详情页另有同内容的 capabilities[]
+created_at, updated_at
+```
+> ⚠️ **状态展示请用 `effective_status`**（`status` 保留 DB 原值以兼容老筛选）。
+> ⚠️ `active_phase` / `task_open_count` **未实现**（不进本期）；期进度请调 `listPhases(projectId)` 取聚合的 `task_total/task_done/progress`。
 
 ---
 

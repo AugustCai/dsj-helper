@@ -9,7 +9,7 @@
     <div class="head">
       <span class="title">问题描述</span>
       <!-- AI 已澄清徽标（docs/19 §3.7.1）：仅提示，不阻塞任何操作 -->
-      <el-tooltip v-if="reviewStatus === 'completed'" :content="`AI 评审于 ${appliedText} 补充澄清了问题描述`" placement="top">
+      <el-tooltip v-if="reviewStatus === 'completed'" v-bind="TOOLTIP_DELAY" :content="`AI 于 ${appliedText} 补充澄清`" placement="top">
         <el-tag size="small" type="success" effect="plain" class="cleared-tag">
           <el-icon style="margin-right: 3px"><MagicStick /></el-icon>AI 已澄清
         </el-tag>
@@ -17,7 +17,7 @@
       <span class="spacer" />
       <template v-if="!editing">
         <!-- AI 评审入口（可选）：是否可用由后端 review.can_review 判定，前端不自行猜 -->
-        <el-tooltip :content="reviewInfo.can_review ? '让 AI 反问几个问题，把问题描述补清楚（可选）' : reviewInfo.can_review_reason || 'AI 评审不可用'" placement="top">
+        <el-tooltip v-bind="TOOLTIP_DELAY" :content="reviewInfo.can_review ? 'AI 反问几个问题帮你补清楚' : reviewInfo.can_review_reason || 'AI 评审不可用'" placement="top">
           <span class="btn-wrap">
             <el-button size="small" text type="primary" :icon="ChatDotRound" :disabled="!reviewInfo.can_review" @click="openReview">
               AI 评审
@@ -79,7 +79,8 @@
             <span class="text-3 fsize">{{ fmtSize(f.size) }}</span>
           </div>
 
-          <el-tooltip :content="f.is_image ? '查看大图' : '下载'" placement="top">
+          <!-- 图标按钮（查看大图 / 下载）用的是通用图标，没有 tooltip 就无文字线索 → 保留但走 DENSE 延迟 -->
+          <el-tooltip v-bind="TOOLTIP_DENSE" :content="f.is_image ? '查看大图' : '下载'" placement="top">
             <el-button
               size="small"
               text
@@ -109,6 +110,7 @@ import { fmtDate } from '@/utils/format'
 import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import TaskProblemReview from '@/components/task/TaskProblemReview.vue'
+import { TOOLTIP_DELAY, TOOLTIP_DENSE } from '@/utils/tooltip'
 
 export interface TaskFile {
   id: number

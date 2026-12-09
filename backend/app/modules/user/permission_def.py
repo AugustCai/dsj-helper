@@ -340,6 +340,9 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("task.list", sort=21, group_key="menu.task"),
     _leaf("task.template", sort=22, group_key="menu.task"),
     _leaf("report", sort=23, group_key="menu.task"),
+    # 需求 4a：专项管理从**顶层**移入「工作任务」分组下（用户要求"放到任务管理的子目录中"）。
+    # 只改菜单位置，**页面 key / 权限码全部不变**（历史授权继续有效）。
+    _leaf("proj.list", title="专项管理", icon="Flag", sort=24, group_key="menu.task"),
     # 数据资源
     _group("menu.resource", "数据资源", "Coin", 30),
     _leaf("res.list", sort=31, group_key="menu.resource"),
@@ -360,8 +363,7 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("ops.leave", sort=62, group_key="menu.ops"),
     _leaf("ops.duty", sort=63, group_key="menu.ops"),
     _leaf("ops.directory", sort=64, group_key="menu.ops"),
-    # 专项（顶层单项）
-    MenuDef(key="menu.proj.list", title="专项管理", icon="Flag", page_key="proj.list", sort=70),
+    # 专项：已移入「工作任务」分组（见上方 menu.task 分组的 `_leaf("proj.list", ...)`）
     # 应用导航（顶层单项）
     MenuDef(key="menu.app.home", title="应用导航", icon="Grid", page_key="app.home", sort=80),
     # 系统管理

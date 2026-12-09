@@ -588,7 +588,6 @@ class TestProjectCenterCatalog:
             assert key in pd.PAGE_BY_KEY, f"_SHARED_PAGE_KEYS 里的 {key} 不存在于 PAGES"
         for key in pd._OPERATOR_PAGE_KEYS:
             assert key in pd.PAGE_BY_KEY, f"_OPERATOR_PAGE_KEYS 里的 {key} 不存在于 PAGES"
-
     def test_proj_detail_has_no_derived_actions_in_defaults(self):
         """`proj.detail` 进默认页面集**不能**连带把它上面的动作码带进默认授权（D1）。"""
         leader_actions = {c for c in pd.ROLE_DEFAULT_CODES["leader"] if ":" in c and not c.startswith("menu:")}
@@ -598,9 +597,24 @@ class TestProjectCenterCatalog:
         assert not (operator_actions & forbidden), sorted(operator_actions & forbidden)
 
     def test_every_project_action_host_is_reachable(self):
-        """专项动作的宿主页面：`proj.detail` 的实现里必须有 `require_page("proj.detail")` 的接口。"""
+        """专项动作的宿主页面必须有"专项访问闸门"与服务动作闸门。
+
+        历史：这里曾断言 `require_page("proj.detail")` 字面量。第 9 轮改成 `require_project_access()`
+        ——因为 `proj.detail` 是**角色级**页面码，会让"被拉进专项的成员"全部 403（用户实测 bug）。
+        新闸门 = 持有 `proj.detail`/`proj.list` **或** 是任一专项 active 成员，对象级仍由 service 兜。
+        **断言实现意图（有闸门），不要断言具体函数名**，否则每次换闸门实现都要改契约测试。
+        """
         member_router = MODULES / "project" / "router_member.py"
         assert member_router.exists(), "router_member.py 缺失"
         text = member_router.read_text(encoding="utf-8")
-        assert 'require_page("proj.detail")' in text
+        assert "require_project_access()" in text, "成员接口缺少专项访问闸门"
         assert 'require_action("proj.member.manage"' in text
+        # 闸门模块本身要存在且语义正确（页面码 OR 成员身份）
+        gate = MODULES / "project" / "access.py"
+        assert gate.exists(), "access.py（专项访问闸门）缺失"
+        g = gate.read_text(encoding="utf-8")
+        assert "_is_project_member" in g and "has_page" in g, "闸门必须同时支持页面码与成员身份"
+
+
+def _all_shared_pages() -> list[str]:
+    return list(pd._SHARED_PAGE_KEYS) + list(pd._LEADER_ONLY_PAGE_KEYS)

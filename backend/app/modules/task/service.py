@@ -1196,6 +1196,7 @@ def create_task(
     template_code: str = tpl.DEFAULT_TEMPLATE_CODE,
     resource_id: int | None = None,
     project_id: int | None = None,
+    phase_id: int | None = None,
     owner_id: int | None = None,
     collaborator_ids: list[int] | None = None,
     due_at: datetime | None = None,
@@ -1268,6 +1269,7 @@ def create_task(
         template_code=code,
         resource_id=resource_id,
         project_id=project_id,
+        task_phase_id=int(phase_id) if phase_id else None,
         source=source if source in ("manual", "alert", "ai") else "manual",
         owner_id=owner_id or assignee_id or user.id,
         due_at=due_at,
@@ -1424,7 +1426,16 @@ def default_due_at() -> datetime:
 
 
 def _attach_file_to_task(db: Session, file_id: int, task_id: int, user_id: int) -> None:
-    """把已上传文件挂到任务（file_object.biz_type/biz_id）。"""
+    """把已上传文件挂到任务（file_object.biz_type/biz_id），并**搬进任务的存储目录**。
+
+    两步流程：附件在**建单前**上传（那时还没有 task_id，只能落在临时/根目录），
+    建单后由本函数完成"认领"。既然这一刻才知道归属，就顺手把字节 `relocate` 到
+    `projects/<pid>/task-<tid>/` 或 `tasks/<tid>/`（见 `core/storage_paths`），
+    这样数据卷里每个任务的附件各自成目录，便于定位、备份与按任务清理。
+
+    **失败不阻塞建单**：搬不动（存储异常）只 `logger.warning`，文件仍挂在任务上（key 不变、可正常下载），
+    只是没享受到目录隔离——不能因为"整理目录"把建单弄挂。
+    """
     try:
         from app.modules.file.models import FileObject
     except ImportError:  # pragma: no cover
@@ -1435,6 +1446,30 @@ def _attach_file_to_task(db: Session, file_id: int, task_id: int, user_id: int) 
     row.biz_type = "task"
     row.biz_id = task_id
     db.flush()
+    _relocate_task_file(db, row, task_id)
+
+
+def _relocate_task_file(db: Session, row: Any, task_id: int) -> None:
+    """把某个 file_object 的字节搬进它所属任务的目录（幂等；异常只 warn）。"""
+    try:
+        from app.core import storage_paths
+        from app.core.storage import get_store
+
+        project_id = None
+        try:
+            task = db.get(Task, int(task_id))
+            project_id = getattr(task, "project_id", None) if task is not None else None
+        except Exception:  # noqa: BLE001
+            project_id = None
+        prefix = storage_paths.project_task(project_id, task_id)
+        if not prefix:
+            return
+        new_key = get_store().relocate(row.object_key, prefix)
+        if new_key and new_key != row.object_key:
+            row.object_key = new_key
+            db.flush()
+    except Exception as exc:  # noqa: BLE001 - 整理目录失败不得影响业务
+        logger.warning("任务附件迁移到任务目录失败（file=%s task=%s）：%s", getattr(row, "id", "?"), task_id, exc)
 
 
 def _pending_receive_recipients(db: Session, user: CurrentUser) -> list[int]:

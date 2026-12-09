@@ -5,7 +5,7 @@
 期与里程碑在 `router_phase.py`。
 
 权限设计（docs/20 §4.1 / §4.3 双闸门）：
-- 路由层 `require_page("proj.detail")` / `require_action("proj.member.manage")`
+- 路由层 `require_project_access()` / `require_action("proj.member.manage")`
   只管"这个**角色**能不能做"；
 - "这个**人**能不能对**这个专项**做"由 `service._capability()` 在业务层判定（403）。
   **授了 proj.member.invite 的普通成员也只能邀请（进 pending）**，不能直接把人变 active。
@@ -25,7 +25,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.errors import validation_error
-from app.core.permissions import CurrentUser, require_action, require_page
+from app.core.permissions import CurrentUser, require_action
+from app.modules.project.access import require_project_access
 from app.db.session import get_db
 from app.modules.project import service
 from app.modules.project.schemas import MemberAddIn, MemberUpdateIn
@@ -38,7 +39,7 @@ router = APIRouter()
 def get_member_capabilities(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """返回当前用户在该专项的**角色能力快照**（docs/20 §3.10 / §4.3）。
 
@@ -68,7 +69,7 @@ def list_members(
     project_id: int,
     status: str | None = Query(default=None, description="active/pending/left；空=不含已移出"),
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """成员列表。
 
@@ -165,7 +166,7 @@ def remove_member(
 def leave_project(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """主动退出专项。**负责人不可退出**（422 `OWNER_CANNOT_LEAVE`，须先转移负责人）。
 

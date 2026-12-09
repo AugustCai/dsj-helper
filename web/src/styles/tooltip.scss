@@ -1,0 +1,84 @@
+/**
+ * 全局 Tooltip 治理（用户反馈：「Tooltip 显示消失太慢，内容太密集很影响显示体验」）
+ *
+ * ⚠️ **作用域铁律：只碰 tooltip，绝不碰下拉菜单**。
+ * Element Plus 里 `el-tooltip / el-select / el-dropdown / el-popover` 的浮层**都是 `.el-popper`**，
+ * 直接写 `.el-popper { max-width: … }` 会把 `el-select` 的选项也挤成 320px 窄条。
+ *
+ * 逐个验证过的"看起来能用、其实会误伤"的选择器（本项目 EP 2.14 实测）：
+ *
+ * | 选择器 | 为什么不能用 |
+ * |--------|--------------|
+ * | `.el-popper` | 命中全部浮层（下拉 / 气泡 / 菜单） |
+ * | `.el-tooltip__popper` | EP 2.x **已无此类名**，写了等于没写 |
+ * | `.el-tooltip` | ❌ **会误伤 el-select**：`ElSelect` 内部本身就渲染一个 `ElTooltip`，
+ *                     且其 `popper-class = [el-select__popper, props.popperClass]`；
+ *                     `props.popperClass` 会从**父级**（如 `.lib-head` 同级的 el-form-item）继承 class，
+ *                     最终下拉浮层实测 className = `el-popper is-pure is-light el-tooltip el-select__popper` |
+ * | `.el-popper.is-dark` | 只覆盖深色 tooltip；但 `el-popover` 默认浅色，而且无法约束内边距给 popover 单独设定 |
+ *
+ * **本文件使用的判别器**：真实 tooltip 的浮层是**空的 popper**（里面只有文字 + 箭头），
+ * 而 `el-select` / `el-dropdown` 的浮层一定带一个结构性子容器
+ * （`.el-select-dropdown` / `.el-dropdown-menu`）。用 `:has()` 排除它们即可精确命中 tooltip：
+ *
+ *   `.el-popper.is-dark:not(:has(.el-select-dropdown, .el-dropdown-menu))`
+ *     → 深色 tooltip（默认 effect=dark）
+ *   `.el-popper.is-light:not(:has(...)):not(.el-popover)`
+ *     → 少数显式 `effect="light"` 的 tooltip（排除 el-popover，它自带内边距样式）
+ *
+ * `:has()` 在 Chromium 105+ / Firefox 121+ / Safari 15.4+ 均支持；内网 Chrome 环境满足要求。
+ * 即使浏览器不支持 `:has()`，选择器整体失效（**退化为 Element Plus 默认样式**），
+ * 而不是误伤下拉 —— 失败方向是安全的。
+ */
+
+// 目录：
+// 1. 工具类变量（供变量复用）
+// 2. 最大宽度 + 换行
+// 3. 内边距 / 字号 / 行高
+// 4. 动画缩短
+// 5. 时序说明（CSS 做不到，见 src/utils/tooltip.ts）
+
+// ---------- 1. 选中器变量 ----------
+// Sass 变量集中定义，避免下面 4 组规则各写一遍长选择器导致漏改。
+// 说明：`:not(:has(...))` 里的结构子容器 = 下拉菜单/气泡菜单的特征元素。
+$exclude-dropdown: ':not(:has(.el-select-dropdown, .el-dropdown-menu, .el-select__wrapper))';
+$tooltip-dark: '.el-popper.is-dark#{$exclude-dropdown}';
+$tooltip-light: '.el-popper.is-light#{$exclude-dropdown}:not(.el-popover)';
+
+// ---------- 2. 最大宽度 + 换行：长文案不再撑成一条巨长的横条 ----------
+// 这是「内容太密集」的主要观感来源：默认 max-width 远超正文宽度，一句解释会横跨半个屏幕。
+#{$tooltip-dark},
+#{$tooltip-light} {
+  max-width: 320px;
+  // 长串英文/路径（如 SQL、表名）也必须能断行，否则会溢出到 320px 之外
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+// ---------- 3. 内边距 / 字号 / 行高：更紧凑，读得快 ----------
+#{$tooltip-dark},
+#{$tooltip-light} {
+  padding: 5px 9px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+// ---------- 4. 动画缩短：进 / 出都干脆 ----------
+// EP tooltip 的过渡类名默认是 `${namespace}-fade-in-linear` = `el-fade-in-linear`
+// （源码：`tooltip/src/content.vue` 的 `transitionClass`），其时长来自
+// `--el-transition-fade-linear: opacity var(--el-transition-duration-fast) linear`。
+// 这两个类只有 tooltip / popover 浮层使用；即便命中 popover 也只是让过渡更快，不改变样式。
+// 用 `!important` 是因为要覆盖内联在 `--el-transition-fade-linear` 上的时长。
+.el-fade-in-linear-enter-active,
+.el-fade-in-linear-leave-active {
+  transition-duration: 0.1s !important;
+}
+
+// ---------- 5. 时序（延迟）----------
+// `show-after` / `hide-after` 是组件 props，**CSS 做不到**：
+// 写 `transition-delay` 只会让"消失更慢"，与用户诉求正好相反（勿再尝试）。
+// 统一在 `src/utils/tooltip.ts` 里给出 TOOLTIP_DELAY / TOOLTIP_DENSE / TOOLTIP_INSTANT，
+// 由各密集区域用 `v-bind="TOOLTIP_xxx"` 展开到 `el-tooltip` 上。
+//
+// 也不要做"全局默认值注入"：ElTooltip 的 props 来自 `buildProps()` 的冻结默认值，
+// `app.config.globalProperties` 改不到子组件 props，EP 没有全局 tooltip 默认值入口。

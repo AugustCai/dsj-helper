@@ -18,7 +18,7 @@
       <el-button size="small" :icon="Share" v-has-perm="'task:share'" @click="emit('share')">分享</el-button>
     </div>
 
-    <h1 class="title">{{ task.title }}</h1>
+    <h1 class="title">{{ displayTitle }}</h1>
 
     <!-- 总体进度（docs/19 v1.1）：后端算好，前端只渲染 -->
     <div class="progress-bar-wrap">
@@ -59,13 +59,13 @@
 
             <!-- 责任与实施：责任人=接收人，实施人=被派发的处理人 -->
             <el-descriptions-item label="责任人">
-              <el-tooltip content="接收人：认领问题并负责最终确认关闭" placement="top">
+              <el-tooltip v-bind="TOOLTIP_DELAY" content="认领问题并最终确认关闭" placement="top">
                 <span :class="{ 'text-3': !task.received_by_name }">{{ task.received_by_name || '待接收' }}</span>
               </el-tooltip>
             </el-descriptions-item>
             <el-descriptions-item label="接收时间">{{ fmtTime(task.received_at) }}</el-descriptions-item>
             <el-descriptions-item label="实施人">
-              <el-tooltip content="被派发的处理人；未派发时由责任人自行处理" placement="top">
+              <el-tooltip v-bind="TOOLTIP_DELAY" content="负责实施的人；未派发时由责任人自办" placement="top">
                 <span :class="{ 'text-3': !task.assignee_name }">{{ task.assignee_name || '未派发' }}</span>
               </el-tooltip>
             </el-descriptions-item>
@@ -222,6 +222,7 @@ import { BellFilled, Plus, Refresh, Share } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { post } from '@/api/http'
+import { taskTitleWithProject, type ProjectNameMap } from '@/api/project'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
 import TaskFlowChart, { type FlowStep } from '@/components/task/TaskFlowChart.vue'
@@ -229,12 +230,30 @@ import TaskProblemCard from '@/components/task/TaskProblemCard.vue'
 import TaskProgressList from '@/components/task/TaskProgressList.vue'
 import TaskSubtaskPanel from '@/components/task/TaskSubtaskPanel.vue'
 import { fmtDate, fmtTime } from '@/utils/format'
+import { TOOLTIP_DELAY } from '@/utils/tooltip'
 
 const props = withDefaults(
-  defineProps<{ task: Record<string, any>; meId?: number; isAdmin?: boolean; refreshing?: boolean }>(),
-  { meId: undefined, isAdmin: false, refreshing: false },
+  defineProps<{
+    task: Record<string, any>
+    meId?: number
+    isAdmin?: boolean
+    refreshing?: boolean
+    /** 需求 4c：`project_id → 专项名` 映射（任务接口不带专项名，由父页面进页面时拉一次） */
+    projectNames?: ProjectNameMap | null
+  }>(),
+  { meId: undefined, isAdmin: false, refreshing: false, projectNames: null },
 )
 const emit = defineEmits<{ (e: 'updated', payload?: unknown): void; (e: 'share'): void; (e: 'step-click', step: FlowStep): void }>()
+
+/**
+ * 需求 4c：有归属专项时标题显示为「【专项名】原标题」。
+ *
+ * **只在展示层加前缀**，`task.title`（数据库里的原始标题）保持不变；
+ * 后端若直接在任务对象里带了 `project_name` 则优先用它，省掉一次映射查找。
+ */
+const displayTitle = computed(() =>
+  taskTitleWithProject(props.task?.title, props.task?.project_id, props.projectNames, props.task?.project_name),
+)
 
 const busy = ref('')
 const assignVisible = ref(false)

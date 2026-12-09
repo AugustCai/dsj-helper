@@ -1,4 +1,7 @@
 @use './tokens.scss';
+// Tooltip 全局治理：最大宽度 / 紧凑内边距 / 缩短动画。作用域仅限 `.el-tooltip` 与 `.is-dark`，
+// **不会**影响 el-select / el-dropdown 等其它 el-popper 浮层（原因见文件头注释）。
+@use './tooltip.scss';
 
 * { box-sizing: border-box; }
 

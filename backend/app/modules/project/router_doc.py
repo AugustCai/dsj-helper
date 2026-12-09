@@ -7,7 +7,7 @@
 2. 第二组 = `/projects/{project_id}/folders|documents|trash`；
 3. 第三组 = `/folders/{fid}`、`/documents/{did}/...`（不同前缀，不会被 `/projects/{id}` 抢）。
 
-鉴权一律"双闸门"：角色级 `require_page("proj.detail")` / `require_action("proj.doc.*")`，
+鉴权一律"双闸门"：角色级 `require_project_access()` / `require_action("proj.doc.*")`，
 对象级 `document_service._capability()`（非成员 404）。
 """
 from __future__ import annotations
@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError, not_found
 from app.core.pagination import make_page, parse_page
-from app.core.permissions import CurrentUser, require_action, require_page
+from app.core.permissions import CurrentUser, require_action
+from app.modules.project.access import require_project_access
 from app.core.storage import STREAM_CHUNK_BYTES
 from app.db.session import get_db
 from app.modules.project import document_service as svc
@@ -45,7 +46,7 @@ _SAFE_HEADERS = {
 
 # ====================================================================== 0. 类型字典（必须在最前）
 @router.get("/projects/doc-kinds")
-def get_doc_kinds(current: CurrentUser = Depends(require_page(PAGE))) -> dict[str, Any]:
+def get_doc_kinds(current: CurrentUser = Depends(require_project_access())) -> dict[str, Any]:
     """文件类型三档（**唯一事实来源**，前端不得硬编码扩展名，docs/20 §5.1）。
 
     `binary` 返回空数组：它是兜底档而不是枚举。
@@ -58,7 +59,7 @@ def get_doc_kinds(current: CurrentUser = Depends(require_page(PAGE))) -> dict[st
 def folder_tree(
     project_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     return svc.folder_tree(db, project_id, current)
 
@@ -88,7 +89,7 @@ def create_folder(
 def list_documents(
     project_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
     folder_id: int | None = Query(default=None),
     root_only: bool = Query(default=False, description="只看根目录文件（与 folder_id 互斥，folder_id 优先）"),
     kind: str | None = Query(default=None),
@@ -219,7 +220,7 @@ def delete_folder(
 def get_folder_rule(
     folder_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     out = svc.get_folder_rules(db, folder_id)
     return {"folder_id": folder_id, "rule": out or {}}
@@ -243,7 +244,7 @@ def set_folder_rule(
 def get_document(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     return svc.get_document(db, doc_id, current)
 
@@ -396,9 +397,12 @@ def _iter(fp):
 def render_html(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
 ) -> JSONResponse:
-    """xlsx / csv → HTML 表格（**已 html.escape**）；超 20MB → `supported=false` 让前端降级下载。"""
+    """xlsx / csv → HTML 表格；docx → HTML 正文（**均已 html.escape**，零依赖 OOXML 解析）。
+
+    超 20MB / 文件损坏 / 不支持的类型 → `supported=false` 让前端降级下载（**不 500**）。
+    """
     out = svc.render_html(db, doc_id, current)
     db.commit()
     return JSONResponse(out, headers=_SAFE_HEADERS)
@@ -450,7 +454,7 @@ def save_text_content(
 def list_versions(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
 ) -> Any:
@@ -464,7 +468,7 @@ def version_diff(
     doc_id: int,
     version: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
     to: int = Query(..., description="对比的目标版本号"),
 ) -> dict[str, Any]:
     return svc.version_diff(db, doc_id, version, to, current)
@@ -488,7 +492,7 @@ def get_version(
     doc_id: int,
     version: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     return svc.get_version(db, doc_id, version, current)
 
@@ -513,7 +517,7 @@ def acquire_lock(
 def read_lock(
     doc_id: int,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_page(PAGE)),
+    current: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """读锁状态（进编辑器前调用，`held=true` 时显示"X 正在编辑"）。"""
     return svc.read_lock(db, doc_id, current)

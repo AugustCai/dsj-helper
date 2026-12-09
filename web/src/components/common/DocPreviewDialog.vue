@@ -1,0 +1,378 @@
+<template>
+  <!--
+    ⚠️ `el-dialog` 是**单根组件**：它的渲染函数里的根就是 `<div class="el-overlay">`。
+    给 `<el-dialog class="xxx">` 传 class 会让 Vue 走"把 class 打到宿主元素、忽略组件自身的根"，
+    结果 overlay 内部只剩下一个空的 `.el-overlay-dialog`，**弹窗永远不会显示内容**（真实踩坑）。
+    所以弹窗类名必须通过官方 `class` 属性传（Element Plus 自己处理），不要写在标签上。
+  -->
+  <el-dialog
+    v-model="visible"
+    :title="doc ? doc.name : '文档预览'"
+    width="min(1180px, 94vw)"
+    top="4vh"
+    destroy-on-close
+    :class="'doc-preview-dialog'"
+    @closed="onClosed"
+  >
+    <template v-if="doc">
+      <!-- 元信息条：档位（F1 中文+说明）/ 大小 / 版本 / 修改人 / 修改时间 -->
+      <div class="dp-meta">
+        <!-- 档位说明是长文案（如「老版 Office 格式…不支持在线打开」），弹窗里不再用 tooltip；
+             正文区下方有常显的 `.dp-kind-hint` 说明条 -->
+        <el-tag size="small" :type="kindTagType(kindOfDoc(doc))" effect="plain">{{ kindLabel(kindOfDoc(doc)) }} · {{ extLabel(doc) }}</el-tag>
+        <span class="num text-3">{{ fmtBytes(doc.size) }}</span>
+        <span class="text-3">v{{ doc.current_version }}</span>
+        <span class="text-3">修改人：{{ doc.updated_by_name || doc.uploaded_by_name || '-' }}</span>
+        <RelativeTime :value="doc.updated_at || doc.created_at" />
+        <span v-if="doc.download_count != null" class="text-3">下载 {{ doc.download_count }} 次</span>
+        <div class="spacer" />
+        <!--
+          ⚠️ 必须 `canEdit && docEditable`：`canEdit` 只表示"这个人在本专项有 edit 能力"，
+          不表示"这个**文件类型**能编辑"。只用前者会让 xlsx/csv（可预览档）在预览窗里
+          出现「编辑」按钮，点下去编辑器又打不开（用户实测反馈的 bug）。
+        -->
+        <el-button v-if="canEdit && docEditable" size="small" type="primary" plain :icon="EditPen" @click="$emit('edit', doc)">编辑</el-button>
+        <el-button size="small" :icon="Download" :loading="downloading" @click="onDownload">下载</el-button>
+      </div>
+
+      <!-- 服务端渲染的表格：多 sheet 切换 -->
+      <div v-if="mode === 'sheet' && sheets.length" class="dp-tabs">
+        <el-tabs v-model="activeSheet" size="small">
+          <el-tab-pane v-for="(s, i) in sheets" :key="s.name + i" :label="s.name" :name="String(i)">
+            <div v-if="s.truncated" class="dp-trunc">
+              <el-alert type="warning" :closable="false" show-icon
+                :title="`工作表「${s.name}」仅预览前 ${limits?.max_rows || 5000} 行 / ${limits?.max_cols || 100} 列，完整内容请下载`" />
+            </div>
+            <!--
+              ⚠️ **全项目唯一允许 v-html 的地方**（docs/20 §6.2）：
+              这里的内容由服务端 `GET /documents/{id}/render/html` 生成，
+              服务端对每个单元格做了 `html.escape`（只输出文本节点，不输出 style/href），
+              前端拿到的就是"已转义的表格 HTML"。**绝不允许**把用户上传的原始 HTML
+              或任何前端拼接的字符串塞进 v-html（那是 XSS）。
+            -->
+            <div class="dp-sheet" v-html="s.html" />
+          </el-tab-pane>
+        </el-tabs>
+        <div class="dp-note text-3">
+          表格内容为只读预览；公式显示为「上次在 Excel 里保存时的计算结果」（服务端不重算）。
+        </div>
+      </div>
+
+      <!-- 图片 / PDF / HTML：走鉴权 blob（严禁 iframe src 直连 API） -->
+      <AuthBlobFrame
+        v-else-if="mode === 'blob'"
+        :key="`${doc.id}-${reloadKey}`"
+        :mime="doc.mime || ''"
+        :filename="doc.name"
+        :url="`/documents/${doc.id}/raw`"
+        height="72vh"
+        :mode="doc.ext === 'pdf' ? 'pdf' : undefined"
+        @error="onBlobError"
+      />
+
+      <!-- 纯文本：只读 <pre>（>1MB 也很快，不引 CodeMirror 的额外体积） -->
+      <div v-else-if="mode === 'text'" class="dp-text">
+        <div v-if="textLoading" class="dp-center"><el-icon class="is-loading"><Loading /></el-icon> 文本加载中…</div>
+        <pre v-else-if="textError" class="dp-pre dp-err">{{ textError }}</pre>
+        <template v-else>
+          <div v-if="textTruncated" class="dp-trunc">
+            <el-alert type="warning" :closable="false" show-icon title="文本较大，仅展示前 20 万字符，完整内容请下载" />
+          </div>
+          <pre class="dp-pre">{{ textContent }}</pre>
+        </template>
+      </div>
+
+      <!-- 不支持在线预览 / 加载失败：**必须给提示 + 下载按钮**，不能静默 -->
+      <div v-else class="dp-fallback">
+        <el-result :icon="mode === 'unsupported' ? 'info' : 'warning'" :title="fallbackTitle" :sub-title="fallbackSub">
+          <template #extra>
+            <el-button type="primary" :icon="Download" :loading="downloading" @click="onDownload">下载文件</el-button>
+            <el-button v-if="mode === 'failed'" @click="retryPreview">重试预览</el-button>
+          </template>
+        </el-result>
+      </div>
+    </template>
+
+    <div v-else class="dp-center"><el-icon class="is-loading"><Loading /></el-icon> 加载中…</div>
+  </el-dialog>
+</template>
+
+<script setup lang="ts">
+import { Download, EditPen, Loading } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+
+import { errorMessage } from '@/api/http'
+import {
+  downloadDocument,
+  fetchDocumentBlob,
+  getDocumentText,
+  renderDocumentHtml,
+  type ProjectDocument,
+  type SheetHtml,
+} from '@/api/project'
+import AuthBlobFrame from '@/components/common/AuthBlobFrame.vue'
+import RelativeTime from '@/components/common/RelativeTime.vue'
+import {
+  canEditDoc,
+  canPreviewDoc,
+  extLabel,
+  extNorm,
+  fmtBytes,
+  isImageDoc,
+  isTextKind,
+  kindLabel,
+  kindOfDoc,
+  renderOfDoc,
+} from '@/views/project/components/docMeta'
+
+/**
+ * 专项文档预览器（docs/20 §6.4 统一链路）。
+ *
+ * | 情况 | 渲染方式 |
+ * |------|----------|
+ * | `render=server_html`（xlsx/csv） | `GET /documents/{id}/render/html` → 多 sheet tab + v-html（**服务端已转义**） |
+ * | `render=native`（图片/PDF/HTML） | 鉴权 blob → `<img>` / `<iframe :src="blobUrl">` |
+ * | `render=editable`（纯文本） | 鉴权 blob → `blob.text()` → 只读 `<pre>` |
+ * | `render=client_mammoth`（docx，mammoth 未接入）/ `none` | 友好提示「暂不支持在线预览，请下载」+ 下载按钮 |
+ * | 失败 / 超限 | 降级为下载，**带提示**（不静默） |
+ *
+ * 所有字节都经 `api/project.ts` 的鉴权函数取得；objectURL 的生命周期在 `AuthBlobFrame`
+ * 内部释放，文本模式取完即 `blob.text()`，不留 objectURL。
+ */
+const props = defineProps<{
+  modelValue: boolean
+  doc: ProjectDocument | null
+  /** 是否可进入编辑（由父页面按 `capabilities.edit` 计算） */
+  canEdit?: boolean
+}>()
+
+/** 当前文档这个**文件类型**是否可编辑（与 `canEdit` 权限位是两件事：xlsx 可预览不可编辑） */
+const docEditable = computed(() => canEditDoc(props.doc))
+const emit = defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+  (e: 'edit', doc: ProjectDocument): void
+}>()
+
+const visible = computed({
+  get: () => props.modelValue,
+  set: (v: boolean) => emit('update:modelValue', v),
+})
+
+type Mode = 'blob' | 'sheet' | 'text' | 'unsupported' | 'failed' | 'idle'
+const mode = ref<Mode>('idle')
+const sheets = ref<SheetHtml[]>([])
+const limits = ref<{ max_rows: number; max_cols: number } | undefined>(undefined)
+const activeSheet = ref('0')
+const downloading = ref(false)
+const reloadKey = ref(0)
+const failMsg = ref('')
+
+const textContent = ref('')
+const textLoading = ref(false)
+const textError = ref('')
+const textTruncated = ref(false)
+/** 文本上限：前端只取前 20 万字符（超过的只读预览没有意义，反而卡死浏览器） */
+const TEXT_PREVIEW_MAX = 200000
+let disposed = false
+let seq = 0
+
+const fallbackTitle = computed(() => (mode.value === 'failed' ? '预览失败' : '该格式暂不支持在线预览'))
+const fallbackSub = computed(() => {
+  if (mode.value === 'failed') return failMsg.value || '文件读取失败，可能已损坏或超出在线预览上限，请下载查看。'
+  return `「${extLabel(props.doc)}」文件需要下载后用本地软件打开。`
+})
+
+function kindTagType(k: string): 'primary' | 'success' | 'warning' | 'info' {
+  if (k === 'editable') return 'primary'
+  if (k === 'preview') return 'success'
+  if (k === 'legacy') return 'warning'
+  return 'info'
+}
+
+/** 依据后端口径决定渲染方式 */
+function resolveMode(doc: ProjectDocument | null): Mode {
+  if (!doc) return 'idle'
+  if (!canPreviewDoc(doc)) return 'unsupported'
+  const render = renderOfDoc(doc)
+  if (render === 'server_html') return 'sheet'
+  // 文本档必须最先判定：字典里文本没有 `render` 条目（= 'none'），不能落到 `unsupported`
+  if (isTextKind(doc)) return 'text'
+  if (render === 'editable') return 'text'
+  // 图片 / PDF：鉴权 blob → 浏览器原生渲染
+  if (isImageDoc(doc) || extNorm(doc?.ext) === 'pdf') return 'blob'
+  if (render === 'native') return 'blob'
+  return 'unsupported'
+}
+
+async function loadText(doc: ProjectDocument) {
+  const my = ++seq
+  textLoading.value = true
+  textError.value = ''
+  textContent.value = ''
+  textTruncated.value = false
+  try {
+    // 优先走 `GET /documents/{id}/content`：它做了编码探测（utf-8 → gb18030）与 BOM/换行处理，
+    // 中文文本不会乱码。但该接口需要 `edit` 能力（只读成员/viewer 会被 403）→ 回退鉴权 blob。
+    let raw = ''
+    try {
+      const content = await getDocumentText(doc.id)
+      if (my !== seq || disposed) return
+      raw = content.text || ''
+      textTruncated.value = !!content.truncated || raw.length > TEXT_PREVIEW_MAX
+    } catch {
+      const blob = await fetchDocumentBlob(doc.id)
+      if (my !== seq || disposed) return
+      raw = await blob.text()
+      textTruncated.value = raw.length > TEXT_PREVIEW_MAX
+    }
+    if (my !== seq || disposed) return
+    textContent.value = raw.length > TEXT_PREVIEW_MAX ? raw.slice(0, TEXT_PREVIEW_MAX) : raw
+  } catch (e) {
+    if (my !== seq || disposed) return
+    textError.value = `文本加载失败：${errorMessage(e)}。可改用「下载」查看原文件。`
+  } finally {
+    if (my === seq) textLoading.value = false
+  }
+}
+
+async function loadSheets(doc: ProjectDocument) {
+  const my = ++seq
+  try {
+    const res = await renderDocumentHtml(doc.id)
+    if (my !== seq || disposed) return
+    if (!res.supported || !res.sheets?.length) {
+      // 服务端明确不支持 / 渲染失败：降级为下载，**必须有提示**
+      mode.value = 'failed'
+      failMsg.value = res.message || res.reason || '服务端未能渲染该表格（可能文件损坏或超过预览上限），请下载查看。'
+      return
+    }
+    sheets.value = res.sheets
+    limits.value = res.limits
+    activeSheet.value = '0'
+  } catch (e) {
+    if (my !== seq || disposed) return
+    mode.value = 'failed'
+    failMsg.value = `表格渲染失败：${errorMessage(e)}。请下载查看。`
+  }
+}
+
+function init() {
+  const doc = props.doc
+  if (!doc || !props.modelValue) return
+  sheets.value = []
+  failMsg.value = ''
+  const m = resolveMode(doc)
+  mode.value = m
+  if (m === 'sheet') void loadSheets(doc)
+  else if (m === 'text') void loadText(doc)
+}
+
+watch(
+  () => [props.modelValue, props.doc?.id],
+  () => {
+    if (props.modelValue) init()
+  },
+  { immediate: true },
+)
+
+async function onDownload() {
+  const doc = props.doc
+  if (!doc) return
+  downloading.value = true
+  try {
+    await downloadDocument(doc.id, doc.name)
+    ElMessage.success(`已开始下载「${doc.name}」`)
+  } catch (e) {
+    ElMessage.error(`下载失败：${errorMessage(e)}`)
+  } finally {
+    downloading.value = false
+  }
+}
+
+/** blob 模式加载失败：把预览降级成"下载提示"（含原因），不让用户面对一个白框 */
+function onBlobError(msg: string) {
+  failMsg.value = `预览加载失败：${msg}。可能文件较大或格式异常，请下载查看。`
+  mode.value = 'failed'
+}
+
+function retryPreview() {
+  reloadKey.value++
+  init()
+}
+
+/** 关闭时清理：文本/表格数据丢弃（objectURL 由 AuthBlobFrame 卸载时释放） */
+function onClosed() {
+  sheets.value = []
+  textContent.value = ''
+  textError.value = ''
+  failMsg.value = ''
+  mode.value = 'idle'
+}
+
+onBeforeUnmount(() => {
+  disposed = true
+})
+</script>
+
+<style scoped lang="scss">
+.dp-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  background: var(--dsj-bg);
+  border-radius: var(--dsj-radius-sm);
+  font-size: 12px;
+}
+.dp-center {
+  padding: 60px 0;
+  text-align: center;
+  color: var(--dsj-text-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.dp-tabs :deep(.el-tabs__content) { padding-top: 4px; }
+.dp-sheet {
+  max-height: 64vh;
+  overflow: auto;
+  border: 1px solid var(--dsj-border);
+  border-radius: var(--dsj-radius-sm);
+  :deep(table) { border-collapse: collapse; font-size: 12px; }
+  :deep(td),
+  :deep(th) {
+    border: 1px solid var(--dsj-border);
+    padding: 3px 8px;
+    white-space: nowrap;
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :deep(th) { background: #fafbfc; font-weight: 600; position: sticky; top: 0; z-index: 1; }
+}
+.dp-trunc { margin-bottom: 8px; }
+.dp-note { font-size: 12px; margin-top: 8px; }
+.dp-text {
+  max-height: 70vh;
+  overflow: auto;
+  border: 1px solid var(--dsj-border);
+  border-radius: var(--dsj-radius-sm);
+  background: #fff;
+}
+.dp-pre {
+  margin: 0;
+  padding: 12px;
+  font-family: var(--dsj-font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--dsj-text-1);
+}
+.dp-err { color: var(--dsj-danger); }
+.dp-fallback { padding: 24px 0; }
+</style>

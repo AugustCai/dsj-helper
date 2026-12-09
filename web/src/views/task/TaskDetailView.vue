@@ -19,6 +19,7 @@
       :me-id="auth.user?.id"
       :is-admin="auth.isAdmin"
       :refreshing="opsRefreshing"
+      :project-names="projectNames"
       @updated="onOpsUpdated"
       @share="shareVisible = true"
     />
@@ -42,7 +43,8 @@
             <span class="unsaved">● 有未提交修改</span>
           </el-tooltip>
         </div>
-        <h1 class="sb-title">{{ task.title }}</h1>
+        <!-- 需求 4c：有归属专项时显示「【专项名】原标题」（仅展示层，task.title 不变） -->
+        <h1 class="sb-title">{{ displayTitle }}</h1>
       </div>
       <div class="sb-actions">
         <el-dropdown trigger="click" @command="changeStatus">
@@ -400,6 +402,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { del, errorMessage, get, post, put } from '@/api/http'
+import { projectNameMap, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import DiffView from '@/components/markdown/DiffView.vue'
 import MarkdownEditor from '@/components/markdown/MarkdownEditor.vue'
@@ -424,6 +427,16 @@ const taskId = computed(() => Number(route.params.id))
 const loading = ref(false)
 const opsRefreshing = ref(false)
 const task = ref<any>(null)
+
+/* ------------------------------------------------ 专项名映射（需求 4c）
+ * 任务接口只返回 `project_id`、不返回 `project_name`，这里拉一次全量专项做 `id → name` 缓存，
+ * 供标题前缀 `displayTitle` 与 `TaskOpsDetail` 使用。没有 `proj.list` 页面码的角色会 403，
+ * `projectNameMap()` 内部已吞掉错误 → 退化为"不加前缀"（他本来也看不到那个专项）。
+ */
+const projectNames = ref<ProjectNameMap>(new Map())
+const displayTitle = computed(() =>
+  taskTitleWithProject(task.value?.title, task.value?.project_id, projectNames.value, task.value?.project_name),
+)
 
 /** 运维任务走结构化详情；专项任务沿用原 Markdown 协作视图（docs/18 D13） */
 const isOpsTask = computed(() => (task.value?.task_type || 'ops') === 'ops')
@@ -1135,6 +1148,7 @@ watch(tab, async (v) => {
 })
 
 onMounted(async () => {
+  projectNameMap().then((m) => (projectNames.value = m))
   await loadTask()
   startPollOnly()
   if (task.value) {

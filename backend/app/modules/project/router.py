@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import validation_error
 from app.core.pagination import make_page, parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_action, require_page
+from app.modules.project.access import require_project_access
 from app.db.session import get_db
 from app.modules.project import service
 from app.modules.project.schemas import (
@@ -43,6 +44,7 @@ def _one(db: Session, project, user: CurrentUser, *, with_members: bool = False)
     """
     member_map = service._user_map(db, {project.owner_id})
     rc, mc, pc = service._counts(db, [project.id])
+    doc_cnt, doc_bytes = service._doc_stats(db, [project.id])
     caps = sorted(service._capability(db, project, user))
     data = service.serialize_project(
         db,
@@ -52,6 +54,8 @@ def _one(db: Session, project, user: CurrentUser, *, with_members: bool = False)
         member_count=mc.get(project.id, 0),
         pending_member_count=pc.get(project.id, 0),
         capabilities=caps,
+        doc_count=doc_cnt.get(project.id, 0),
+        storage_bytes=doc_bytes.get(project.id, 0),
     )
     data["capabilities"] = caps
     if with_members:
@@ -131,7 +135,7 @@ def create_project(
 def get_project(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> dict[str, Any]:
     """专项详情（含成员与能力快照）。不可见 → 404（防探测）。"""
     project = service.get_project(db, project_id, user)
@@ -208,12 +212,31 @@ def renew_project(
     return _one(db, project, user)
 
 
+# ------------------------------------------------------------------ 动态时间线
+@router.get("/projects/{project_id}/logs")
+def list_project_logs(
+    project_id: int,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(require_project_access()),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+) -> Any:
+    """专项动态（docs/20 §9.1）：由既有数据聚合，供概览页时间线使用。
+
+    注意**必须在 `/projects/{project_id}` 系列之后、但本文件内无冲突**（`logs` 是静态子路径，
+    若将来新增 `/projects/{project_id}/{something}` 动态路由，仍要保证静态路由在前）。
+    """
+    params = parse_page(page=page, page_size=page_size)
+    items, total = service.list_logs(db, project_id, user, page=params.page, page_size=params.limit)
+    return make_page(items, total, params)
+
+
 # ------------------------------------------------------------------ 纳管资源
 @router.get("/projects/{project_id}/resources")
 def list_project_resources(
     project_id: int,
     db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_page("proj.detail")),
+    user: CurrentUser = Depends(require_project_access()),
 ) -> list[dict]:
     return service.list_project_resources(db, project_id, user)
 

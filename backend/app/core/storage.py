@@ -21,6 +21,8 @@ from __future__ import annotations
 import hashlib
 import io
 import mimetypes
+import re
+import shutil
 import os
 import uuid
 from dataclasses import dataclass
@@ -29,6 +31,9 @@ from typing import BinaryIO, Protocol
 
 from app.core.config import settings
 from app.core.errors import AppError
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 ALLOWED_IMAGE_MIME = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"}
 # 流式复制的分块大小（1MB）：500MB 文件也只占 1MB 缓冲
@@ -53,13 +58,15 @@ class StoredFile:
 class FileStore(Protocol):
     backend: str
 
-    def put(self, data: bytes, filename: str, mime: str | None = None) -> StoredFile: ...
-    def put_stream(self, fp: BinaryIO, filename: str, mime: str | None = None, *, size: int | None = None) -> StoredFile: ...
+    def put(self, data: bytes, filename: str, mime: str | None = None, *, prefix: str | None = None) -> StoredFile: ...
+    def put_stream(self, fp: BinaryIO, filename: str, mime: str | None = None, *, size: int | None = None,
+                   prefix: str | None = None) -> StoredFile: ...
     def get(self, key: str) -> tuple[bytes, str]: ...
     def open_stream(self, key: str) -> BinaryIO: ...
     def exists(self, key: str) -> bool: ...
     def delete(self, key: str) -> None: ...
     def presigned_url(self, key: str, expires_sec: int = 600) -> str | None: ...
+    def relocate(self, key: str, prefix: str | None) -> str: ...
 
 
 def upload_limit(kind: str = KIND_FILE) -> int:
@@ -75,9 +82,45 @@ def _human_mb(n: int) -> str:
     return f"{n // (1024 * 1024)}MB" if n % (1024 * 1024) == 0 else f"{n / 1024 / 1024:.1f}MB"
 
 
-def _object_key(filename: str) -> str:
+def _object_key(filename: str, prefix: str | None = None) -> str:
+    """生成对象 key：`[prefix/]<uuid><ext>`。
+
+    `prefix` 是**虚拟目录**（如 `projects/12/docs`、`tasks/88/attachments`），用于把不同业务、
+    不同专项/任务的文件**在存储层就分开**，而不是全部平铺在一个目录里（用户需求："真实路径也要加上对应路径"）。
+    对本地存储它直接变成多级目录；对 MinIO 它是 key 前缀（对象存储本身就是扁平的，前缀即"目录"）。
+
+    `prefix` 只允许 `[A-Za-z0-9._-]` 的分段（不含 `..`），避免路径穿越——**外部传进来的 id/名称绝不能直接拼**。
+    """
     ext = Path(filename or "").suffix.lower()[:10]
-    return f"{uuid.uuid4().hex}{ext}"
+    base = f"{uuid.uuid4().hex}{ext}"
+    clean = sanitize_prefix(prefix)
+    return f"{clean}/{base}" if clean else base
+
+
+_PREFIX_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def sanitize_prefix(prefix: str | None) -> str:
+    """校验并归一对象 key 前缀（虚拟目录）。
+
+    - 空 → 返回 ""（保持旧行为：平铺在根目录）；
+    - 每段必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`，**拒绝 `..`、绝对路径、空段、控制字符**；
+    - 段数上限 6，总长上限 200（防超长 key 触发文件系统/对象存储限制）。
+
+    非法前缀直接抛 `INVALID_KEY`（宁可报错，也不要"以为分好了目录其实没分"）。
+    """
+    if not prefix:
+        return ""
+    raw = str(prefix).strip().strip("/")
+    if not raw:
+        return ""
+    segs = raw.split("/")
+    if len(segs) > 6 or len(raw) > 200:
+        raise AppError("INVALID_KEY", "对象 key 前缀层级或长度超限", 400, {"prefix": raw[:120]})
+    for seg in segs:
+        if seg in ("", ".", "..") or not _PREFIX_SEG_RE.match(seg):
+            raise AppError("INVALID_KEY", "非法的对象 key 前缀分段", 400, {"prefix": raw[:120], "segment": seg[:64]})
+    return "/".join(segs)
 
 
 def validate_upload(filename: str, mime: str | None, size: int, is_image: bool = False, *, kind: str = KIND_FILE) -> str:
@@ -169,13 +212,30 @@ class LocalFileStore:
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
-        if not key or "/" in key or ".." in key:
-            raise AppError("INVALID_KEY", "非法的对象 key", 400)
-        return self.base_dir / key
+        """key → 本地路径。**允许带目录**（`projects/12/docs/xxx.md`），但必须落在 base_dir 内。
 
-    def put(self, data: bytes, filename: str, mime: str | None = None) -> StoredFile:
-        key = _object_key(filename)
+        历史上这里硬性禁止 `/`，是因为所有文件都平铺在根目录；本轮按业务分目录后放开，
+        但仍用 `resolve()` + 前缀比对防路径穿越（`../../etc/passwd` 之类）。
+        """
+        if not key or ".." in key or key.startswith("/") or "\x00" in key:
+            raise AppError("INVALID_KEY", "非法的对象 key", 400)
+        target = (self.base_dir / key).resolve()
+        base = self.base_dir.resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            raise AppError("INVALID_KEY", "对象 key 越界", 400) from None
+        return target
+
+    def _ensure_parent(self, path: Path) -> None:
+        """多级目录按需创建（`put` 写分目录时父目录可能不存在）。"""
+        if path.parent != self.base_dir:
+            path.parent.mkdir(parents=True, exist_ok=True)
+
+    def put(self, data: bytes, filename: str, mime: str | None = None, *, prefix: str | None = None) -> StoredFile:
+        key = _object_key(filename, prefix)
         path = self._path(key)
+        self._ensure_parent(path)
         _write_or_fail(path, data)
         return StoredFile(
             key=key,
@@ -186,15 +246,18 @@ class LocalFileStore:
         )
 
     def put_stream(
-        self, fp: BinaryIO, filename: str, mime: str | None = None, *, size: int | None = None
+        self, fp: BinaryIO, filename: str, mime: str | None = None, *, size: int | None = None,
+        prefix: str | None = None
     ) -> StoredFile:
         """流式落盘：1MB 分块写临时文件，**不整体读入内存**。
 
         `size` 给定时校验实际字节数（防 Content-Length 撒谎）；写完原子改名，避免半截文件。
+        `prefix` 见 `_object_key()`：业务按专项/任务分目录。
         """
-        key = _object_key(filename)
+        key = _object_key(filename, prefix)
         path = self._path(key)
-        tmp = path.with_name(f".{key}.part")
+        self._ensure_parent(path)
+        tmp = path.with_name(f".{key.rsplit('/', 1)[-1]}.part")
         try:
             with tmp.open("wb") as out:
                 total, sha = _hash_and_copy(fp, out, max_bytes=size)
@@ -256,6 +319,36 @@ class LocalFileStore:
     def presigned_url(self, key: str, expires_sec: int = 600) -> str | None:
         return None
 
+    def relocate(self, key: str, prefix: str | None) -> str:
+        """把已有对象**移动到新的虚拟目录**，返回新 key（内容不变，只换位置）。
+
+        用途：任务附件/图片是"先上传拿到 file_id、建单后才拿到 task_id"的两步流程，
+        上传时还不知道该放哪个任务目录。建单/挂接完成后调本方法把字节搬到 `tasks/<tid>/`。
+
+        - 已在新目录（或 prefix 为空）→ 原样返回，**幂等**；
+        - 目标已存在同名 key（几乎不可能，uuid）→ 直接覆盖；
+        - 跨盘失败时**保留旧文件并抛错**，绝不让调用方拿到一个指向空位置的 key。
+        """
+        clean = sanitize_prefix(prefix)
+        if not clean:
+            return key
+        src = self._path(key)
+        if not src.exists():
+            # 对象已不存在（历史数据/已删）→ 不动，返回原 key，由调用方决定如何处理
+            return key
+        if key.startswith(clean + "/"):
+            return key
+        filename = key.rsplit("/", 1)[-1]
+        dst_key = f"{clean}/{uuid.uuid4().hex}{Path(filename).suffix.lower()[:10]}"
+        dst = self._path(dst_key)
+        self._ensure_parent(dst)
+        try:
+            shutil.move(str(src), str(dst))
+        except OSError as exc:
+            raise AppError("STORAGE_WRITE_FAILED", f"对象移动失败：{exc.strerror or exc}", 500,
+                           {"from": key, "to": dst_key}) from exc
+        return dst_key
+
 
 class S3FileStore:
     """生产实现：MinIO（S3 兼容）。开发机无法拉取镜像，因此未做本地联调；接口与 LocalFileStore 一致。"""
@@ -275,16 +368,17 @@ class S3FileStore:
         if not self.client.bucket_exists(self.bucket):
             self.client.make_bucket(self.bucket)
 
-    def put(self, data: bytes, filename: str, mime: str | None = None) -> StoredFile:
+    def put(self, data: bytes, filename: str, mime: str | None = None, *, prefix: str | None = None) -> StoredFile:
         import io
 
-        key = _object_key(filename)
+        key = _object_key(filename, prefix)
         mime = mime or "application/octet-stream"
         self.client.put_object(self.bucket, key, io.BytesIO(data), len(data), content_type=mime)
         return StoredFile(key=key, size=len(data), sha256=hashlib.sha256(data).hexdigest(), mime=mime, filename=filename)
 
     def put_stream(
-        self, fp: BinaryIO, filename: str, mime: str | None = None, *, size: int | None = None
+        self, fp: BinaryIO, filename: str, mime: str | None = None, *, size: int | None = None,
+        prefix: str | None = None
     ) -> StoredFile:
         """流式上传到 MinIO：先落本地临时文件（边写边算 sha256/大小），再 `fput_object` 上传。
 
@@ -294,7 +388,7 @@ class S3FileStore:
         import tempfile
 
         mime = mime or "application/octet-stream"
-        key = _object_key(filename)
+        key = _object_key(filename, prefix)
         tmp_path: str | None = None
         try:
             with tempfile.NamedTemporaryFile(prefix=".dsj-upload-", suffix=Path(filename or "").suffix[:10], delete=False) as tmp:
@@ -345,6 +439,30 @@ class S3FileStore:
         from datetime import timedelta
 
         return self.client.presigned_get_object(self.bucket, key, expires=timedelta(seconds=expires_sec))
+
+    def relocate(self, key: str, prefix: str | None) -> str:
+        """MinIO 侧"移动"= copy_object + remove_object（S3 没有真正的 rename）。
+
+        先复制成功再删旧的，**顺序不能反**——反了会在复制失败时丢掉唯一副本。
+        """
+        clean = sanitize_prefix(prefix)
+        if not clean or key.startswith(clean + "/"):
+            return key
+        try:
+            if not self.exists(key):
+                return key
+            filename = key.rsplit("/", 1)[-1]
+            dst_key = f"{clean}/{uuid.uuid4().hex}{Path(filename).suffix.lower()[:10]}"
+            from minio.commonconfig import CopySource
+
+            self.client.copy_object(self.bucket, dst_key, CopySource(self.bucket, key))
+            try:
+                self.client.remove_object(self.bucket, key)
+            except Exception as exc:  # noqa: BLE001 - 删源失败不影响正确性（只是多留一份）
+                logger.warning("relocate 删除原对象失败（已复制成功）：%s", exc)
+            return dst_key
+        except Exception as exc:  # noqa: BLE001
+            raise AppError("STORAGE_WRITE_FAILED", f"对象移动失败：{exc}", 500, {"from": key}) from exc
 
 
 _store: FileStore | None = None

@@ -112,7 +112,7 @@
               />
               <el-icon v-else class="sf-doc"><Document /></el-icon>
               <a class="sf-name" href="javascript:void(0)" @click="onOpen(s, f)">{{ f.name || `#${f.id}` }}</a>
-              <el-tooltip :content="f.is_image ? '查看大图' : '下载'" placement="top">
+              <el-tooltip v-bind="TOOLTIP_DENSE" :content="f.is_image ? '查看大图' : '下载'" placement="top">
                 <el-button
                   size="small"
                   text
@@ -276,6 +276,7 @@ import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { fmtTime } from '@/utils/format'
+import { TOOLTIP_DENSE } from '@/utils/tooltip'
 
 export interface SubtaskFile {
   id: number

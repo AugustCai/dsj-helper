@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import AppError
+from app.core.logging import get_logger
 from app.core.pagination import parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_action, require_admin, require_page
 from app.core.timeutil import to_utc
@@ -61,6 +62,8 @@ from app.modules.task.schemas import (
 )
 
 router = APIRouter()
+
+logger = get_logger(__name__)
 
 
 def _client_ip(request: Request) -> str | None:
@@ -171,6 +174,7 @@ async def create_task(
         template_code=payload.template_code,
         resource_id=payload.resource_id,
         project_id=payload.project_id,
+        phase_id=payload.phase_id,
         owner_id=payload.owner_id,
         collaborator_ids=payload.collaborator_ids,
         due_at=_aware(payload.due_at),
@@ -218,6 +222,17 @@ async def create_task(
             db.flush()
     db.commit()
     db.refresh(row)
+    # 建单时若已归入某一"期"（里程碑），立刻重算该期计数（docs/20 §7.1）。
+    # 与任务流转的钩子同一口径：**失败只 warn，不影响建单结果**。
+    if getattr(row, "task_phase_id", None):
+        try:
+            from app.modules.project.phase_service import on_task_phase_changed
+
+            on_task_phase_changed(db, row.id)
+            db.commit()
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.warning("建单后期进度重算失败（task=%s）：%s", row.id, exc)
     out = service.serialize_detail(db, row, current)
     out["ai"] = ai_result
     return out

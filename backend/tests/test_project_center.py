@@ -615,3 +615,134 @@ class TestMigrationContract:
         assert {"duration_type", "archived_at", "archived_by", "archive_note", "leader_policy", "member_invite"} == project_cols
         assert {"status", "invited_by", "left_at", "note"} == member_cols
         assert mod.TASK_PHASE_INDEX == "idx_task_phase"
+
+
+# ====================================================================== 9. 动态时间线（/projects/{id}/logs）
+class TestProjectLogs:
+    """动态时间线由既有数据聚合（不建 project_log 表，docs/20 §3.9）。"""
+
+    def test_logs_include_create_and_member(self, env, client):
+        db = env["db"]
+        p = _make_project(db, env["owner"].id, name="日志专项")
+        _login_as(client, db, env["owner"])
+        r = client.get(f"/api/v1/projects/{p.id}/logs")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        actions = {e["action"] for e in body["items"]}
+        assert "create" in actions
+        # 负责人建专项时自动成为成员 → 必然有一条 member_add
+        assert "member_add" in actions
+        # 每条都带中文动作名（F1：不把 action 码直接甩给用户）
+        for e in body["items"]:
+            assert e["action_label"] and e["action_label"] != e["action"]
+
+    def test_logs_visible_only_to_members(self, env, client):
+        db = env["db"]
+        p = _make_project(db, env["owner"].id, name="日志专项2")
+        _login_as(client, db, env["outsider"])
+        assert client.get(f"/api/v1/projects/{p.id}/logs").status_code == 404
+
+    def test_logs_pagination_and_order(self, env, client):
+        db = env["db"]
+        p = _make_project(db, env["owner"].id, name="日志专项3")
+        _login_as(client, db, env["owner"])
+        r = client.get(f"/api/v1/projects/{p.id}/logs", params={"page": 1, "page_size": 1})
+        assert r.status_code == 200
+        body = r.json()
+        assert len(body["items"]) == 1
+        assert body["total"] >= 1
+        # 时间倒序：第一条应不早于后面（只有一页时无法比较，改取两页对比）
+        r2 = client.get(f"/api/v1/projects/{p.id}/logs", params={"page": 1, "page_size": 100})
+        ts = [e["created_at"] for e in r2.json()["items"]]
+        assert ts == sorted(ts, reverse=True), "动态必须按时间倒序"
+
+
+# ====================================================================== 10. 成员访问权限（403 回归）
+class TestMemberAccess:
+    """用户实测反馈：专项添加了成员 cai，但 cai 的账号 403 无访问权限。
+
+    根因：`proj.detail` 是**角色级页面码**，成员即便被拉进专项、角色没被勾这个码 → 所有接口 403。
+    修法：`require_project_access()` —— 持有 proj.detail/proj.list **或** 是任一专项 active 成员即放行；
+    对象级 `get_project` 仍保证"非本专项成员 404"（不会因为放行页面就串到别人的专项）。
+    """
+
+    def _mk(self, db, owner, name="成员权限专项"):
+        p = Project(code=f"MA-{name}-{owner.id}-{id(name)}", name=name, owner_id=owner.id,
+                    status="active", created_by=owner.id)
+        db.add(p)
+        db.flush()
+        db.add(ProjectMember(project_id=p.id, user_id=owner.id, role="owner", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+        return p
+
+    def test_member_without_page_code_can_access(self, env, client):
+        """成员角色**没有** proj.detail 页面码，也能进专项详情（本轮修复的主场景）。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"])
+        # 模拟 cai：新角色，**不给任何 proj.* 码**
+        from app.modules.user.models import SysRole
+
+        member = _make_user(db, "ma_cai", "operator")
+        # 把该用户加到专项（active）
+        db.add(ProjectMember(project_id=p.id, user_id=member.id, role="member", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+
+        _login_as(client, db, member)
+        r = client.get(f"/api/v1/projects/{p.id}")
+        assert r.status_code == 200, f"成员不应 403：{r.status_code} {r.text[:200]}"
+        # 文档列表也应可进（同样是 require_project_access 闸门）
+        assert client.get(f"/api/v1/projects/{p.id}/documents").status_code == 200
+        assert client.get(f"/api/v1/projects/{p.id}/folders/tree").status_code == 200
+
+    def test_member_cannot_access_other_project(self, env, client):
+        """放行页面闸门后，对象级仍要拦：进了 A 专项的成员看不到没加入的 B 专项。"""
+        db = env["db"]
+        a = self._mk(db, env["owner"], "甲")
+        b = self._mk(db, env["owner"], "乙")
+        member = _make_user(db, "ma_cai2", "operator")
+        db.add(ProjectMember(project_id=a.id, user_id=member.id, role="member", status=MEMBER_STATUS_ACTIVE))
+        db.flush()
+
+        _login_as(client, db, member)
+        assert client.get(f"/api/v1/projects/{a.id}").status_code == 200
+        assert client.get(f"/api/v1/projects/{b.id}").status_code == 404, "非成员必须 404（防探测）"
+        assert client.get(f"/api/v1/projects/{b.id}/documents").status_code == 404
+
+    def _bare_user(self, db, username: str):
+        """造一个**没有任何专项权限码**的用户（自定义角色，默认空授权）。
+
+        ⚠️ 不能用 `operator`：`env` fixture 给 operator 授了 `menu:proj.detail`，
+        那样页面闸门会放行、最终由对象级判出 404，测不到"页面闸门有没有放宽过头"。
+        """
+        from app.core.security import hash_password
+        from app.modules.user.models import SysRole, SysUser, SysUserRole
+
+        role = SysRole(code=f"bare_{username}", name=username, data_scope="SELF")
+        db.add(role)
+        db.flush()
+        user = SysUser(username=username, display_name=username,
+                       password_hash=hash_password("Dev@12345"), status=1)
+        db.add(user)
+        db.flush()
+        db.add(SysUserRole(user_id=user.id, role_id=role.id))
+        db.flush()
+        return user
+
+    def test_non_member_outsider_still_403(self, env, client):
+        """既无页面码、也不是任何专项成员的账号：仍必须 403（不能因为放宽就全放开）。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"])
+        outsider = self._bare_user(db, "ma_outsider")
+        _login_as(client, db, outsider)
+        r = client.get(f"/api/v1/projects/{p.id}")
+        assert r.status_code == 403, f"无关账号应 403，实际 {r.status_code} {r.text[:150]}"
+
+    def test_pending_member_not_granted(self, env, client):
+        """待确认成员（pending）**不算**成员身份，不能借它绕过页面闸门。"""
+        db = env["db"]
+        p = self._mk(db, env["owner"])
+        pending = self._bare_user(db, "ma_pending")
+        db.add(ProjectMember(project_id=p.id, user_id=pending.id, role="member", status=MEMBER_STATUS_PENDING))
+        db.flush()
+        _login_as(client, db, pending)
+        assert client.get(f"/api/v1/projects/{p.id}").status_code == 403

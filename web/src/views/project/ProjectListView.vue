@@ -94,15 +94,16 @@
               <span class="flag">◈</span>
               <span class="name ellipsis" :title="p.name">{{ p.name }}</span>
             </div>
-            <el-tooltip :content="PROJECT_STATUS_HELP[p.effective_status] || ''" placement="top">
+            <el-tooltip v-if="PROJECT_STATUS_HELP[p.effective_status]" v-bind="TOOLTIP_DENSE" :content="PROJECT_STATUS_HELP[p.effective_status]" placement="top">
               <el-tag size="small" :type="statusType(p)" effect="plain">{{ statusLabel(p) }}</el-tag>
             </el-tooltip>
+            <el-tag v-else size="small" :type="statusType(p)" effect="plain">{{ statusLabel(p) }}</el-tag>
           </div>
 
           <!-- 编码 + 说明 -->
           <div class="pj-sub">
             <span class="mono text-3 ellipsis">{{ p.code || '—' }}</span>
-            <el-tooltip v-if="p.description" :content="p.description" placement="top" :show-after="400">
+            <el-tooltip v-if="p.description" :content="p.description" placement="top" v-bind="TOOLTIP_DENSE">
               <span class="text-3 ellipsis desc">{{ p.description }}</span>
             </el-tooltip>
           </div>
@@ -136,7 +137,7 @@
             </template>
             <div v-else class="pj-sec-head">
               <span class="text-3">当前期：—</span>
-              <el-tooltip content="「期」是专项的阶段里程碑：一期一组任务，全部闭环即达成" placement="top">
+              <el-tooltip v-bind="TOOLTIP_DELAY" content="一期一组任务，全部闭环即达成" placement="top">
                 <span class="text-3 text-12">什么是期</span>
               </el-tooltip>
             </div>
@@ -151,7 +152,7 @@
                 <template v-else><span class="text-3">暂未统计</span></template>
               </span>
             </div>
-            <el-tooltip v-if="hasStorage(p)" :content="`已用 ${fmtCompact(p.storage_bytes)} / 上限 ${storageCapText}`" placement="top">
+            <el-tooltip v-if="hasStorage(p)" v-bind="TOOLTIP_DENSE" :content="`已用 ${fmtCompact(p.storage_bytes)} / 上限 ${storageCapText}`" placement="top">
               <el-progress
                 :percentage="storagePct(p)"
                 :stroke-width="6"
@@ -166,22 +167,17 @@
           <!-- 底部：成员头像堆叠 + 计数 + 操作 -->
           <div class="pj-foot" @click.stop>
             <div class="pj-counts">
-              <el-tooltip :content="`成员 ${p.member_count ?? 0} 人（已加入）${p.pending_member_count ? `，另有 ${p.pending_member_count} 人待确认` : ''}`" placement="top">
+              <el-tooltip v-bind="TOOLTIP_DENSE" :content="`成员 ${p.member_count ?? 0} 人${p.pending_member_count ? `，另 ${p.pending_member_count} 人待确认` : ''}`" placement="top">
                 <el-avatar-group>
                   <UserAvatar v-for="m in memberHeads(p)" :key="m.key" :name="m.name" :size="22" />
                   <el-avatar v-if="moreMembers(p)" :size="22" class="more">+{{ (p.member_count || 0) - memberHeads(p).length }}</el-avatar>
                   <el-avatar v-if="!memberHeads(p).length && !moreMembers(p)" :size="22" class="more">—</el-avatar>
                 </el-avatar-group>
               </el-tooltip>
-              <el-tooltip content="已加入成员数" placement="top">
-                <span class="num text-3">{{ p.member_count ?? 0 }} 人</span>
-              </el-tooltip>
-              <el-tooltip :content="p.doc_count != null ? '文档数' : '文档数（后端暂未提供）'" placement="top">
-                <span class="num text-3">📄 {{ p.doc_count ?? '—' }}</span>
-              </el-tooltip>
-              <el-tooltip :content="p.task_open_count != null ? '未闭环任务数' : '未闭环任务数（后端暂未提供）'" placement="top">
-                <span class="num text-3">⏱ {{ p.task_open_count ?? '—' }}</span>
-              </el-tooltip>
+              <!-- 纯计数徽标：图标 + 数字已自解释，原来各挂一个 tooltip（文案就是「文档数」等重复信息），直接删 -->
+              <span class="num text-3" title="已加入成员数">{{ p.member_count ?? 0 }} 人</span>
+              <span class="num text-3" title="文档数">📄 {{ p.doc_count ?? '—' }}</span>
+              <span class="num text-3" title="未闭环任务数">⏱ {{ p.task_open_count ?? '—' }}</span>
             </div>
             <div class="pj-ops">
               <el-link type="primary" :underline="false" @click="openDetail(p)">详情</el-link>
@@ -222,9 +218,10 @@
         </el-table-column>
         <el-table-column label="状态" width="96">
           <template #default="{ row }">
-            <el-tooltip :content="PROJECT_STATUS_HELP[row.effective_status] || ''" placement="top">
+            <el-tooltip v-if="PROJECT_STATUS_HELP[row.effective_status]" v-bind="TOOLTIP_DENSE" :content="PROJECT_STATUS_HELP[row.effective_status]" placement="top">
               <el-tag size="small" :type="statusType(row)" effect="plain">{{ statusLabel(row) }}</el-tag>
             </el-tooltip>
+            <el-tag v-else size="small" :type="statusType(row)" effect="plain">{{ statusLabel(row) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="期限" width="180">
@@ -236,7 +233,8 @@
           <template #default="{ row }">
             <template v-if="row.active_phase">
               <el-tooltip
-                :content="`${row.active_phase.name || `第 ${row.active_phase.phase_no} 期`}：完成 ${row.active_phase.task_done}/${row.active_phase.task_total} 个任务（${Math.round(row.active_phase.progress || 0)}%）`"
+                v-bind="TOOLTIP_DENSE"
+                :content="`${row.active_phase.name || `第 ${row.active_phase.phase_no} 期`}：${row.active_phase.task_done}/${row.active_phase.task_total} 个任务闭环`"
                 placement="top"
               >
                 <el-progress
@@ -253,7 +251,7 @@
         <el-table-column label="存储占用" width="150">
           <template #default="{ row }">
             <template v-if="hasStorage(row)">
-              <el-tooltip :content="`已用 ${sizeText(row.storage_bytes)} / 上限 ${storageCapText}`" placement="top">
+              <el-tooltip v-bind="TOOLTIP_DENSE" :content="`已用 ${sizeText(row.storage_bytes)} / 上限 ${storageCapText}`" placement="top">
                 <el-progress
                   :percentage="storagePct(row)"
                   :stroke-width="6"
@@ -273,7 +271,7 @@
         <el-table-column label="成员" width="90" align="center">
           <template #default="{ row }">
             <span class="num">{{ row.member_count ?? 0 }}</span>
-            <el-tooltip v-if="row.pending_member_count" :content="`${row.pending_member_count} 人待确认加入`" placement="top">
+            <el-tooltip v-if="row.pending_member_count" v-bind="TOOLTIP_DENSE" :content="`${row.pending_member_count} 人待确认加入`" placement="top">
               <el-tag size="small" type="warning" effect="plain" class="ml-4">+{{ row.pending_member_count }}</el-tag>
             </el-tooltip>
           </template>
@@ -422,6 +420,7 @@ import {
   typeOf,
 } from '@/utils/constants'
 import { fmtCompact, fmtDate } from '@/utils/format'
+import { TOOLTIP_DELAY, TOOLTIP_DENSE } from '@/utils/tooltip'
 
 /**
  * 专项列表（docs/20 §10.5 改造要点）
