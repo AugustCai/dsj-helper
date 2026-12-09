@@ -144,6 +144,9 @@ class UserUpdateIn(BaseModel):
     org_id: int | None = None
     remark: str | None = Field(default=None, max_length=255)
     role_codes: list[str] | None = None
+    # 兼容字段：前端历史版本提交的是角色 **id 列表**（role_ids）。
+    # 收到时由 service 换成 code —— 否则"改了角色却保存成功"且实际没变（真实踩到）。
+    role_ids: list[int] | None = None
     is_admin: bool | None = None
     status: int | None = None
     password: str | None = Field(default=None, max_length=128, description="管理员重置密码（留空不变）")

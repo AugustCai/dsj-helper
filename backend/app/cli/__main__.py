@@ -30,16 +30,41 @@ def cmd_init_db(args: argparse.Namespace) -> int:
 
 
 def cmd_seed(args: argparse.Namespace) -> int:
+    from sqlalchemy import func, select
+
     from app.db.seed import run_seed
     from app.db.session import SessionLocal
 
     db = SessionLocal()
     try:
-        run_seed(db)
+        result = run_seed(db)
+        # ---------------------------------------------------------- 启动自检（v1.11）
+        # 菜单/页面/操作是**侧栏渲染的唯一数据源**；为空时前端只会"没有任何菜单"，
+        # 不报错、不打日志，现场极难判断。这里 seed 完立刻校验并明确报错。
+        from app.modules.user.models import SysAction, SysMenu, SysPage
+
+        counts = {
+            "菜单": db.execute(select(func.count()).select_from(SysMenu)).scalar() or 0,
+            "页面": db.execute(select(func.count()).select_from(SysPage)).scalar() or 0,
+            "操作": db.execute(select(func.count()).select_from(SysAction)).scalar() or 0,
+        }
+        catalog = (result or {}).get("permissions", {}).get("catalog") or {}
+        logger.info(
+            "种子数据完成：菜单 %s / 页面 %s / 操作 %s（本次新增 菜单%s 页面%s 操作%s）",
+            counts["菜单"], counts["页面"], counts["操作"],
+            catalog.get("menus_created", 0), catalog.get("pages_created", 0), catalog.get("actions_created", 0),
+        )
+        if counts["菜单"] == 0:
+            logger.error(
+                "❌ 权限目录为空（sys_menu 0 条）！侧栏将没有任何菜单。"
+                "常见原因：① 数据库迁移没跑到 0010_access_control（sys_menu 表缺失）；"
+                "② seed 执行失败但被忽略。请运行："
+                "alembic -c migrations/alembic.ini upgrade head && python -m app.cli seed"
+            )
+            return 2
+        return 0
     finally:
         db.close()
-    logger.info("种子数据完成")
-    return 0
 
 
 def cmd_create_admin(args: argparse.Namespace) -> int:

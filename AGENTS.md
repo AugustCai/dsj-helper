@@ -32,6 +32,11 @@
   - 接口鉴权统一用 **`require_page("task.list")`**（页面级 GET）与 **`require_action("task.detail.confirm")`**（按钮/写操作），**禁止再新增 `require_perm("某个读码")`**——老调用点已全部替换，`require_perm` 仅作兼容保留。
   - **双闸门（不可放宽）**：操作权限只决定"这个角色能不能做这个动作"，"这个人能不能对这张单做"仍由业务层（`task/flow.py` 的 `_may_confirm/_may_submit` 等）判定；把 `task:confirm` 授给某角色**不会**让他能确认别人的单。
   - 菜单树在数据库 `sys_menu`（`GET /nav/menu` 下发），**不再有前端 `menuTree` 常量**；`seed` 首次写入出厂默认树（`DEFAULT_NAV`），之后只补新增 key，**不覆盖管理员改过的菜单**（`is_dirty`）。
+  - **别名只在"未迁移角色"上生效（v1.12 踩坑修复）**：`CurrentUser.has()` 与 `build_nav().allowed()` 都先看
+    角色是否持有**任意 `menu:*` 新码**——有则**严格按新码判定、不做别名回退**；一个都没有才走别名（真正的老库）。
+    否则会出现「取消菜单权限不生效」：`menu:task.template` 的别名是 `task:edit`、`menu:ops.duty` 的别名是
+    `calendar:view`，角色只要还留着老码，取消后菜单照样显示，点进去却 403（菜单与接口口径打架）。
+    **两处判定必须同步改**，`tests/test_access_alias_scope.py` 守回归。
   - 老码保留为**双向别名**（`ALIASES` + `_REVERSE_ALIASES`）：老库里只授了 `task:create` 的角色升级后仍能进任务列表；`resource:owner`（变更负责人）**故意不给别名**，避免运维人员升级后自动获得。
   - 契约测试 `tests/test_access_catalog.py`：`require_action/require_page` 引用的 key 必须存在、页面路由必须存在于前端、内置角色默认授权不能漏页面、级联/防锁死/别名/双闸门/R4 均有断言。
   - 过渡开关 `ACCESS_STRICT`（`.env`，默认 `strict`）：设为 `off` 时 `require_page/require_action` 只保留登录校验，用于"先上线再逐个角色确认授权"；`python -m app.cli access-sync --report` 可列出各角色待补授权。
@@ -163,7 +168,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 673 passed / 1 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 687 passed / 1 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 

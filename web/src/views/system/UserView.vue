@@ -433,11 +433,27 @@ async function saveUser() {
   if (!ok) return
   saving.value = true
   try {
-    const payload: any = { ...form }
+    /* ⚠️ 字段必须与后端 `UserUpdateIn` 对齐（v1.12 修复）：
+     * 后端只认 `role_codes: string[]`，而表单里是 `role_ids: number[]`（角色 id）。
+     * 历史上直接把 `{...form}` 原样提交 → 后端 `role_codes` 为 None → **静默跳过角色更新**，
+     * 接口仍回 200，前端提示"保存成功"，但角色其实没变（真实踩到：cairz 改组长不生效）。
+     * 这里显式把 role_ids 换成 role_codes，并剔除后端不认识的字段。
+     */
+    const roleCodes = (form.role_ids || [])
+      .map((id: number) => roles.value.find((r: any) => r.id === id)?.code)
+      .filter((c: any): c is string => Boolean(c))
+    const payload: any = {
+      display_name: form.display_name,
+      email: form.email || null,
+      phone: form.phone || null,
+      org_id: form.org_id ?? null,
+      role_codes: roleCodes,
+    }
     if (editing.value) {
-      delete payload.password
       await put(`/users/${editing.value.id}`, payload)
     } else {
+      payload.username = form.username
+      payload.password = form.password
       await post('/users', payload)
     }
     ElMessage.success('已保存')

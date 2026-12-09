@@ -49,15 +49,23 @@ class CurrentUser:
     action_codes: set[str] = field(default_factory=set)  # task:create ...
 
     def has(self, perm: str) -> bool:
-        """是否拥有权限码（**双向**老码别名回查；管理员恒真）。
+        """是否拥有权限码（管理员恒真）。
 
-        历史库里授的是老码（`task:create`），新界面要的是新码（`menu:task.list`）；
-        新库授的是新码，老的调用点可能还在问老码 —— 两边都查，升级才不破坏任何一方。
+        **别名只在"角色一个菜单/页面新码都没有"时才参与判定**（即真正未迁移的老库角色）。
+        一旦该角色持有任意新码，说明它已在三层模型下被授权过，此时**严格按新码判定**。
+
+        ⚠️ 为什么必须这样（v1.12 踩坑）：别名原本是双向无条件回退，导致
+        **「取消某个菜单权限」根本不生效** —— 例如取消 `menu:task.template` 后，
+        角色仍持有老码 `task:edit`，`aliases_of()` 又把它放行，于是侧栏照样显示「任务模板」，
+        点进去却 403（菜单与接口口径打架）。别名是升级过渡手段，不该覆盖管理员的显式取舍。
         """
         if self.is_admin or "*" in self.permissions:
             return True
         if perm in self.permissions:
             return True
+        # 只要持有任意"新码"（menu:* 前缀），就认为已迁移 → 不做别名回退
+        if self._has_new_model_codes():
+            return False
         from app.modules.user.permission_def import _REVERSE_ALIASES, aliases_of
 
         for alias in aliases_of(perm):  # 正向：请求新码 → 命中老授权
@@ -67,6 +75,14 @@ class CurrentUser:
             if legacy in self.permissions:
                 return True
         return False
+
+    def _has_new_model_codes(self) -> bool:
+        """角色是否已经在新三层模型下被授权过（持有任意 `menu:*` 码）。"""
+        cache = getattr(self, "_new_model", None)
+        if cache is None:
+            cache = any(str(p).startswith("menu:") for p in self.permissions)
+            object.__setattr__(self, "_new_model", cache)
+        return cache
 
     def has_page(self, page_key: str) -> bool:
         """页面访问权（无页面码的页面——工作台/个人中心——人人可进）。"""

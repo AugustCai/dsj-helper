@@ -479,12 +479,33 @@ def create_user(db: Session, payload: UserCreateIn) -> tuple[SysUser, str | None
     return user, initial_password
 
 
+def _resolve_role_ids_by_id(db: Session, role_ids: list[int]) -> list:
+    """按角色 id 查角色；不存在的 id 直接 422，避免"改角色保存成功却没生效"。"""
+    if not role_ids:
+        return []
+    from app.modules.user.models import SysRole
+
+    ids = [int(i) for i in role_ids]
+    rows = db.execute(select(SysRole).where(SysRole.id.in_(ids))).scalars().all()
+    found = {r.id for r in rows}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise validation_error(f"角色不存在：{missing}")
+    return list(rows)
+
+
 def update_user(db: Session, user_id: int, payload: UserUpdateIn, operator_id: int | None = None) -> SysUser:
     user = get_user_or_404(db, user_id)
     data = payload.model_dump(exclude_unset=True)
     if "org_id" in data and data["org_id"] is not None:
         _assert_org_exists(db, data["org_id"])
     role_codes = data.pop("role_codes", None)
+    # 兼容前端历史字段 role_ids（角色 id 列表）→ 换成 code
+    if role_codes is None and data.get("role_ids") is not None:
+        role_ids = data.pop("role_ids") or []
+        role_codes = [r.code for r in _resolve_role_ids_by_id(db, role_ids)]
+    else:
+        data.pop("role_ids", None)
     password = data.pop("password", None)
 
     new_status = data.pop("status", None)

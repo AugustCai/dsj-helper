@@ -279,10 +279,18 @@ def build_nav(db: Session, user, *, preview_role_id: int | None = None) -> list[
     pages = {p.page_key: p for p in db.execute(select(SysPage)).scalars().all()}
 
     def allowed(code: str) -> bool:
+        """菜单判定，与 `CurrentUser.has()` 同一口径。
+
+        ⚠️ 别名只在"该角色一个 `menu:*` 新码都没有"（真正未迁移的老库）时参与，
+        否则**严格按新码**。否则取消菜单权限后，老码会通过别名把它又放回来，
+        出现「侧栏还显示这个菜单，点进去 403」的矛盾（v1.12 踩坑：任务模板 / 值班排班）。
+        """
         if is_admin:
             return True
         if code in codes:
             return True
+        if any(str(c).startswith("menu:") for c in codes):
+            return False  # 已迁移角色：不再回退老码
         for alias in pd.aliases_of(code):
             if alias in codes:
                 return True
