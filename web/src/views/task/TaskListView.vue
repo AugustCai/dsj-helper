@@ -170,7 +170,12 @@
         <el-table-column label="标题" min-width="280" show-overflow-tooltip>
           <template #default="{ row }">
             <el-icon v-if="row.ai_generated" class="ai-flag" title="AI 生成初稿"><MagicStick /></el-icon>
-            <span>{{ row.title }}</span>
+            <!-- 需求 4c：属于某专项的任务显示「【专项名】原任务标题」。**只在展示层加**，task.title 不变 -->
+            <span v-if="row.project_id">
+              <span class="proj-prefix">【{{ projectNames.get(Number(row.project_id)) || '专项' }}】</span
+              >{{ row.title }}
+            </span>
+            <span v-else>{{ row.title }}</span>
           </template>
         </el-table-column>
         <el-table-column label="任务类型" width="96" align="center">
@@ -449,6 +454,48 @@
           </div>
         </el-form-item>
 
+        <!-- 需求 4b：「专项任务」必须选归属专项（`filterable` + 必填）。
+             口径见后端 `link_project_tasks`：**只有 task_type=ops 的任务能挂 `project_id`**
+             （`project` 类型会 422 PROJECT_TASK_TYPE），所以这里选「专项任务」时
+             提交的 `task_type` 仍是 `ops`——语义是"属于某个专项的运维任务"，各专项走同一套 7 态闭环。 -->
+        <template v-if="createForm.task_type === 'project'">
+          <el-form-item label="所属专项" prop="project_id">
+            <el-select
+              v-model="createForm.project_id"
+              filterable
+              clearable
+              :loading="projLoading"
+              placeholder="选择这个任务属于哪个专项（必选）"
+              style="width: 100%"
+              @change="onProjectPick"
+            >
+              <el-option v-for="p in projectOptions" :key="p.id" :label="p.name" :value="p.id">
+                <div class="tpl-opt">
+                  <span>{{ p.name }}</span>
+                  <span class="text-3">{{ p.status === 'archived' ? '已归档' : p.status === 'expired' ? '已到期' : p.code }}</span>
+                </div>
+              </el-option>
+            </el-select>
+            <div class="form-hint term-hint">
+              <el-icon><InfoFilled /></el-icon>
+              <span>专项任务 = 归属某个专项的运维任务，走与运维任务相同的工单闭环；标题在列表/详情里会显示为「【专项名】原标题」</span>
+            </div>
+          </el-form-item>
+          <el-form-item v-if="createForm.project_id" label="所属期">
+            <el-select
+              v-model="createForm.phase_id"
+              clearable
+              filterable
+              :loading="phaseLoading"
+              placeholder="可选：归到某一期（里程碑）"
+              style="width: 100%"
+            >
+              <el-option v-for="ph in phaseOptions" :key="ph.id" :label="`第 ${ph.phase_no} 期 · ${ph.name}`" :value="ph.id" />
+            </el-select>
+            <div class="form-hint term-hint">只列「规划中 / 进行中」的期；不选则暂不归期，可在专项详情里再调整</div>
+          </el-form-item>
+        </template>
+
         <!-- ② 标题 + 优先级（先讲清楚"什么事、多急"） -->
         <el-form-item label="标题" prop="title">
           <el-input v-model="createForm.title" placeholder="一句话描述问题，如：【数据异常】dws_order_daily 日增量骤降" maxlength="255" show-word-limit />
@@ -490,13 +537,23 @@
           <el-form-item label="问题描述" prop="problem">
             <el-input v-model="createForm.problem" type="textarea" :rows="4" placeholder="纯文本描述问题现象，不需要写 Markdown" maxlength="5000" show-word-limit />
           </el-form-item>
-          <!-- 问题描述附件（v1.8）：不再只限图片，图片可预览、其它格式可下载 -->
+          <!-- 问题描述附件（v1.8）：不再只限图片，图片可预览、其它格式可下载；需求 5：支持拖拽上传 -->
           <el-form-item label="问题描述附件">
-            <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickProblemFile as any">
-              <el-button size="small" :icon="Paperclip" :loading="uploadingProblem">
-                上传附件（最多 10 个，{{ createForm.file_ids.length }}/10）
-              </el-button>
-            </el-upload>
+            <div
+              class="drop-zone"
+              :class="{ 'is-dragover': dragActive }"
+              @dragenter.prevent="onDragEnter"
+              @dragover.prevent="onDragOver"
+              @dragleave.prevent="onDragLeave"
+              @drop.prevent="onDropFiles"
+            >
+              <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickProblemFile as any">
+                <el-button size="small" :icon="Paperclip" :loading="uploadingProblem">
+                  选择附件（最多 10 个，{{ createForm.file_ids.length }}/10）
+                </el-button>
+              </el-upload>
+              <span class="drop-hint">{{ dragActive ? '松开即可上传' : '也可以把截图 / 日志 / 文件拖到这里上传' }}</span>
+            </div>
             <div class="form-hint term-hint">截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载</div>
             <div v-if="problemAttachments.length" class="thumbs">
               <div v-for="(f, i) in problemAttachments" :key="f.id" class="att-item">
@@ -646,6 +703,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { get, post, upload, downloadFile } from '@/api/http'
+import { listAllProjects, listPhases, projectNameMap, taskTitleWithProject, type Project, type ProjectPhase } from '@/api/project'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -780,6 +838,45 @@ const templates = ref<any[]>([])
 const creating = ref(false)
 const createVisible = ref(false)
 const imageVisible = ref(false)
+/* ------------------------------------------------ 专项（需求 4b / 4c）
+ * 专项名只用于「下拉 + 标题前缀」两处展示，进页面拉一次缓存（`project_id → name`），
+ * 避免在列表里对每行任务再查一次专项。
+ */
+const projectNames = ref<Map<number, string>>(new Map())
+/** 建单下拉可选的专项（不含已归档：归档专项不再接新任务） */
+const projectOptions = ref<Project[]>([])
+const projLoading = ref(false)
+const phaseOptions = ref<ProjectPhase[]>([])
+const phaseLoading = ref(false)
+
+/** 拉全量专项：一次请求，既填标题前缀映射也填下拉选项 */
+async function loadProjects() {
+  projLoading.value = true
+  try {
+    const [map, list] = await Promise.all([
+      projectNameMap(),
+      listAllProjects().catch(() => [] as Project[]),
+    ])
+    projectNames.value = map
+    projectOptions.value = (list || []).filter((p) => p.status !== 'archived')
+  } finally {
+    projLoading.value = false
+  }
+}
+
+/** 选中专项 → 拉该专项的期（只列 planned/active，已达成/已关闭的期不再接新任务） */
+async function loadPhases(projectId?: number | null) {
+  phaseOptions.value = []
+  if (!projectId) return
+  phaseLoading.value = true
+  try {
+    const list = await listPhases(projectId).catch(() => [] as ProjectPhase[])
+    phaseOptions.value = (list || []).filter((p) => p.status === 'planned' || p.status === 'active')
+  } finally {
+    phaseLoading.value = false
+  }
+}
+
 const formRef = ref()
 const createForm = reactive<any>({
   task_type: 'ops',
@@ -799,6 +896,12 @@ const createForm = reactive<any>({
   problem: '',
   file_ids: [] as number[],
 })
+
+/** 切换专项 → 清空已选期并重新拉该专项的期列表 */
+function onProjectPick() {
+  createForm.phase_id = undefined
+  loadPhases(createForm.project_id)
+}
 
 /** 「截止日期 YYYY-MM-DD」→ 当日 23:59:59（本地时区）的 ISO 字符串；空则返回 null */
 function dueAtToIso(dateStr?: string | null): string | null {
@@ -1505,6 +1608,61 @@ async function onPickProblemFile(file: UploadFile) {
   }
 }
 
+/* ------------------------------------------------ 拖拽上传（需求 5）
+ * 只在「问题描述附件」这块区域生效（**不是**整个弹窗），避免拖文件到别处误上传。
+ * 拖拽拿到的是原生 `File`，而 `onPickProblemFile` 收的是 el-upload 的 `UploadFile`（`{raw, name, size}`），
+ * 这里包一层就复用了同一套上传逻辑（上限 10 / 错误提示 / 图片判定全部一致）。
+ */
+const dragActive = ref(false)
+/** 拖拽进入/离开会成对触发（从按钮移到文字也会触发 leave），用计数器避免高亮闪烁 */
+let dragDepth = 0
+
+function onDragEnter() {
+  dragDepth += 1
+  dragActive.value = true
+}
+
+function onDragOver() {
+  // dragover 必须 preventDefault，否则浏览器会拒绝 drop
+  dragActive.value = true
+}
+
+function onDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragActive.value = false
+}
+
+function resetDragActive() {
+  dragDepth = 0
+  dragActive.value = false
+}
+
+/** 从 DataTransfer 取出所有文件（含拖进来的文件夹里的？—— 不递归，只取文件，目录会被忽略） */
+function filesFromEvent(evt: DragEvent): File[] {
+  const dt = evt.dataTransfer
+  if (!dt) return []
+  if (dt.items && dt.items.length) {
+    const out: File[] = []
+    for (const item of Array.from(dt.items)) {
+      if (item.kind !== 'file') continue
+      const f = item.getAsFile()
+      if (f) out.push(f)
+    }
+    return out
+  }
+  return dt.files ? Array.from(dt.files) : []
+}
+
+async function onDropFiles(evt: DragEvent) {
+  resetDragActive()
+  const files = filesFromEvent(evt)
+  if (!files.length) return
+  for (const f of files) {
+    // 逐个上传：与点选同一路径，上限/错误提示都在 `onPickProblemFile` 里统一处理
+    await onPickProblemFile({ raw: f, name: f.name, size: f.size } as unknown as UploadFile)
+  }
+}
+
 function removeAttachment(i: number) {
   const f = problemAttachments.value[i]
   if (!f) return
@@ -1531,6 +1689,9 @@ async function doCreate() {
       collaborator_ids: createForm.collaborator_ids?.length ? createForm.collaborator_ids : undefined,
       resource_id: createForm.resource_id || undefined,
       due_at: dueAtToIso(createForm.due_at),
+      // 需求 4b：专项任务归属（后端约束：只有 task_type=ops 能挂 project_id）
+      project_id: createForm.project_id || undefined,
+      phase_id: createForm.phase_id || undefined,
     }
     if (isOps) {
       // docs/18 §13.4：运维任务结构化字段（无 Markdown）
@@ -1557,6 +1718,7 @@ async function doCreate() {
 }
 
 onMounted(async () => {
+  void loadProjects() // 需求 4c：一次拉全量专项，填标题前缀映射 + 建单下拉
   if (route.query.view === 'group') viewMode.value = 'group'
   if (route.query.status) statusList.value = String(route.query.status).split(',')
   await Promise.all([
@@ -1802,4 +1964,22 @@ onMounted(async () => {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.proj-prefix { color: var(--dsj-primary); font-weight: 500; }
+.drop-zone {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px dashed var(--dsj-border);
+  border-radius: var(--dsj-radius-sm);
+  transition: border-color 0.15s, background-color 0.15s;
+
+  &.is-dragover {
+    border-color: var(--dsj-primary);
+    background: rgba(47, 107, 255, 0.06);
+    .drop-hint { color: var(--dsj-primary); font-weight: 500; }
+  }
+}
+.drop-hint { font-size: 12px; color: var(--dsj-text-3); }
 </style>
