@@ -105,6 +105,21 @@ class Settings(BaseSettings):
     IMPORT_CONCURRENCY: int = 1  # 导入任务全局并发（4C 机器必须为 1，否则 OOM）
     IMPORT_BATCH_ROWS: int = 500  # 每处理多少行提交一次
 
+    # ---- 专项文档库（docs/20 §5 / §11.4）----
+    # 专项文档是"网盘"场景，比任务附件大：单文件 200MB（Nginx client_max_body_size 已是 510m，无需改）
+    MAX_DOC_BYTES: int = 200 * 1024 * 1024
+    # 可在线编辑的文本上限；超过只允许预览/下载（整篇读进内存 + 编辑器都会卡死）
+    MAX_DOC_EDIT_BYTES: int = 2 * 1024 * 1024
+    # 服务端渲染预览（xlsx→HTML）上限；更大的只给下载，避免一次性展开大表吃满内存
+    MAX_DOC_PREVIEW_BYTES: int = 20 * 1024 * 1024
+    # 单专项存储配额（可被 system_config: project.quota_gb 覆盖）
+    PROJECT_QUOTA_BYTES: int = 20 * 1024 * 1024 * 1024
+    DOC_VERSION_KEEP: int = 50  # 每文档保留最近版本数
+    DOC_TRASH_DAYS: int = 30  # 回收站保留天数
+    DOC_LOCK_TTL_SECONDS: int = 90  # 文档编辑锁 TTL（与 TASK_LOCK_TTL_SECONDS 同义）
+    HTML_PREVIEW_ENABLED: bool = False  # 是否允许 html 在线预览（默认关，XSS 面太大）
+    LO_CONVERT_ENABLED: bool = False  # LibreOffice 转 PDF（老格式/pptx 预览增强，默认关）
+
     # ---- 权限模型（菜单/页面/操作三层，见 DSJ_PERMISSION_REDESIGN_PLAN.md）----
     # strict：按 页面菜单码 → 读码 → 操作码 三级严格判定（新实例 / 测试默认）；
     # off   ：**升级过渡模式**，require_page / require_action 一律放行（只保留登录校验），

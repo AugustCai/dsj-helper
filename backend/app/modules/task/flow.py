@@ -575,7 +575,21 @@ def flow_confirm(
         link=f"/task/{row.id}",
     )
     db.flush()
+    # 专项里程碑副作用（docs/20 §7.1）：任务闭环后重算所属期进度并尝试自动达成。
+    # 放在 flush 之后、与任务状态**同一事务**内；钩子内部**不 rollback、不抛异常**，
+    # 失败只 warn（worker 每日兜底重算），因此不会反噬任务确认。
+    _project_phase_hook(db, row.id)
     return flow_snapshot(db, row, user)
+
+
+def _project_phase_hook(db: Session, task_id: int) -> None:
+    """调用专项里程碑钩子；**任何情况都不影响主流程**（两层保护：钩子内部吞 + 这里再兜一层）。"""
+    try:
+        from app.modules.project.phase_service import on_task_closed
+
+        on_task_closed(db, task_id)
+    except Exception as exc:  # noqa: BLE001 - 导入失败/模块缺失都不该弄挂任务流转
+        logger.warning("专项里程碑钩子不可用（task=%s）：%s", task_id, exc)
 
 
 def flow_reject(
@@ -662,6 +676,7 @@ def flow_reopen(
         link=f"/task/{row.id}",
     )
     db.flush()
+    _project_phase_hook(db, row.id)  # 重开：该期从"全部闭环"退回未闭环，计数需重算
     return flow_snapshot(db, row, user)
 
 
@@ -685,6 +700,7 @@ def flow_cancel(
     _apply_status(db, row, user, action=ACT_CANCEL, to_status=TASK_STATUS_CLOSED, now=now, request=request)
     _write_progress(db, row, user, ACT_CANCEL, from_status=TASK_STATUS_PENDING_RECEIVE, to_status=TASK_STATUS_CLOSED, content=text)
     db.flush()
+    _project_phase_hook(db, row.id)  # 撤销也是"closed"，期内计数要重算（docs/20 §7.1）
     return flow_snapshot(db, row, user)
 
 

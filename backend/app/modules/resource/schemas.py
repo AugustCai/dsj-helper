@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.modules.resource.models import (
     COUNT_STRATEGIES,
@@ -29,6 +29,9 @@ class CategoryOut(BaseModel):
 
 
 class CategoryCreateIn(BaseModel):
+    # 字段名不匹配要 422，不能静默忽略（v1.12）
+    model_config = ConfigDict(extra="forbid")
+
     code: str = Field(default="domain", max_length=32)
     name: str = Field(min_length=1, max_length=64)
     parent_id: int | None = None
@@ -37,6 +40,9 @@ class CategoryCreateIn(BaseModel):
 
 
 class CategoryUpdateIn(BaseModel):
+    # 字段名不匹配要 422，不能静默忽略（v1.12）
+    model_config = ConfigDict(extra="forbid")
+
     code: str | None = Field(default=None, max_length=32)
     name: str | None = Field(default=None, min_length=1, max_length=64)
     parent_id: int | None = None

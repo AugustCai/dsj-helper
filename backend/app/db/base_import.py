@@ -9,6 +9,10 @@ _MODELS = [
     "app.modules.datasource.models",
     "app.modules.resource.models",
     "app.modules.project.models",
+    # 专项中心（docs/20）：文档库 / 文件夹 / 版本 / 编辑锁 / 分期里程碑
+    # 单独成文件，避免 models.py 过长；这里显式登记保证 create_all / Alembic 都能看到。
+    "app.modules.project.document_models",
+    "app.modules.project.phase_models",
     "app.modules.inspect.models",
     "app.modules.alert.models",
     "app.modules.task.models",

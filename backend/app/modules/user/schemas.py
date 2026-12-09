@@ -91,6 +91,9 @@ class UserBase(BaseModel):
 
 
 class UserCreateIn(UserBase):
+    # 同 UserUpdateIn：字段名不匹配要 422，不能静默忽略（v1.12）
+    model_config = ConfigDict(extra="forbid")
+
     username: str = Field(min_length=3, max_length=64)
     password: str | None = Field(default=None, max_length=128, description="留空则自动生成随机密码并返回一次")
     role_codes: list[str] = Field(default_factory=lambda: ["operator"])
@@ -138,6 +141,17 @@ class ResetPasswordIn(BaseModel):
 
 
 class UserUpdateIn(BaseModel):
+    """更新用户。
+
+    ⚠️ **`extra="forbid"` 是强制约定（v1.12）**：Pydantic 默认 `ignore`，字段名写错/后端不支持的字段
+    会被**静默丢弃**，接口照样回 200，前端提示"保存成功"但实际没改。
+    本项目已因此踩过两次：`role_ids`（应为 role_codes）、`enabled`（应为 status）。
+    宁可 422 报错让人当场发现，也不要静默不生效。
+    新增可编辑字段时必须同步这里与前端，否则请求会被拒。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
     display_name: str | None = Field(default=None, min_length=1, max_length=64)
     email: str | None = Field(default=None, max_length=128)
     phone: str | None = Field(default=None, max_length=32)
@@ -254,6 +268,9 @@ class RoleCreateIn(BaseModel):
 
 
 class RoleUpdateIn(BaseModel):
+    # 同 UserUpdateIn：字段名不匹配要 422（v1.12）
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, max_length=64)
     description: str | None = Field(default=None, max_length=255)
     data_scope: str | None = None

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.modules.datasource.models import DS_TYPES
 
@@ -33,10 +33,16 @@ class DatasourceBase(BaseModel):
 
 
 class DatasourceCreateIn(DatasourceBase):
+    # 字段名不匹配要 422，不能静默忽略（v1.12）
+    model_config = ConfigDict(extra="forbid")
+
     password: str | None = Field(default=None, max_length=512, description="留空则为无密码")
 
 
 class DatasourceUpdateIn(BaseModel):
+    # 字段名不匹配要 422，不能静默忽略（v1.12）
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=64)
     type: str | None = None
     host: str | None = Field(default=None, min_length=1, max_length=255)

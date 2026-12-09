@@ -493,3 +493,114 @@ class TestLegacyGrantEndpointsUseCascade:
 
         assert from_access == from_service
 
+
+
+# ====================================================================== 9. 专项中心（docs/20 §4.1 / §4.2 / §12）
+class TestProjectCenterCatalog:
+    """专项中心新增的 1 页面 + 10 操作码（docs/20 §4.1）与决策 D1 的守卫。
+
+    为什么单独一组：**新增权限点漏进 `ACTIONS` = 管理员在「权限配置」里永远勾不到**（AGENTS.md F3），
+    而且 D1 要求"代码只声明、不授权"，这两条都是"静默出错"的类型，必须用断言钉死。
+    """
+
+    NEW_ACTIONS = [
+        ("proj.archive", "project:archive", "归档 / 恢复专项"),
+        ("proj.member.manage", "project:member", "管理成员"),
+        ("proj.member.invite", "project:invite", "邀请成员"),
+        ("proj.doc.upload", "project_doc:upload", "上传文档"),
+        ("proj.doc.download", "project_doc:download", "下载文档"),
+        ("proj.doc.edit", "project_doc:edit", "在线编辑 / 重命名 / 移动"),
+        ("proj.doc.delete", "project_doc:delete", "移入回收站 / 彻底删除"),
+        ("proj.phase.manage", "project_phase:manage", "维护期与里程碑"),
+        ("proj.settings", "project:settings", "专项设置"),
+        ("proj.task.link", "project:task", "专项内新增 / 关联任务"),
+    ]
+
+    def test_ten_new_actions_exist_with_group_and_pages(self):
+        """10 个新操作码：都在 ACTIONS、都能在权限码清单里查到（带 group）、都带 pages。"""
+        for key, code, name in self.NEW_ACTIONS:
+            action = pd.ACTION_BY_KEY.get(key)
+            assert action is not None, f"{key} 未声明进 ACTIONS（管理员勾不到）"
+            assert action.code == code, f"{key} 的权限码应为 {code}"
+            assert action.name == name, f"{key} 的中文名应为「{name}」"
+            assert action.pages, f"{key} 缺少 pages（权限矩阵展不开）"
+            for page_key in action.pages:
+                assert page_key in pd.PAGE_BY_KEY, f"{key} 引用了不存在的页面 {page_key}"
+            perm = pd.PERMISSION_DEF_BY_CODE.get(code)
+            assert perm is not None, f"{code} 未进入权限码清单（权限配置页取不到）"
+            assert perm.group == "专项", f"{code} 的 group 应为「专项」，实际 {perm.group}"
+            assert perm.perm_type == pd.PERM_TYPE_ACTION
+
+    def test_proj_detail_page_declared_and_routed(self):
+        """`proj.detail` 详情页：hidden_in_menu + 路由 `/project/:id` 在**真实**前端路由表里存在。"""
+        page = pd.PAGE_BY_KEY.get("proj.detail")
+        assert page is not None, "proj.detail 页面未声明"
+        assert page.hidden_in_menu is True, "详情页不进侧栏"
+        assert page.route_path == "/project/:id"
+        assert page.page_code == "menu:proj.detail"
+        assert page.page_code in pd.PERMISSION_CODE_SET
+        if not ROUTER_FILE.exists():
+            pytest.skip("前端路由文件不存在")
+        # 前端路由由同伴负责加（本任务只交付后端），未合并时跳过而不是红；
+        # 合并后这条断言自动生效 —— 后端 A 不能因为前端还没加路由把自己卡红。
+        text = ROUTER_FILE.read_text(encoding="utf-8")
+        if "project/:id" not in text:
+            pytest.skip("前端 /project/:id 路由尚未合并（前端同伴负责）")
+        assert "proj.detail" in text, "前端详情路由必须声明 meta.page_key='proj.detail'"
+
+    def test_project_delete_code_removed_but_alias_kept(self):
+        """`project:delete` 已下线（专项只能归档）：不在 ACTIONS/权限码清单里，但**别名保留一版**。"""
+        assert not [a for a in pd.ACTIONS if a.code == "project:delete"]
+        assert not [a for a in pd.ACTIONS if a.key == "proj.delete"]
+        assert "project:delete" not in pd.PERMISSION_CODE_SET
+        # 兼容：历史前端/历史库仍可能引用该码，别名表保留指向（标注 deprecated）
+        assert "project:delete" in pd.ALIASES
+
+    def test_default_nav_has_no_dangling_reference(self):
+        for menu in pd.DEFAULT_NAV:
+            if menu.page_key:
+                assert menu.page_key in pd.PAGE_BY_KEY, f"{menu.key} 指向不存在的页面"
+            if menu.group_key:
+                assert menu.group_key in pd.MENU_BY_KEY
+
+    @pytest.mark.parametrize("role", ["operator", "leader"])
+    def test_default_grants_contain_no_project_center_codes(self, role):
+        """**D1 守卫**：`ROLE_DEFAULT_CODES` 不得包含任何专项中心新动作码。
+
+        「授权归管理员」是用户 2026-12-09 的拍板，实施时最容易"顺手"把新码塞进默认授权，
+        一塞就等于绕过「权限配置」页批量放权，这里直接钉死。
+        """
+        granted = set(pd.ROLE_DEFAULT_CODES[role])
+        new_codes = {code for _, code, _ in self.NEW_ACTIONS} | {"project:archive", "project_doc:upload"}
+        leaked = sorted(granted & new_codes)
+        assert not leaked, f"{role} 默认授权里出现了专项中心新码：{leaked}（违反决策 D1）"
+
+    def test_proj_detail_page_granted_to_builtin_roles(self):
+        """但**页面码**必须给 leader/operator：详情页的数据接口都挂 `require_page("proj.detail")`，
+        漏了会出现"能进列表、点进详情全 403"。"""
+        for role in ("operator", "leader"):
+            assert "menu:proj.detail" in set(pd.ROLE_DEFAULT_CODES[role]), f"{role} 缺少 proj.detail 页面码"
+
+    def test_shared_page_codes_all_declared(self):
+        """`_SHARED_PAGE_KEYS` 里每个 key 都必须真实存在（拼错的 key 会被静默跳过，
+        症状是"页面码没授、点进详情全 403"，历史上 proj.detail 就这样漏过一次）。"""
+        for key in pd._SHARED_PAGE_KEYS:
+            assert key in pd.PAGE_BY_KEY, f"_SHARED_PAGE_KEYS 里的 {key} 不存在于 PAGES"
+        for key in pd._OPERATOR_PAGE_KEYS:
+            assert key in pd.PAGE_BY_KEY, f"_OPERATOR_PAGE_KEYS 里的 {key} 不存在于 PAGES"
+
+    def test_proj_detail_has_no_derived_actions_in_defaults(self):
+        """`proj.detail` 进默认页面集**不能**连带把它上面的动作码带进默认授权（D1）。"""
+        leader_actions = {c for c in pd.ROLE_DEFAULT_CODES["leader"] if ":" in c and not c.startswith("menu:")}
+        operator_actions = {c for c in pd.ROLE_DEFAULT_CODES["operator"] if ":" in c and not c.startswith("menu:")}
+        forbidden = {"project:archive", "project:member", "project:invite", "project:settings", "project:task"}
+        assert not (leader_actions & forbidden), sorted(leader_actions & forbidden)
+        assert not (operator_actions & forbidden), sorted(operator_actions & forbidden)
+
+    def test_every_project_action_host_is_reachable(self):
+        """专项动作的宿主页面：`proj.detail` 的实现里必须有 `require_page("proj.detail")` 的接口。"""
+        member_router = MODULES / "project" / "router_member.py"
+        assert member_router.exists(), "router_member.py 缺失"
+        text = member_router.read_text(encoding="utf-8")
+        assert 'require_page("proj.detail")' in text
+        assert 'require_action("proj.member.manage"' in text

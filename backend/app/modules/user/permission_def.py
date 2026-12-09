@@ -87,6 +87,20 @@ PAGES: list[PageDef] = [
     PageDef("ops.directory", "通讯录", "ops", "/ops/directory", "ops-directory", "运维日历", "Notebook"),
     # ---- 专项 ----
     PageDef("proj.list", "专项管理", "project", "/project", "project", "专项", "Flag"),
+    # 专项详情（docs/20 §4.1 / §10.1）：文档库 / 任务 / 里程碑 / 成员 / 动态 五个 tab。
+    # hidden_in_menu=True —— 详情页不进侧栏（从列表点进去），但**仍有自己的页面码**，
+    # `require_page("proj.detail")` 与前端路由 meta.page_key 都用它（否则成员/文档接口无页面闸门）。
+    PageDef(
+        "proj.detail",
+        "专项详情",
+        "project",
+        "/project/:id",
+        "project-detail",
+        "专项",
+        "Flag",
+        True,
+        description="文档库/任务/里程碑/成员/动态",
+    ),
     # ---- 应用导航 ----
     PageDef("app.home", "应用导航", "applink", "/applink", "applink", "应用导航", "Grid"),
     # ---- 系统管理 ----
@@ -233,10 +247,25 @@ ACTIONS: list[ActionDef] = [
     _a("ops.duty.manage", "排班", "duty:manage", "ops.duty"),
     _a("ops.directory.owner", "设置分类负责人(A/B角)", "category:owner", ("ops.directory", "sys.category")),
     # ------------------------------------------------------------------ 专项
+    # docs/20 §4.1：专项中心新增 1 页面 + 10 操作。**只声明不授权**（决策 D1）：
+    # `ROLE_DEFAULT_CODES` / `operator_skip` 一律不改，授不授由管理员在「权限配置」页勾
+    # （`tests/test_access_catalog.py` 断言 operator 默认码里不含任何 project:* 新码）。
     _a("proj.view", "查看专项", "proj_list:view", ("proj.list", "board.project"), "只读：列表/详情/成员/纳管资源", readonly=True),
-    _a("proj.create", "新建专项", "project:create", "proj.list"),
-    _a("proj.write", "编辑专项/成员/纳管", "project:write", "proj.list"),
-    _a("proj.delete", "删除专项", "project:delete", "proj.list"),
+    # 新建专项：入口对所有角色开放**按钮层面**，是否真能建取决于管理员是否授码（docs/20 §4.2）
+    _a("proj.create", "新建专项", "project:create", ("proj.list", "proj.detail")),
+    _a("proj.write", "编辑专项/负责人/纳管资源", "project:write", ("proj.list", "proj.detail"), "改名/说明/负责人转移/纳管资源；组长默认没有"),
+    _a("proj.archive", "归档 / 恢复专项", "project:archive", ("proj.list", "proj.detail"), "专项只能归档不能删除；组长可归档（需填原因）"),
+    _a("proj.member.manage", "管理成员", "project:member", ("proj.list", "proj.detail"), "确认待加入 / 移出 / 改角色"),
+    _a("proj.member.invite", "邀请成员", "project:invite", ("proj.list", "proj.detail"), "负责人直接拉人、普通成员邀请进待确认（受 member_invite 开关）"),
+    _a("proj.doc.upload", "上传文档", "project_doc:upload", ("proj.detail",), "全成员（只读成员除外）"),
+    _a("proj.doc.download", "下载文档", "project_doc:download", ("proj.detail",), "含只读成员与组长（监督态可下载）"),
+    _a("proj.doc.edit", "在线编辑 / 重命名 / 移动", "project_doc:edit", ("proj.detail",)),
+    _a("proj.doc.delete", "移入回收站 / 彻底删除", "project_doc:delete", ("proj.detail",), "默认：上传者本人 + 负责人/专项管理员；组长 supervise 时不可"),
+    _a("proj.phase.manage", "维护期与里程碑", "project_phase:manage", ("proj.detail",), "建期 / 发起 / 达成 / 关闭 / 下一期 / 任务归期"),
+    _a("proj.settings", "专项设置", "project:settings", ("proj.list", "proj.detail"), "期限与续期 / 组长策略 / 成员邀请开关"),
+    _a("proj.task.link", "专项内新增 / 关联任务", "project:task", ("proj.detail", "task.list"), "在专项里建任务、把已有任务关联进专项"),
+    # ⚠️ `project:delete` 已下线（docs/20 §4.1）：`DELETE /projects/{id}` 只返回 410 PROJECT_ARCHIVE_ONLY。
+    # 老授权靠 `ALIASES` 里的兼容条目 + sync 的 deprecated 标记平滑过渡，**不要加回 ACTIONS**。
     # ------------------------------------------------------------------ 应用导航
     _a("app.view", "查看应用导航", "applink:view", "app.home", "无此权限菜单隐藏、顶栏入口隐藏", readonly=True),
     _a("app.manage", "维护应用导航", "applink:manage", "app.home"),
@@ -533,6 +562,8 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "applink:view": ("applink:manage",),  # 有维护权的必然能看
     "proj_list:view": ("project:write",),
     "project:create": ("project:write",),
+    # ⚠️ deprecated（docs/20 §4.1）：`project:delete` 已从 ACTIONS 下线（专项只能归档），
+    # 这里保留一版兼容条目，避免历史库/历史前端引用该码时判定报错；下个版本删除。
     "project:delete": ("project:write",),
     "report:delete": ("report:view:all", "system:config"),
     "task_template:write": ("task:edit", "task:create"),
@@ -618,7 +649,6 @@ _REVERSE_ALIASES: dict[str, tuple[str, ...]] = _build_reverse_aliases()
 _DANGEROUS_CODES = {
     "resource:delete",
     "resource:owner",
-    "project:delete",
     "report:delete",
     "board:global_edit",
     "access:menu_manage",
@@ -669,7 +699,11 @@ _SHARED_PAGE_KEYS = (
     + [f"alert.{k}" for k in ("list", "rule")]
     + [f"board.{k}" for k in ("mine", "project", "global")]
     + [f"ops.{k}" for k in ("calendar", "leave", "duty", "directory")]
-    + ["proj.list", "app.home"]
+    # ⚠️ `proj.detail` 必须在这里：详情页的**数据接口**（成员/文档/期/能力快照）全部挂
+    #    `require_page("proj.detail")`。只加 `proj.list` 会让"能进列表、点进详情全部 403"。
+    #    注意它**不派生任何动作码**——专项的 10 个新动作由 `_PROJECT_EXTRA_ACTION_CODES`
+    #    显式排除（决策 D1：授权归管理员，代码不改默认授权）。
+    + ["proj.list", "proj.detail", "app.home"]
 )
 
 _LEADER_ONLY_PAGE_KEYS: list[str] = []
@@ -704,8 +738,27 @@ def _menu_codes_for_pages(page_keys: list[str]) -> list[str]:
     return codes
 
 
+# docs/20 §4.2 决策 D1：这些操作码**只声明不授权** —— 即使其宿主页面在默认页面集里，
+# 也绝不进入 `ROLE_DEFAULT_CODES`。授不授由管理员在「权限配置」页自己勾。
+# （`tests/test_project_center.py::TestPermissionDeclarations::test_no_default_grant_for_new_codes` 守该断言）
+_PROJECT_EXTRA_ACTION_CODES: frozenset[str] = frozenset(
+    {
+        "project:archive",
+        "project:member",
+        "project:invite",
+        "project_doc:upload",
+        "project_doc:download",
+        "project_doc:edit",
+        "project_doc:delete",
+        "project_phase:manage",
+        "project:settings",
+        "project:task",
+    }
+)
+
+
 def _action_codes_for(pages: list[str], *, skip: set[str] | None = None) -> list[str]:
-    skip = set(skip or set()) | SYS_ONLY_CODES
+    skip = set(skip or set()) | SYS_ONLY_CODES | _PROJECT_EXTRA_ACTION_CODES
     out: list[str] = []
     for action in ACTIONS:
         if action.code in skip:

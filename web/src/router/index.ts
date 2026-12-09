@@ -52,6 +52,10 @@ const routes: RouteRecordRaw[] = [
       { path: 'ops/duty', name: 'ops-duty', component: () => import('@/views/ops/DutyView.vue'), meta: { title: '值班排班', page_key: 'ops.duty' } },
       { path: 'ops/directory', name: 'ops-directory', component: () => import('@/views/ops/DirectoryView.vue'), meta: { title: '通讯录', page_key: 'ops.directory' } },
       { path: 'project', name: 'project', component: () => import('@/views/project/ProjectListView.vue'), meta: { title: '专项管理', page_key: 'proj.list' } },
+      // 专项详情（docs/20 §10.1）：不进侧栏，但有独立页面码 `proj.detail`
+      //（成员/文档/期/能力快照等接口全部挂 `require_page("proj.detail")`，不补这行会"能进列表、点进详情全 403"）。
+      // ⚠️ 必须排在上面 `project` 之后（`project` 是精确路径，同前缀不冲突，但顺序保持"静态在前"的约定）。
+      { path: 'project/:id(\\d+)', name: 'project-detail', component: () => import('@/views/project/ProjectDetailView.vue'), meta: { title: '专项详情', parent: '/project', page_key: 'proj.detail' } },
       { path: 'applink', name: 'applink', component: () => import('@/views/applink/AppLinkView.vue'), meta: { title: '应用导航', page_key: 'app.home' } },
       { path: 'system/users', name: 'sys-users', component: () => import('@/views/system/UserView.vue'), meta: { title: '用户与角色', page_key: 'sys.user' } },
       { path: 'system/orgs', name: 'sys-orgs', component: () => import('@/views/system/OrgView.vue'), meta: { title: '组织架构', page_key: 'sys.org' } },

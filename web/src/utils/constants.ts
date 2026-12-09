@@ -207,11 +207,107 @@ export const REPORT_SCOPES = [
   { value: 'all', label: '全体' },
 ]
 
-/** 专项状态（docs/04 §5 project.status） */
-export const PROJECT_STATUS = [
-  { value: 'active', label: '进行中', type: 'primary' },
-  { value: 'archived', label: '已归档', type: 'info' },
+/* ====================================================================== 专项中心（docs/20 §10.6）
+ *
+ * F1（AGENTS.md §4.0）：界面上出现代号就必须给中文名 + 一句话说明，因此下面每个枚举项都带 `help`。
+ * `expired` 是**派生态**（由 `end_at` 与今天比较得出，不落库），列表/详情一律用后端
+ * `effective_status` 判定，不要自己拿 `status` 去猜。
+ */
+
+/** 专项状态（docs/20 §3.1 / §10.6；在旧的 active/archived 上新增 expired） */
+export const PROJECT_STATUS: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'active', label: '进行中', type: 'primary', help: '成员可上传文档、新增任务' },
+  { value: 'expired', label: '已到期', type: 'warning', help: '有期限专项超过了结束日期，只读；可续期或归档' },
+  { value: 'archived', label: '已归档', type: 'info', help: '只读保留，可恢复；专项不支持删除' },
 ]
+
+/** 专项状态说明（代号 → 一句话解释） */
+export const PROJECT_STATUS_HELP: Record<string, string> = Object.fromEntries(
+  PROJECT_STATUS.map((i) => [i.value, i.help]),
+)
+
+/** 专项期限类型 `duration_type`（docs/20 §3.1） */
+export const DURATION_TYPE: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'ongoing', label: '长期', type: 'info', help: '不设结束日期，长期有效' },
+  { value: 'fixed', label: '有期限', type: 'warning', help: '设定结束日期，到期后转为只读' },
+]
+
+export const DURATION_TYPE_HELP: Record<string, string> = Object.fromEntries(
+  DURATION_TYPE.map((i) => [i.value, i.help]),
+)
+
+/**
+ * 文档类型三档（docs/20 §5.1 / §10.6）。
+ *
+ * ⚠️ **扩展名清单不在前端**——由 `GET /projects/doc-kinds` 下发、`stores/docKind.ts` 缓存并判定；
+ * 这里只放"档位的中文名与解释"，用于列头 tooltip 与图例（F1）。
+ * `legacy`（老 Office 格式 `.doc/.xls/.ppt/.wps`）在界面上归入「仅下载」，但保留独立代号，
+ * 因为后端会把它单独分档（将来接 LibreOffice 转换时口径不变）。
+ */
+export const DOC_KINDS: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'editable', label: '可编辑', type: 'primary', help: '在线修改并保留历史版本（文本类）' },
+  { value: 'preview', label: '可预览', type: 'success', help: '在线查看，不能修改（Office / PDF / 图片）' },
+  { value: 'legacy', label: '仅下载', type: 'warning', help: '老版 Office 格式（.doc/.xls/.ppt），不支持在线打开，请下载后用本地软件查看' },
+  { value: 'binary', label: '仅下载', type: 'info', help: '不支持在线打开（压缩包等）' },
+]
+
+export const DOC_KIND_HELP: Record<string, string> = Object.fromEntries(
+  DOC_KINDS.map((i) => [i.value, i.help]),
+)
+
+/** 期（里程碑）状态 `phase.status`（docs/20 §7.2 / §10.6） */
+export const PHASE_STATUS: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'planned', label: '未开始', type: 'info', help: '计划中，需手动发起' },
+  { value: 'active', label: '进行中', type: 'primary', help: '本期任务推进中' },
+  { value: 'achieved', label: '已达成', type: 'success', help: '本期任务全部闭环，里程碑达成' },
+  { value: 'closed', label: '已关闭', type: 'info', help: '人工结束的本期（遗留任务不删）' },
+]
+
+export const PHASE_STATUS_HELP: Record<string, string> = Object.fromEntries(
+  PHASE_STATUS.map((i) => [i.value, i.help]),
+)
+
+/** 期类型 `phase.kind`（docs/20 §7.3） */
+export const PHASE_KIND: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'phase', label: '执行期', type: 'primary', help: '一期目标推进：有任务与验收标准，任务全闭环后里程碑达成' },
+  { value: 'maintenance', label: '维护期', type: 'info', help: '专项收尾后的日常维护：不设达成判定，随开随用' },
+]
+
+/** 专项内角色（docs/20 §4.3 / §9.2） */
+export const PROJECT_MEMBER_ROLE: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'owner', label: '负责人', type: 'danger', help: '专项唯一负责人：全部操作 + 归档；不可退出，需先转移' },
+  { value: 'manager', label: '专项管理员', type: 'warning', help: '协助负责人：文档、成员、期与归档都能做' },
+  { value: 'member', label: '成员', type: 'primary', help: '可上传/编辑文档；可邀请他人（邀请需负责人确认）' },
+  { value: 'viewer', label: '只读成员', type: 'info', help: '只能查看与下载文档，不能上传、编辑或邀请' },
+]
+
+/** 成员状态 `project_member.status`（docs/20 §4.4） */
+export const PROJECT_MEMBER_STATUS: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'active', label: '已加入', type: 'success', help: '正式成员，可正常访问专项内容' },
+  { value: 'pending', label: '待确认', type: 'warning', help: '普通成员邀请的加入申请，需负责人确认后才进文档库' },
+  { value: 'left', label: '已移出', type: 'info', help: '已移出（不删记录）；其上传的文档保留在专项内' },
+]
+
+/**
+ * 专项内**能力名** → 中文（docs/20 §4.3）。
+ *
+ * 后端返回的 `capabilities` 是能力名数组（`view/upload/...`），前端据此显隐按钮；
+ * 排查权限问题时界面上要能看懂"缺的是哪个能力"，所以这里必须给中文（F1）。
+ */
+export const PROJECT_CAPABILITY_LABEL: Record<string, string> = {
+  view: '查看专项/成员/文档列表',
+  upload: '上传 / 重传文档',
+  download: '下载 / 预览文档',
+  edit: '在线编辑 / 重命名 / 移动 / 建文件夹',
+  delete_doc: '移入回收站（普通成员仅限自己上传的）',
+  purge_doc: '彻底删除文档',
+  manage_member: '管理成员（确认待加入 / 移出 / 改角色）',
+  invite: '邀请成员',
+  archive: '归档 / 恢复专项',
+  settings: '专项设置（期限 / 组长策略 / 邀请开关）',
+  manage_phase: '维护期与里程碑',
+  link_task: '专项内建任务 / 关联任务',
+}
 
 export const SEVERITY_META: Record<string, { label: string; type: string; color: string }> = {
   P1: { label: 'P1', type: 'danger', color: '#dc2626' },

@@ -41,6 +41,14 @@
   - 契约测试 `tests/test_access_catalog.py`：`require_action/require_page` 引用的 key 必须存在、页面路由必须存在于前端、内置角色默认授权不能漏页面、级联/防锁死/别名/双闸门/R4 均有断言。
   - 过渡开关 `ACCESS_STRICT`（`.env`，默认 `strict`）：设为 `off` 时 `require_page/require_action` 只保留登录校验，用于"先上线再逐个角色确认授权"；`python -m app.cli access-sync --report` 可列出各角色待补授权。
   - **授权入口只有一个**：「权限配置」`/system/access`。「用户与角色 → 角色管理」tab **只做角色 CRUD**，不含权限矩阵——历史上两处都能改授权、且走两套后端逻辑（老的直写 `sys_role_permission` **不带级联**），互相覆盖导致"勾了操作却看不到菜单"。
+  - **编辑类 schema 必须 `extra="forbid"`（v1.12 强制）**：`UserUpdateIn/UserCreateIn/RoleUpdateIn/ProjectUpdateIn/DatasourceUpdateIn/DatasourceCreateIn/CategoryUpdateIn` 全部开启。
+    Pydantic 默认 `extra="ignore"` 会把**后端不认识的字段静默丢弃**，接口照样 200、界面提示"保存成功"，但实际没改 ——
+    本项目因此连踩三次：`role_ids`(应 role_codes)、`enabled`(应 status)、用户上的 `data_scope`(属于角色)。
+    **新增可编辑字段必须同步改 schema**，否则请求直接 422（宁可报错也不要静默不生效）。
+    `tests/test_edit_contract.py` 会校验所有编辑 schema 都开了 forbid，并比对前端源码的提交字段。
+  - **数据范围属于角色**（`sys_role.data_scope`），用户的 `data_scope` 是各角色取最宽的**只读聚合值**，
+    前端用户弹窗只能展示、不能编辑（要改去「角色管理」）。
+  - **组织表没有 `code` 列**（`sys_organization`），前端不应有"编码"输入框；需要编码用「资源分类」。
   - **写授权必须收敛到 `access_service.set_role_permissions`**：`PUT /access/roles/{id}/permissions`、`PUT /roles/{id}/permissions`、`PUT /roles/{id}`（带 `permission_codes`）、`POST /roles`（带 `permission_codes`）全部转调它，保证级联与防锁死一致；`tests/test_access_catalog.py::TestLegacyGrantEndpointsUseCascade` 锁死该契约。
 - 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
 - 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
@@ -168,7 +176,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 687 passed / 1 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
+python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 931 passed / 2 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
 ```
 

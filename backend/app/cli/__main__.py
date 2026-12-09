@@ -111,6 +111,7 @@ def cmd_access_sync(args: argparse.Namespace) -> int:
             print("  菜单:  ", sorted({m.key for m in pd.DEFAULT_NAV} - db_menus) or "无")
             print("  页面:  ", sorted({p.key for p in pd.PAGES} - db_pages) or "无")
             print("  操作:  ", sorted({a.key for a in pd.ACTIONS} - db_actions) or "无")
+            print("  下线操作:", sorted(db_actions - {a.key for a in pd.ACTIONS}) or "无")
         else:
             stats = access_service.sync_permission_codes(db)
             catalog = access_service.sync_catalog(db)
@@ -125,6 +126,9 @@ def cmd_access_sync(args: argparse.Namespace) -> int:
                 missing = sorted(want - cur)
                 if missing:
                     print("   ⚠️ 未授权但默认应授权：", missing[:20], "..." if len(missing) > 20 else "")
+                extra = sorted(cur - want)
+                if extra:
+                    print("   ℹ️ 已授权但非默认（管理员手工授予，保持不动）：", extra[:30], "..." if len(extra) > 30 else "")
     finally:
         db.close()
     return 0

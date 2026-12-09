@@ -149,6 +149,7 @@ class Task(PkMixin, TimestampMixin, Base):
         UniqueConstraint("task_no", name="uk_task_no"),
         Index("idx_task_owner_status", "owner_id", "status"),
         Index("idx_task_project", "project_id", "status"),
+        Index("idx_task_phase", "task_phase_id"),
         Index("idx_task_resource", "resource_id"),
         Index("idx_task_status_updated", "status", "updated_at"),
         Index("idx_task_status_submitted", "status", "submitted_at"),
@@ -174,6 +175,9 @@ class Task(PkMixin, TimestampMixin, Base):
     )
     resource_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="关联资源")
     project_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="关联专项")
+    # 所属"期"（里程碑，docs/20 §3.2/§3.11）：NULL = 落在专项未分期池。
+    # 列由迁移 `0012_project_center` 建立；这里同步声明，保证 create_all（SQLite 单测）与迁移一致。
+    task_phase_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="所属期(里程碑)id")
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="manual", server_default="manual", comment="manual/alert/ai")
     content_md: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="主文档（定式 Markdown）")
     content_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已保存版本号（自动保存不增）")

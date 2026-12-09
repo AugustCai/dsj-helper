@@ -79,7 +79,8 @@
           />
         </el-form-item>
         <el-form-item label="名称" prop="name"><el-input v-model="form.name" placeholder="如：数据平台组" /></el-form-item>
-        <el-form-item label="编码"><el-input v-model="form.code" class="mono" placeholder="可选，如 data_platform" /></el-form-item>
+        <!-- 组织表（sys_organization）没有 code 列，历史上这里有个"编码"输入框，
+             填了后端不接收、静默丢弃（v1.12 移除）。需要编码请用「资源分类」，那里有 code。 -->
         <el-form-item label="负责人">
           <el-select v-model="form.leader_id" filterable clearable placeholder="可选" style="width: 100%">
             <el-option v-for="u in users" :key="u.id" :label="u.display_name" :value="u.id" />
@@ -192,7 +193,7 @@ function toggleAll() {
 const editVisible = ref(false)
 const editing = ref<any>(null)
 const formRef = ref<FormInstance>()
-const form = reactive<any>({ parent_id: undefined, name: '', code: '', leader_id: undefined, sort: 0, description: '' })
+const form = reactive<any>({ parent_id: undefined, name: '', leader_id: undefined, sort: 0, description: '' })
 const rules: FormRules = { name: [{ required: true, message: '请输入组织名称', trigger: 'blur' }] }
 
 function openEdit(row?: any, parent?: any) {
@@ -200,7 +201,6 @@ function openEdit(row?: any, parent?: any) {
   Object.assign(form, {
     parent_id: row?.parent_id ?? parent?.id ?? undefined,
     name: row?.name || '',
-    code: row?.code || '',
     leader_id: row?.leader_id,
     sort: row?.sort ?? 0,
     description: row?.description || '',

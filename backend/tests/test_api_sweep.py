@@ -198,7 +198,13 @@ class TestApiSweep:
         assert api.get(f"/api/v1/projects/{pid}/members").status_code == 200
         assert api.get(f"/api/v1/projects/{pid}/resources").status_code == 200
         assert api.put(f"/api/v1/projects/{pid}", json={"description": "x"}).status_code == 200
-        assert api.delete(f"/api/v1/projects/{pid}").status_code == 200
+        # docs/20 §8.1：**专项只能归档、不能删除**。DELETE 保留路由但返回 410 引导归档，
+        # 归档/恢复走专门接口（会留痕 archived_at/by/note）。
+        assert api.delete(f"/api/v1/projects/{pid}").status_code == 410
+        assert api.post(f"/api/v1/projects/{pid}/archive", json={"note": "sweep 归档"}).status_code == 200
+        assert api.get(f"/api/v1/projects/{pid}").json()["status"] == "archived"
+        assert api.post(f"/api/v1/projects/{pid}/restore").status_code == 200
+        assert api.get(f"/api/v1/projects/{pid}").json()["status"] == "active"
 
     def test_05_task_full_lifecycle(self, api):
         r = api.post("/api/v1/tasks", json={"title": f"SWEEP任务{uuid.uuid4().hex[:4]}", "priority": "P2", "task_type": "project"})

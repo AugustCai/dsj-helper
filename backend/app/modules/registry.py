@@ -7,6 +7,13 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     ("app.modules.user.access_router", "router", "/api/v1", "access"),
     ("app.modules.datasource.router", "router", "/api/v1", "datasource"),
     ("app.modules.resource.router", "router", "/api/v1", "resource"),
+    # ---- 专项中心（docs/20）----
+    # ⚠️ **顺序铁律**：`router_doc` 里有静态路径 `GET /projects/doc-kinds`，
+    # 必须**排在** `project.router` 的 `/projects/{project_id}` 之前注册，
+    # 否则会被当成 project_id 解析 → 422（AGENTS.md 路由约定）。
+    ("app.modules.project.router_doc", "router", "/api/v1", "project-doc"),
+    ("app.modules.project.router_member", "router", "/api/v1", "project-member"),
+    ("app.modules.project.router_phase", "router", "/api/v1", "project-phase"),
     ("app.modules.project.router", "router", "/api/v1", "project"),
     ("app.modules.applink.router", "router", "/api/v1", "applink"),
     ("app.modules.audit.router", "router", "/api/v1", "audit"),

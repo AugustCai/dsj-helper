@@ -206,10 +206,12 @@
           <div class="form-hint">角色决定权限点；多角色取并集</div>
         </el-form-item>
         <el-form-item label="数据范围">
-          <el-radio-group v-model="form.data_scope">
-            <el-radio-button v-for="s in DATA_SCOPES" :key="s.value" :value="s.value">{{ s.value === 'SELF' ? '本人' : s.value === 'TEAM' ? '本组' : '全部' }}</el-radio-button>
-          </el-radio-group>
-          <div class="form-hint">{{ labelOf(DATA_SCOPES, form.data_scope) }}</div>
+          <!-- 数据范围属于**角色**（sys_role.data_scope），用户这里是各角色取最宽的只读聚合值。
+               历史上做成可编辑单选框 → 改了后端根本没有该字段 → 静默不生效（v1.12 修复）。 -->
+          <el-tag type="info" effect="plain">{{ labelOf(DATA_SCOPES, form.data_scope) }}</el-tag>
+          <div class="form-hint">
+            数据范围由<b>角色</b>决定（多角色取最宽）。要改请到「角色管理」编辑对应角色的数据范围。
+          </div>
         </el-form-item>
         <el-form-item label="邮箱">
           <el-input v-model="form.email" placeholder="用于通知" />
@@ -469,8 +471,11 @@ async function saveUser() {
 async function onUserCmd(cmd: string, row: any) {
   if (cmd === 'toggle') {
     try {
-      await put(`/users/${row.id}`, { enabled: row.enabled === false })
-      ElMessage.success(row.enabled === false ? '已启用' : '已禁用')
+      /* ⚠️ 后端字段是 `status`（1 启用 / 0 禁用），不是 `enabled`。
+       * 历史上提交 `{enabled: ...}` 被 Pydantic 静默忽略 → 提示已启用/禁用但实际没变（v1.12 修复）。 */
+      const nextStatus = row.status === 0 ? 1 : 0
+      await put(`/users/${row.id}`, { status: nextStatus })
+      ElMessage.success(nextStatus === 1 ? '已启用' : '已禁用')
       loadUsers()
     } catch {
       /* toast */
