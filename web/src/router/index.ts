@@ -48,6 +48,8 @@ const routes: RouteRecordRaw[] = [
       // 旧路径 /task/templates 保留重定向，避免收藏/旧链接 404
       { path: 'task/categories', name: 'task-categories', component: () => import('@/views/task/CategoryView.vue'), meta: { title: '任务分类', parent: '/task/list', page_key: 'task.category' } },
       { path: 'task/templates', redirect: (to: any) => ({ path: '/task/categories', query: to.query }) },
+      // 任务导图（docs/21）：静态路径，必须放在 `task/:id(\\d+)` 之前（AGENTS.md 路由约定）
+      { path: 'task/map', name: 'task-map', component: () => import('@/views/task/TaskMapView.vue'), meta: { title: '任务导图', parent: '/task/list', page_key: 'task.map' } },
       { path: 'report', name: 'report', component: () => import('@/views/report/ReportView.vue'), meta: { title: '报告中心', parent: '/task/list', page_key: 'report' } },
       // ---- 运维日历与排班（docs/17）----
       { path: 'ops/calendar', name: 'ops-calendar', component: () => import('@/views/ops/CalendarView.vue'), meta: { title: '日历总览', page_key: 'ops.calendar' } },

@@ -421,7 +421,8 @@ def serialize_brief(
         "rejected_count": int(getattr(row, "rejected_count", 0) or 0),
         # 总体进度（docs/19 v1.1）：列表页由 list_tasks 批量传入子任务完成度
         # ⚠️ 字段名必须是 progress_info：`progress` 已是「处理记录时间线」的既有字段
-        "progress_info": compute_progress(row, (progress_stats or {}).get(row.id)),
+        # docs/21 §3.6.1：统一走 progress_of_task()，专项任务按 6 态映射而非恒为 0
+        "progress_info": progress_of_task(row, (progress_stats or {}).get(row.id)),
         # 有无实施步骤（需求 v2.4）：决定「派发」按钮是否显示 ——
         # 有子任务时实施人由步骤指派决定，主线不再允许整单派发（避免双重派发）。
         # 列表页由 list_tasks 批量传入（`_subtask_stats_map` 的 `total`），不要逐行查。
@@ -518,7 +519,7 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
     )
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
     sub_summary = base.get("subtasks") or {}
-    base["progress_info"] = compute_progress(row, sub_summary.get("stats"))
+    base["progress_info"] = progress_of_task(row, sub_summary.get("stats"))
     # 有无实施步骤（需求 v2.4）：详情页据此隐藏「派发」按钮并提示去步骤里指派。
     # 详情页是单条查询，直接用已算好的 subtasks 汇总，不额外查库。
     base["has_subtasks"] = bool((sub_summary.get("stats") or {}).get("total", 0))
@@ -930,6 +931,88 @@ def compute_progress(row: Task, subtask_stats: dict[str, Any] | None = None) -> 
     }
 
 
+# 专项任务（project，旧 6 态）的进度基准值（docs/21 §3.6.1）。
+# 为什么单列一张表：`compute_progress()` 只认 ops 的 7 态，project 的
+# draft/open/in_progress/pending 会全部落进 else 分支被算成 0/"待接收"；
+# 而 `_progress_of()` 原来干脆对 project 直接返回 0。两者都错，故由
+# `progress_of_task()` 按任务类型分派。**三处（列表/详情/导图）必须都走它**。
+PROJECT_PROGRESS_BASE: dict[str, int] = {
+    "draft": 0,
+    "open": 10,
+    "in_progress": 50,
+    "pending": 40,  # 等待外部条件：略低于 in_progress，体现"有推进但被阻塞"
+    "resolved": 90,  # 与 ops 共用语义
+    "closed": 100,  # 与 ops 共用语义
+}
+
+# 专项任务状态 → 中文阶段名（与前端 utils/constants.ts 的 TASK_STATUS 口径一致，不要新造）
+PROJECT_STAGE_LABELS: dict[str, str] = {
+    "draft": "草稿",
+    "open": "待处理",
+    "in_progress": "进行中",
+    "pending": "等待中",
+    "resolved": "待确认",
+    "closed": "已关闭",
+}
+
+
+def progress_of_task(row: Task, subtask_stats: dict[str, Any] | None = None) -> dict[str, Any]:
+    """任务总体进度的**唯一入口**（docs/21 §3.6.1；导图 / 列表 / 详情三处同源）。
+
+    - `ops`：委托 `compute_progress()`（7 态 + 子任务加权，行为完全不变）；
+    - `project`：按 `PROJECT_PROGRESS_BASE` 取固定值，未列出的状态按 0 兜底并 warning。
+
+    ⚠️ **不要**用 `compute_progress()` 直接算 project 任务：它只认 7 态，
+    `open/in_progress/pending/draft` 会全部落到 else 分支被算成 0；
+    也**不要**再退回 `_progress_of()` 的旧实现（对 project 恒为 0）。
+    """
+    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS:
+        return compute_progress(row, subtask_stats)
+    status = (getattr(row, "status", "") or "").strip()
+    percent = PROJECT_PROGRESS_BASE.get(status)
+    if percent is None:
+        logger.warning("未知的专项任务状态 %r（task %s），进度按 0 处理", status, getattr(row, "id", "?"))
+        percent = 0
+    return {
+        "percent": percent,
+        "stage": PROJECT_STAGE_LABELS.get(status, status),
+        "subtask_total": 0,
+        "subtask_done": 0,
+    }
+
+
+def task_in_period_clause(db: Session, start_utc: Any, end_utc: Any):
+    """「本期有动作」的三路并集条件（docs/18 §16.3 / docs/21 §5.3.2）。
+
+    满足任一即算"本期发生过工作"：
+    1. **新建**：`created_at ∈ [start, end)`；
+    2. **关闭**：`closed_at ∈ [start, end)`（**跨期任务也算**，否则周报出现"本周完成 0 单"）；
+    3. **有处理动作**：`id IN (SELECT task_id FROM task_progress WHERE created_at ∈ [start, end))`。
+
+    ⚠️ **报告中心与任务导图必须共用本函数**（同一口径），不要各写一份 OR 条件。
+    `task_progress` 表不可用（老库未迁移）时自动退化为前两路，不抛错。
+    """
+    from app.modules.task.models import Task
+
+    # 局部导入：避免 task 模块顶层依赖 dashboard（report 也从 dashboard 取 has_table）
+    from app.modules.dashboard.datasets import has_table
+
+    created_clause = and_(Task.created_at >= start_utc, Task.created_at < end_utc)
+    closed_clause = and_(Task.closed_at.isnot(None), Task.closed_at >= start_utc, Task.closed_at < end_utc)
+    id_clauses = [created_clause, closed_clause]
+    if has_table(db, "task_progress"):
+        try:
+            from app.modules.task.models import TaskProgress
+
+            progress_ids = select(TaskProgress.task_id).where(
+                TaskProgress.created_at >= start_utc, TaskProgress.created_at < end_utc
+            )
+            id_clauses.append(Task.id.in_(progress_ids))
+        except Exception:  # noqa: BLE001 - 表存在但模型不可用时退化为两维
+            pass
+    return or_(*id_clauses)
+
+
 def _last_progress_map(db: Session, task_ids: list[int]) -> dict[int, dict[str, Any]]:
     """批量取每个任务的**最后一条处理记录**（列表「最近进展」列用，docs/19 v1.4）。
 
@@ -985,11 +1068,12 @@ def _subtask_stats_map(db: Session, task_ids: list[int]) -> dict[int, dict[str, 
 
 
 def _progress_of(db: Session, row: Task) -> dict[str, Any]:
-    """单个任务的进度（详情页用；列表页请用 `_subtask_stats_map` 批量算）。"""
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        return {"percent": 0, "stage": "", "subtask_total": 0, "subtask_done": 0}
+    """单个任务的进度（详情页用；列表页请用 `_subtask_stats_map` 批量算）。
+
+    docs/21 §3.6.1：统一委托 `progress_of_task()`——专项任务不再恒为 0。
+    """
     stats = _subtask_stats_map(db, [row.id]).get(row.id) or {}
-    return compute_progress(row, stats)
+    return progress_of_task(row, stats)
 
 
 def _subtask_summary(db: Session, row: Task) -> dict[str, Any]:

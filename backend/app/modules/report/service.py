@@ -282,24 +282,12 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
         return empty
     try:
         from app.modules.task.models import Task
-        from app.modules.task.service import user_name_map
+        from app.modules.task.service import task_in_period_clause, user_name_map
 
         clause = _scope_clause_for_tasks(db, user, scope_type, scope_id)
-        created_clause = and_(Task.created_at >= start_utc, Task.created_at < end_utc)
-        closed_clause = and_(Task.closed_at.isnot(None), Task.closed_at >= start_utc, Task.closed_at < end_utc)
-        id_clauses = [created_clause, closed_clause]
-        # 维度 3：本期有处理动作（task_progress）
-        if has_table(db, "task_progress"):
-            try:
-                from app.modules.task.models import TaskProgress
-
-                progress_ids = select(TaskProgress.task_id).where(
-                    TaskProgress.created_at >= start_utc, TaskProgress.created_at < end_utc
-                )
-                id_clauses.append(Task.id.in_(progress_ids))
-            except Exception:  # noqa: BLE001 - 表存在但模型不可用时退化为两维
-                pass
-        stmt = select(Task).where(or_(*id_clauses))
+        # 三路并集（新建 ∪ 本期关闭 ∪ 本期有处理动作）抽到 task.service，与任务导图共用同一口径
+        # （docs/21 §5.3.2：不能在两处各写一份 OR 条件，否则汇报数字对不上）
+        stmt = select(Task).where(task_in_period_clause(db, start_utc, end_utc))
         if clause is not None:
             stmt = stmt.where(clause)
         tasks = list(db.execute(stmt.order_by(Task.updated_at.desc())).scalars().all())

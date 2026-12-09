@@ -70,6 +70,9 @@ PAGES: list[PageDef] = [
     # 注意 page_key 必须与前端路由的 `meta.page_key` 一致（`/task/categories`），
     # 改名由迁移 0013 同步 `sys_menu` / `sys_page` 行，老库不会丢管理员配过的菜单。
     PageDef("task.category", "任务分类", "task", "/task/categories", "task-categories", "工作任务", "Files"),
+    # 任务导图（docs/21）：任务全景只读视图。图标用 Connection（导图/网络结构）；
+    # **不要用 Share**——本项目 Share 的语义是"任务分享/免登录分享链接"，会误导。
+    PageDef("task.map", "任务导图", "task", "/task/map", "task-map", "工作任务", "Connection"),
     PageDef("report", "报告中心", "report", "/report", "report", "工作任务", "Document"),
     # ---- 数据资源 ----
     PageDef("res.list", "资源台账", "resource", "/resource/list", "resource-list", "数据资源", "Coin"),
@@ -218,6 +221,11 @@ ACTIONS: list[ActionDef] = [
     _a("task.category.write", "新建 / 编辑 / 停用分类", "task_category:write", "task.category", "含恢复默认模板"),
     _a("task.category.delete", "删除自定义分类", "task_category:delete", "task.category", "内置分类不可删；有任务引用 409"),
     _a("task.category.ai_draft", "AI 一键生成分类模板", "task_category:ai_draft", "task.category", "可单独授给会写模板的人而不给 CRUD"),
+    # 任务导图（docs/21 §6.3）：两个**只读**操作码。
+    # ⚠️ 不是"只声明不授权"——页面码 `menu:task.map` 授给角色时这两个必须一起有，
+    #    否则"菜单能看见、进去是空图"。两者都不产生数据变更，默认授予风险低。
+    _a("task.map.view", "查看任务导图", "task_map:view", "task.map", "任务全景（只读）", readonly=True),
+    _a("task.map.export", "导出导图 / 复制大纲", "task_map:export", "task.map", "PNG + Markdown 大纲（只读输出）", readonly=True),
     # ------------------------------------------------------------------ 报告
     _a("report.view", "查看/生成/导出报告", "report:view:team", "report"),
     _a("report.view_all", "查看全部报告", "report:view:all", "report"),
@@ -349,10 +357,13 @@ DEFAULT_NAV: list[MenuDef] = [
     _group("menu.task", "工作任务", "Document", 20),
     _leaf("task.list", sort=21, group_key="menu.task"),
     _leaf("task.category", sort=22, group_key="menu.task"),
-    _leaf("report", sort=23, group_key="menu.task"),
+    # 任务导图（docs/21）：排在「任务分类」之后、「报告中心」之前（先看全景，再出报告）。
+    # report 23→24、proj.list 24→25 顺延；sort 调整只对未 dirty 的菜单行生效（见 access_service.sync_catalog）。
+    _leaf("task.map", sort=23, group_key="menu.task"),
+    _leaf("report", sort=24, group_key="menu.task"),
     # 需求 4a：专项管理从**顶层**移入「工作任务」分组下（用户要求"放到任务管理的子目录中"）。
     # 只改菜单位置，**页面 key / 权限码全部不变**（历史授权继续有效）。
-    _leaf("proj.list", title="专项管理", icon="Flag", sort=24, group_key="menu.task"),
+    _leaf("proj.list", title="专项管理", icon="Flag", sort=25, group_key="menu.task"),
     # 数据资源
     _group("menu.resource", "数据资源", "Coin", 30),
     _leaf("res.list", sort=31, group_key="menu.resource"),
@@ -613,6 +624,10 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "report:view:all": ("menu:report",),
     "task:create": ("menu:task.list",),
     "task:edit": ("menu:task.list", "menu:task.category"),
+    # 任务导图（docs/21 §6.4）：能进页面即可查看/导出（都是只读输出）。
+    # 只对"未迁移角色的老库"生效——持有任意 `menu:*` 新码的角色严格按新码判定，不做别名回退。
+    "task_map:view": ("menu:task.map",),
+    "task_map:export": ("menu:task.map",),
     "task:share": ("menu:task.list",),
     "task:close": ("menu:task.list",),
     "user:manage": ("menu:sys.user", "menu:sys.org"),
@@ -717,6 +732,9 @@ _SHARED_PAGE_KEYS = (
         "task.list",
         "task.detail",
         "task.category",
+        # 任务导图（docs/21 §6.3 D7）：默认授予 leader + operator。
+        # `task_map:view/export` 都是只读码，会由本页面自动派生，无需另列。
+        "task.map",
         "report",
     ]
     + [f"res.{k}" for k in ("list", "detail", "plan", "job")]

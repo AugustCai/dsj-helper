@@ -1,4 +1,4 @@
-# AGENTS.md — 运维支撑平台（dsj-helper）
+﻿# AGENTS.md — 运维支撑平台（dsj-helper）
 
 > **本文件是项目的唯一权威说明。任何人（含 AI 智能体）对项目做出任何结构、接口、配置、部署方式的变更，都必须在同一次变更中同步更新本文件。**
 > 规则详见文末「§9 更新规则（强制）」。
@@ -12,7 +12,7 @@
 ```
 多数据源定时巡检 → 未更新 / 数据同比波动预警 → 通知负责人
       → 预警一键转 AI 运维任务 / 聊天记录截图 AI 识别建任务（Markdown 定式 + 编辑锁 + 编辑记录 + 免登录分享）
-      → 个人 / 专项 / 全体可定制看板 → 周报月报 → 统一跳转已有运维系统
+      → 个人 / 专项 / 全体可定制看板 → **任务导图（任务全景）** → 周报月报 → 统一跳转已有运维系统
 ```
 
 - 角色：管理员（系统管理、基础配置）/ 组长（可看可编辑本组成员任务）/ 运维人员（管自己负责的资源）
@@ -236,7 +236,11 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_task_taskflow_perms.py`（15）**细粒度权限**：首/末子任务实施人可完成、中间步骤不可、负责人/被指派人可完成、无关组员不可；只有负责人可确认/打回、被指派人即便有 task:edit 也不可、打回理由必填；实施人只能改自己的子任务、可加备注附件、不能改标题/改派、多实施人任一人可改
 - `test_task_problem_review.py`（27）**AI 评审问题描述**：权限（非接收人 403 / 管理员可评审未接收任务 / 专项 409）、每轮 ≤3 问、回答进下一轮、**AI 判定 done 但任务内容不变**、**第 6 轮后端强制 done**、会话不可跨任务、AI 关闭/调用失败/返回不可解析 → **503 且不建会话**、`review.can_review` 判定、`start` 幂等与 `force` 重建、**apply 写 content_md + 处理记录且不推进状态**、重复 apply 409、取消后不能并入、`/review/start` 不被 `/{sid}` 抢占、历史空值兼容；**回归**：`apply` 必须先 done（未结束 409 `REVIEW_NOT_DONE`）、**`answer` 时 AI 失败仍保留用户回答**、`start(force)` 结束旧 active、非选项 choices 被丢弃、超 2 万字**不静默截断**而是拒绝并入
 - `test_workbench_todo.py`（4）**工作台待办口径**：未闭环覆盖 7 态、旧口径查不到（bug 成因）、KPI 条数==列表条数、resolved 计入默认列表
+- `test_home_board.py`（15）**工作台重设计聚合接口 `/home/board`**：结构与阶段顺序契约、非法 scope 422、`task_kpi.todo` == `/tasks?mine=true` 条数、关闭后待办减 1、P1/超期分别计数、**漏斗各阶段之和 == 任务总数且进度分桶之和 == 未闭环数**、无样本时 `avg_handle_hours` 为 `None`（不是 0）、专项只统计 `project_id` 挂靠的任务、**`expired` 走 `derive_status` 派生**、归档专项不进看板、他人专项不出现、**`alert_brief` 只有摘要无明细列表**且 `open` 与 `/home/overview.open_alert` 同口径、**单块抛异常时接口仍 200 只降级该块**、管理员 team 口径 ⊇ mine
 - `test_task_taskflow_auto.py`（9）**子任务自动推进主任务**：派发→assigned、doing→processing、不倒退/不越级/不动 closed、写自动流转记录、通知相关人
+
+**第五轮新增测试（任务导图 docs/21）**：
+- `test_task_map.py`（20）**`GET /tasks/map`**：路由不被 `{task_id}` 抢占、401/403、`scope=mine` 与 `/tasks?mine=true` 条数一致、`scope=all` 越权 403（**不静默降级**）、**D3 可见性口径**（`can_see_all_tasks` 按 `data_scope`，`task:edit` 不算）、五层结构、**L2 标签来自 `task_category.name`**、节点统计自洽（`open+resolved+done==total`、子节点之和==父节点）、**进度取算术平均不是求和**、叶子进度==详情 `progress_info.percent`、**专项任务 6 态映射**（draft0/open10/in_progress50/pending40/resolved90/closed100）、逾期判定（已关闭不算）、**跨期关闭计入本期**、**时间窗与报告同源**（`task_in_period_clause`）、置顶按用户、**两种截断分离**（`leaf_truncated` vs 顶层 `truncated`）、专项分支、空数据、非法参数
 
 > **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
 > `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
@@ -308,11 +312,11 @@ dsj-helper/
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日） |
-| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`） |
+| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`）、**`map_service.py`（任务导图：`build_map()` / `can_see_all_tasks()`，只读聚合不写库）**<br>**任务导图（docs/21）**：`GET /tasks/map?scope=mine|all&range=active|month|quarter|custom&start=&end=&task_type=all|ops|project&leaf_limit=30&max_tasks=500`（**必须排在 `/tasks/{task_id}` 之前**）；返回五层树（`type:→cat:→prio:→status:→task:`）+ `kpi` + 两种截断标记 |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` | `/reports*` |
-| `dashboard` | `board/board_widget` | `/boards*`, `/home/*` |
+| `dashboard` | `board/board_widget` | `/boards*`, `/home/*`（**`GET /home/board`** 为工作台重设计聚合：任务 KPI + 状态漏斗 + 专项进展 + 预警摘要 + 辅助区 + 团队负载，实现在 `dashboard/home_view.py`，**分块失败只降级该块**） |
 
 > 新增模块：在 `app/modules/<name>/` 实现 4 件套 → 在 `app/modules/registry.py` 注册 → 在 `app/db/base_import.py` 的 `_MODELS` 登记 → 写 Alembic 迁移 → **更新本文件**。
 
@@ -329,6 +333,8 @@ dsj-helper/
 | **F1 术语必须自解释** | 界面上出现**字母/代码/缩写**（`A/B/C` 更新模式、`P1/P2/P3` 优先级、`auto/exact/estimate` 计数策略、`SELF/TEAM/ALL`、`NO_UPDATE` 等）时，**必须同时给出中文名称 + 一句话说明**，不得只显示代号 | 术语元数据统一放 `web/src/utils/constants.ts`（如 `UPDATE_MODES[].detail`、`SEVERITY_OPTIONS[].help`、`SEVERITY_HELP`、`COUNT_STRATEGIES[].help`）；下拉用 `.opt-row/.opt-help` 双列，表单项用 `.term-hint`；**新增任何代号枚举必须在这里同时补中文与说明** |
 | **F2 卡片必须对齐** | 同一排的卡片（KPI 卡、指标卡、统计卡）**内容行数不同也必须等高、文字基线对齐** | 复用 `.kpi-card` / `StatCard.vue` 的等高样式（已内置 `height:100% + space-between + 最小行高`）；容器加 `align-items: stretch`；**不要自己另写一套卡片**。<br>⚠️ **`.card + .card { margin-top:16px }` 会命中网格里的同类兄弟**——同在 `.grid` 里的第 2 张卡被多推 16px，表现为「高度一样但顶边错开」（工作台实拍：「最新预警」top=338 / 「我的待办任务」top=354）。已用 `.grid > .card + .card { margin-top: 0 }` 清零，**网格间距一律靠 `.grid{gap}`**，不要再在网格卡片上加外边距 |
 | **F3 新增页面/权限必须进权限体系** | **任何新增页面、菜单、按钮级功能，都必须同时定义权限点并接入角色权限矩阵**，否则"配不了权限" | ① 后端 `app/modules/user/permissions_def.py` 的 `PERMISSIONS` 加权限点（**必须带 `group`**）；② 加入 `ROLE_MATRIX` 对应角色；③ 路由 `meta.perm` / 菜单 `perm` 用同一 code；④ 前端**不得硬编码权限目录**——权限矩阵从 `GET /roles/permissions` 拉取（`groupPermissions()` 分组渲染）。⑤ `tests/test_permission_catalog.py` 会校验"每个权限点都有分组且接口能返回"，新增权限点漏了会红 |
+| **F4 工作台权重：任务主、预警辅** | 工作台（`views/workbench/WorkbenchView.vue`）是**运维任务的主战场**：任务订单永远第一屏、第一权重，**预警只做摘要** | 版面自上而下固定为 ① 任务 KPI 六宫格 → ② 左 2/3 待办任务大表 + 右 1/3 **预警摘要窄栏**（只给 3 个数字 + 7 天趋势小图，**不得拉预警明细列表**）→ ③ 新看板（任务状态漏斗 / 专项进展）→ ④ 资源·巡检·值班小卡 → ⑤ 人员负载（仅团队口径）。<br>**数据一律来自 `GET /home/board` 一次请求**（任务表另走 `/tasks` 取其列表字段），**禁止在前端拼口径**；新增块必须先在 `dashboard/home_view.py` 里做，并保证**单块失败只降级该块、接口仍 200**（工作台白屏=用户第一印象崩）。口径复用 `my_tasks_clause/scope_clause/progress_of_task/derive_status`，不要另写一套。 |
+| **F5 子组件渲染的卡片必须自己声明等高** | 父组件 `.grid > .card { height:100% }` **管不到子组件根节点**（scoped 样式+组件边界） | 凡是"组件根节点就是 `.card`"的看板（`TaskFunnelBoard.vue` / `ProjectProgressBoard.vue` 等），**必须在子组件自己的 `<style scoped>` 里写 `display:flex; flex-direction:column; height:100%`**，否则同排两卡一高一矮（本轮实测 316 vs 429）。<br>同理：**骨架屏不能直接作为 `.grid` 的子元素**与真实卡片并列（会多占一格把真卡片挤到下一行），必须包在卡片槽位里（`<div v-else class="card"><el-skeleton/></div>`）。验证方法：`getBoundingClientRect().height` 两卡差值必须为 0。 |
 
 ### 4.1 后端 `app/core/`
 
@@ -569,6 +575,35 @@ dsj-helper/
     - **旧参数 `?category=`（旧 4 值）已下线**：列表只认 `?category_id=`（二级分类）与 `?category_type=ops|project`（按**分类的一级**过滤，join `task_category`，不是 `task.task_type`）。
       传 `?category=` **不报错、直接忽略（200）**——口径已写死，前端/脚本不要再依赖它，也不要把"忽略"改回 422（老链接不能 500）。
       `web/src/utils/constants.ts` 的 `TASK_CATEGORIES` / `TASK_TYPES` 已删除，改为 `TASK_CATEGORY_TYPE_OPTIONS` 等；分类数据**一律从接口拉**，前端不硬编码。
+22. **任务导图（docs/21，第 11 轮，无迁移）**：`GET /tasks/map` 是**任务全景只读投影**，不新增表、不改状态机、不改子任务逻辑。
+    - **层级固定 5 层**（决策 D1-A 保留 L1 分组层）：`一级分类(task_type) → 二级分类(task_category.name) → 优先级 → 状态 → 任务`。
+      **L2 必须 join `task_category`**（`task.category` 旧枚举列已由迁移 0013 删除，写 `t.category` 直接报错）；`task_type` 参数是**裁剪 L1 分支**，不是跳层。
+    - **scope 复用不新造**：`mine` 走 `service.my_tasks_clause`、`all` 走 `service.scope_clause`，**禁止在 `map_service` 里另写 OR 条件**（历史上工作台另写 `owner_id=我` 导致待办恒为 0）。
+    - **`scope=all` 可见性只有一条口径**（决策 D3）：`map_service.can_see_all_tasks(user)` = 管理员 或 `data_scope ∈ (TEAM, ALL)`。
+      **不用 `has("task:edit")`**——「能编辑任务」≠「能看全部任务」。前端 `TaskListView.canSeeAll` 已同步改为 `auth.isAdmin || auth.dataScope !== 'SELF'`，**两处必须一致**，否则同一角色在"列表能切全部、导图 403"。
+    - **进度只有一个入口 `service.progress_of_task(row, stats)`**（决策 D2）：`ops` 委托 `compute_progress()`（7 态 + 子任务加权，行为不变）；
+      `project` 按 `PROJECT_PROGRESS_BASE` 映射 **draft 0 / open 10 / in_progress 50 / pending 40 / resolved 90 / closed 100**。
+      **禁止**再用 `compute_progress()` 直接算 project（`draft/open/in_progress/pending` 会全落进 `else` 被算成 0），
+      **也禁止**退回旧 `_progress_of()` 的"project 恒 0"。列表 / 详情 / 导图**三处同源**，`progress` 恒为 0~100 整数、**不存在 `null`**。
+    - **父节点进度 = 算术平均，不是求和**：已关闭任务按 100% 参与（否则 9 单干完剩 1 单会显示 0%，汇报失真）。
+    - **时间窗三路并集必须复用 `service.task_in_period_clause()`**（新建 ∪ 本期关闭【跨期也算】 ∪ 本期有 `task_progress`），
+      与 `report._stats_tasks()` **同一函数**，两处各写一份会导致汇报数字对不上。
+    - **两种截断必须分开**：顶层 `truncated` = `max_tasks`(500) 整体截断（KPI 也不全，页面顶部黄条）；
+      节点级 `leaf_truncated` + `leaf_total` = 单状态分支超 `leaf_limit`(30)，**只影响渲染条数、不影响 `total`**（否则"子节点之和==父节点"与"open+resolved+done==total"会打架）。
+    - **逾期判定与 `build_flow()` 一致**：`due_at 非空 and status != closed and due_at < now`；**已关闭不算逾期**。
+    - **叶序与列表严格同源**：直接用 `_order_clauses(DEFAULT_TASK_SORT, me_id)` 的结果按序 append，**不另写排序**；
+      逾期只做视觉强调（⚠ + 红框），**不改顺序**（否则"列表第一个"与"导图第一个"不是同一张）。
+    - **`/tasks/map` 必须排在 `/tasks/{task_id}` 之前**（静态子路径优先，AGENTS.md 路由约定）。
+    - **前端三层职责**（`TaskMapView` 容器 / `TaskMindMap` 纯渲染 / `TaskMapKpiBar` 纯展示）：渲染组件**不发请求、
+      不算进度、不判逾期、不碰 router**（点击只 `emit`）；进度/逾期/颜色全部由后端字段驱动。
+    - **`EChart.vue` 的实例通过 `@ready` 暴露**（导出 PNG 需 `getDataURL()`）；点击走 `@click` 转发。
+      导出 PNG 用 **`utils/common.ts:downloadDataUrl()`**——**不能**用 `downloadFile(fileId)`（那是按文件 id 请求的），
+      也**不能**用 `downloadText()`（只收文本，dataURL 会下成乱码）。
+    - **窄屏降级阈值 1100px**（1366 笔记本图表区仅约 1100px）：低于阈值切 `el-tree` 列表式并**禁用「导出 PNG」**
+      （导出一张列表截图没有意义），阈值不要按移动端的 768px 设。
+    - **菜单与权限**：页面 `task.map`（图标 `Connection`，**不要用 `Share`**——那是任务分享语义），菜单 sort 23，
+      `report` 23→24、`proj.list` 24→25；操作码 `task_map:view` / `task_map:export` 均只读、**默认授予 leader + operator**；
+      别名 `task_map:view/export → menu:task.map` **只对未迁移老角色生效**。
 
 ---
 

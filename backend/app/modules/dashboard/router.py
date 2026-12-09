@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.permissions import CurrentUser, get_current_user, require_action, require_any_page, require_page
 from app.db.session import get_db
-from app.modules.dashboard import datasets, service
+from app.modules.dashboard import datasets, home_view, service
 from app.modules.dashboard.registry import list_widget_types
 
 router = APIRouter()
@@ -219,6 +219,21 @@ def delete_widget(board_id: int, widget_id: int, db: Session = Depends(get_db), 
 @router.get("/home/overview")
 def home_overview(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
     return service.home_overview(db, current)
+
+
+@router.get("/home/board")
+def home_board(
+    scope: str = Query(default="mine", pattern="^(mine|team)$", description="mine=我的 / team=团队（按角色能力自动降级）"),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+):
+    """工作台聚合（重设计版）：任务主导 KPI + 状态漏斗 + 专项进展 + 预警降权摘要。
+
+    **接口文档见 `app/modules/dashboard/home_view.py` 顶部**（返回结构、口径、降级策略）。
+    与 `/home/overview` 的关系：overview 保留（老前端/看板组件在用），本接口是工作台专用，
+    一次请求给全；分块失败只降级该块，不整页 500。
+    """
+    return home_view.home_board(db, current, scope)
 
 
 @router.get("/home/trend")

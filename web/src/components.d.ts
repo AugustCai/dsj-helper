@@ -103,6 +103,8 @@ declare module 'vue' {
     StateDot: typeof import('./components/common/StateDot.vue')['default']
     StateTag: typeof import('./components/common/StateTag.vue')['default']
     TaskFlowChart: typeof import('./components/task/TaskFlowChart.vue')['default']
+    TaskMapKpiBar: typeof import('./components/task/TaskMapKpiBar.vue')['default']
+    TaskMindMap: typeof import('./components/task/TaskMindMap.vue')['default']
     TaskOpsDetail: typeof import('./components/task/TaskOpsDetail.vue')['default']
     TaskProblemCard: typeof import('./components/task/TaskProblemCard.vue')['default']
     TaskProblemReview: typeof import('./components/task/TaskProblemReview.vue')['default']

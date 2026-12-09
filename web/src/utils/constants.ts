@@ -94,6 +94,30 @@ export const TASK_STATUS_HELP: Record<string, string> = Object.fromEntries(
 )
 
 /**
+ * 状态语义色名 → hex（docs/21 §7.3）。
+ *
+ * 为什么需要：`TASK_STATUS[].type` 是 Element Plus 的**语义名**（primary/warning/...），
+ * 而 ECharts / canvas 渲染**只认 hex**，不能直接用语义名。
+ *
+ * 原则：**颜色只有一处来源**——本表必须与 `styles/tokens.scss` 的 `--dsj-*` 一致，
+ * 导图（canvas）与降级列表（el-tag）共用本表，不允许各写一套。
+ * （数值直接抄 tokens.scss，因为 canvas 读不到 CSS 变量。）
+ */
+export const STATUS_HEX: Record<string, string> = {
+  primary: '#2f6bff', // received / assigned / processing / open / in_progress  ← --dsj-primary
+  success: '#16a34a', // resolved                                              ← --dsj-success
+  warning: '#f59e0b', // pending_receive / pending                             ← --dsj-warning
+  danger: '#dc2626', //                                                       ← --dsj-danger
+  info: '#6b7280', // closed / draft                                          ← --dsj-info
+}
+
+/** 按状态码取 hex（找不到时返回灰色兜底，避免节点没有颜色） */
+export function statusHex(status?: string): string {
+  const item = TASK_STATUS.find((i) => i.value === status)
+  return STATUS_HEX[item?.type || 'info'] || STATUS_HEX.info
+}
+
+/**
  * 任务分类的一级（docs/22 §3.2 / §5.2）——**代号 `ops` / `project` 只出现在这里**，
  * 界面上必须展示中文名 + 一句话说明（AGENTS.md §4.0 F1）。
  *

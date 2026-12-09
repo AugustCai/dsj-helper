@@ -87,6 +87,24 @@ export function downloadText(filename: string, text: string, mime = 'text/csv;ch
   setTimeout(() => URL.revokeObjectURL(href), 3000)
 }
 
+/**
+ * 下载前端生成的图片（dataURL）。
+ *
+ * 为什么不能复用别的下载函数：
+ * - `api/http.ts` 的 `downloadFile(fileId)` 是**按文件 id 请求 `/files/{id}`** 的，dataURL 没有 fileId；
+ * - `downloadText()` 只接受**文本**，传 dataURL 会被当文本下载成乱码。
+ *
+ * 典型用途：任务导图「导出 PNG」（`chart.getDataURL({ pixelRatio: 2 })`）。
+ */
+export function downloadDataUrl(filename: string, dataUrl: string) {
+  const a = document.createElement('a')
+  a.href = dataUrl
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
 /** 数组 -> CSV（处理逗号/引号/换行） */
 export function toCsv(rows: Record<string, unknown>[], columns: { key: string; label: string }[]): string {
   const esc = (v: unknown) => {

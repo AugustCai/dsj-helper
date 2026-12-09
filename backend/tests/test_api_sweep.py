@@ -87,6 +87,9 @@ class TestApiSweep:
             ("GET", "/api/v1/boards/templates", 200),
             ("GET", "/api/v1/home/overview", 200),
             ("GET", "/api/v1/home/trend", 200),
+            # 工作台重设计聚合（第六轮，docs 见 dashboard/home_view.py）：两个 scope 都要能出
+            ("GET", "/api/v1/home/board", 200),
+            ("GET", "/api/v1/home/board?scope=team", 200),
             ("GET", "/api/v1/reports", 200),
             ("GET", "/api/v1/system/preferences", 200),
             ("GET", "/api/v1/system/ai-config", 200),

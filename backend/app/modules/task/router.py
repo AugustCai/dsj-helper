@@ -22,6 +22,7 @@ from app.core.timeutil import to_utc
 from app.db.session import get_db
 from app.modules.task import category_service
 from app.modules.task import flow as flow_service
+from app.modules.task import map_service
 from app.modules.task import problem_review as review_service
 from app.modules.task import subtasks as subtask_service
 from app.modules.task import service
@@ -169,6 +170,39 @@ def list_tasks(
         assignee_id=assignee_id,
         received_by=received_by,
         my_role=my_role,
+    )
+
+
+@router.get("/tasks/map")
+def task_map(
+    scope: str = Query("mine", description="mine=与我有关（默认）/ all=全部（需 data_scope 为组内或全部）"),
+    range: str = Query("active", description="active=未闭环（默认）/ month / quarter / custom"),
+    start: str | None = Query(None, description="range=custom 时的起始日 YYYY-MM-DD（北京时间自然日）"),
+    end: str | None = Query(None, description="range=custom 时的结束日 YYYY-MM-DD"),
+    task_type: str = Query("all", description="all / ops / project"),
+    leaf_limit: int = Query(30, description="每个状态分支下渲染的叶子上限（硬上限 100）"),
+    max_tasks: int = Query(500, description="整体最多纳入的任务数（硬上限 2000）"),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.map")),
+):
+    """任务导图（docs/21）：任务全景的**只读投影**，不写库、不新增表。
+
+    层级：一级分类(运维/专项) → 二级分类(task_category) → 优先级 → 状态 → 任务；
+    节点带 `total/open/resolved/done/overdue/progress`（进度为**均值**，非求和）。
+
+    ⚠️ **必须定义在 `/tasks/{task_id}` 之前**（静态子路径优先，AGENTS.md 路由约定），
+    否则 `map` 会被当成 task_id 解析 → 422。
+    """
+    return map_service.build_map(
+        db,
+        current,
+        scope=scope,
+        range_key=range,
+        start=start,
+        end=end,
+        task_type=task_type,
+        leaf_limit=leaf_limit,
+        max_tasks=max_tasks,
     )
 
 

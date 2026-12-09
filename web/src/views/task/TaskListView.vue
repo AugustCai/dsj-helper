@@ -946,7 +946,12 @@ const auth = useAuthStore()
 //   · `/task/list`（菜单、直接打开）        → 管理员默认 all
 //   · `/task/mine` 重定向进来（工作台「我的待办」）→ 必须仍按 mine，否则点了"我的待办"却看到全部
 //   · URL 显式带 scope                      → 以 URL 为准（刷新、分享链接保持一致）
-const canSeeAll = computed(() => auth.isAdmin || auth.has('task:edit'))
+//
+// 可见性口径（docs/21 §5.5 D3）：**以后端 data_scope 为准**，与 `map_service.can_see_all_tasks()` 一致。
+// ⚠️ 历史上这里是 `auth.has('task:edit')`，与后端 data_scope 口径不一致——
+//    会出现"能编辑但 data_scope=SELF 的角色，列表能切全部、任务导图 403"。
+//    「能编辑任务」≠「能看全部任务」，不要再改回去。
+const canSeeAll = computed(() => auth.isAdmin || auth.dataScope !== 'SELF')
 function initialScope(): 'mine' | 'all' {
   if (!canSeeAll.value) return 'mine'
   const q = route.query.scope as string | undefined
