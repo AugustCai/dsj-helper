@@ -58,6 +58,21 @@
         </div>
       </div>
 
+      <!--
+        Word 文档（.docx）：服务端 `render_docx()` 已把正文转成**已转义的 HTML**
+        （标题/段落/加粗斜体/表格/列表/图片），这里按文档流排版。
+        ⚠️ 与表格分支同源，也是全项目仅有的 v-html 位置之一：内容由服务端逐段 `html.escape`，
+        **绝不接受前端拼接或用户原始 HTML**（XSS）。
+      -->
+      <div v-else-if="mode === 'doc' && sheets.length" class="dp-doc">
+        <div v-if="sheets[0].truncated" class="dp-trunc">
+          <el-alert type="warning" :closable="false" show-icon
+            :title="`文档内容较长，仅预览前 ${DOC_MAX_BLOCKS} 个段落/表格，完整内容请下载`" />
+        </div>
+        <div class="dp-doc-body" v-html="sheets[0].html" />
+        <div class="dp-note text-3">Word 内容为只读预览；复杂排版（页眉页脚、文本框、批注）不保证与本地 Word 完全一致。</div>
+      </div>
+
       <!-- 图片 / PDF / HTML：走鉴权 blob（严禁 iframe src 直连 API） -->
       <AuthBlobFrame
         v-else-if="mode === 'blob'"
@@ -159,10 +174,12 @@ const visible = computed({
   set: (v: boolean) => emit('update:modelValue', v),
 })
 
-type Mode = 'blob' | 'sheet' | 'text' | 'unsupported' | 'failed' | 'idle'
+type Mode = 'blob' | 'sheet' | 'doc' | 'text' | 'unsupported' | 'failed' | 'idle'
 const mode = ref<Mode>('idle')
 const sheets = ref<SheetHtml[]>([])
 const limits = ref<{ max_rows: number; max_cols: number } | undefined>(undefined)
+/** Word 正文预览的块数上限（与后端 `document_service.DOCX_MAX_BLOCKS` 同值，仅用于截断提示文案） */
+const DOC_MAX_BLOCKS = 3000
 const activeSheet = ref('0')
 const downloading = ref(false)
 const reloadKey = ref(0)
@@ -195,7 +212,13 @@ function resolveMode(doc: ProjectDocument | null): Mode {
   if (!doc) return 'idle'
   if (!canPreviewDoc(doc)) return 'unsupported'
   const render = renderOfDoc(doc)
-  if (render === 'server_html') return 'sheet'
+  // Word 文档：服务端同样走 `render/html`（返回 `sheets[0].html` 为**正文 HTML**），
+  // 但**不能用表格的 sheet 分支**——那会多一个无意义的 tab、底部还写着"Excel 公式"的注释，
+  // 而且 `.dp-sheet` 的样式是按表格单元格做的（含边框/nowrap），Word 正文会被挤成一行行。
+  if (render === 'server_html') {
+    if (extNorm(doc.ext) === 'docx') return 'doc'
+    return 'sheet'
+  }
   // 文本档必须最先判定：字典里文本没有 `render` 条目（= 'none'），不能落到 `unsupported`
   if (isTextKind(doc)) return 'text'
   if (render === 'editable') return 'text'
@@ -264,7 +287,7 @@ function init() {
   failMsg.value = ''
   const m = resolveMode(doc)
   mode.value = m
-  if (m === 'sheet') void loadSheets(doc)
+  if (m === 'sheet' || m === 'doc') void loadSheets(doc)
   else if (m === 'text') void loadText(doc)
 }
 
@@ -375,4 +398,69 @@ onBeforeUnmount(() => {
 }
 .dp-err { color: var(--dsj-danger); }
 .dp-fallback { padding: 24px 0; }
+
+/* ================================================================ Word 文档正文
+ * 后端 `render_docx()` 输出的是**文档流 HTML**（h1~h6 / p / table / ul / ol / img / strong），
+ * 与 xlsx 的表格 HTML 完全不同：这里要的是"像文档一样读"，不能用 `.dp-sheet` 的单元格样式
+ * （它会加 nowrap + 边框，把正文挤成一行行、还看不出段落层次）。
+ */
+.dp-doc {
+  max-height: 64vh;
+  overflow: auto;
+}
+.dp-doc-body {
+  padding: 20px 24px;
+  background: var(--dsj-surface);
+  border: 1px solid var(--dsj-border);
+  border-radius: var(--dsj-radius-sm);
+  /* 文档类内容行高要宽松，13px 是表格/表单口径，正文读起来挤 */
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--dsj-text-1);
+  word-break: break-word;
+
+  :deep(h1), :deep(h2), :deep(h3), :deep(h4), :deep(h5), :deep(h6) {
+    margin: 1.2em 0 0.6em;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+  :deep(h1) { font-size: 22px; }
+  :deep(h2) { font-size: 19px; }
+  :deep(h3) { font-size: 17px; }
+  :deep(h4) { font-size: 15px; }
+  :deep(h5), :deep(h6) { font-size: 14px; }
+  :deep(h1:first-child), :deep(h2:first-child), :deep(p:first-child) { margin-top: 0; }
+
+  :deep(p) { margin: 0 0 0.75em; }
+  /* 后端对空段落输出 `<p class="dsj-docx-empty">&nbsp;</p>`，不要给它额外外边距 */
+  :deep(p.dsj-docx-empty) { margin: 0; min-height: 0.9em; }
+
+  :deep(table) {
+    border-collapse: collapse;
+    margin: 0.8em 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  :deep(th), :deep(td) {
+    border: 1px solid var(--dsj-border);
+    padding: 5px 10px;
+    text-align: left;
+    vertical-align: top;
+    /* 与表格预览不同：**允许换行**，不然长文本被 nowrap 撑成超宽 */
+    white-space: normal;
+  }
+  :deep(th) { background: var(--dsj-bg); font-weight: 600; }
+
+  :deep(ul), :deep(ol) { margin: 0.5em 0 0.75em; padding-left: 1.8em; }
+  :deep(li) { margin: 0.15em 0; }
+
+  :deep(img) {
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
+  }
+  :deep(strong) { font-weight: 600; }
+  :deep(u) { text-decoration: underline; }
+  :deep(em) { font-style: italic; }
+}
 </style>

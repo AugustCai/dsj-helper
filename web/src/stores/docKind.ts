@@ -26,7 +26,12 @@ import { fetchDocKinds, type DocKind, type DocKindsPayload } from '@/api/project
  * ```
  */
 const CACHE_TTL_MS = 60 * 60 * 1000 // 1 小时（后端字典是静态常量，缓存久一点无妨）
-const CACHE_KEY = 'dsj_doc_kinds_v1'
+//: 缓存键。**改版时必须升这个号**：后端改了「某扩展名的渲染方式」后，
+//: 浏览器里残留的旧字典会让前端按旧口径判定（真实踩坑：docx 后端已改成 server_html，
+//: 但前端缓存里还是 client_mammoth → 界面上 docx 一直显示"不支持在线预览"）。
+const CACHE_KEY = 'dsj_doc_kinds_v2'
+/** 历史缓存键：升级后主动清掉，避免占着 localStorage 且让人误以为"还有旧数据" */
+const LEGACY_CACHE_KEYS = ['dsj_doc_kinds_v1']
 
 /** 拉取失败/未加载时的兜底（**不是扩展名清单**，只是一份中性的空字典，避免页面白屏） */
 const EMPTY: DocKindsPayload = {
@@ -49,6 +54,8 @@ const EMPTY: DocKindsPayload = {
 interface Persisted {
   at: number
   payload: DocKindsPayload
+  /** 写入时的后端字典版本（`payload.version`）；与最新响应不一致时缓存作废 */
+  v?: number
 }
 
 function readCache(): Persisted | null {
@@ -58,6 +65,9 @@ function readCache(): Persisted | null {
     const parsed = JSON.parse(raw) as Persisted
     if (!parsed?.payload || !parsed?.at) return null
     if (Date.now() - parsed.at > CACHE_TTL_MS) return null
+    // 结构校验：老缓存可能缺 `render`/`binary_only` 等新字段（升级兼容），缺了就作废重拉
+    const p = parsed.payload
+    if (!p.kinds || !p.render || p.version === undefined) return null
     return parsed
   } catch {
     return null
@@ -66,7 +76,8 @@ function readCache(): Persisted | null {
 
 function writeCache(payload: DocKindsPayload) {
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), payload } satisfies Persisted))
+    for (const k of LEGACY_CACHE_KEYS) localStorage.removeItem(k)
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), payload, v: payload.version } satisfies Persisted))
   } catch {
     /* localStorage 满/隐私模式：缓存失效不影响功能 */
   }
