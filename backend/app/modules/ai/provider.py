@@ -845,23 +845,52 @@ def _write_log(
 
 # ====================================================================== 模板兜底
 def render_template_fallback(
-    template_code: str,
+    template: str | None,
     variables: dict[str, Any],
     *,
+    task_type: str | None = None,
     content_md: str | None = None,
 ) -> str:
-    """AI 不可用时的初稿：Jinja2 模板 + 事实字段，必定返回非空 Markdown。"""
-    from app.modules.task.templates import get_template, render_template
+    """AI 不可用时的初稿：Jinja2 模板 + 事实字段，必定返回非空 Markdown。
 
-    if content_md:
-        return render_template(content_md, variables)
-    tpl = get_template(template_code)
-    return render_template(tpl["content_md"], variables)
+    docs/22 §4.8：原签名是 `(template_code, ...)` 内部 `get_template(code)` 取旧模板；
+    `task/templates.py` 已删除，改成**直接传模板正文**（调用方从任务分类 `content_template` 取）：
+
+    - `template`：正文模板（Jinja2，可用 `{{变量}}`）；空则返回空串；
+    - `content_md`：兼容旧关键字（与 `template` 同义，传了优先）；
+    - `task_type`：模板为空时的**最后兜底骨架选择**（ops 摘要式 / project Markdown），
+      保证"分类没配模板"时 AI 失败仍有一份可用的初稿。
+    """
+    from app.modules.task.categories import render_template
+
+    body = content_md if content_md is not None else template
+    if body and str(body).strip():
+        return render_template(str(body), variables)
+    return _builtin_skeleton(task_type)
+
+
+def _builtin_skeleton(task_type: str | None = None) -> str:
+    """兜底骨架（分类没配正文模板时用）。
+
+    - 运维任务：摘要式纯文本（详情页按纯文本 textarea 展示，不渲染 Markdown）；
+    - 专项任务：Markdown 四段式。
+
+    刻意短：模板兜底只是"别让正文空白"，用户真正要填的内容靠分类模板 + AI 生成。
+    """
+    if (task_type or "").strip() == "project":
+        return (
+            "# 任务\n\n"
+            "#### 背景\n- 提出人：　提出日期：\n\n"
+            "#### 现状\n- \n\n"
+            "#### 计划\n- [ ] \n\n"
+            "#### 结论\n（完成后填写）\n"
+        )
+    return "问题现象：\n影响范围：\n处理方式：\n验证结果：\n"
 
 
 def inline_template_fallback(title: str, variables: dict[str, Any], lines: list[str]) -> str:
     """更轻量的兜底：标题 + 若干"字段：值" + 可选建议步骤（用于自由模板/润色失败）。"""
-    from app.modules.task.templates import INSPECT_HANDLING
+    from app.modules.task.categories import render_template
 
     if not title:
         title = "运维任务"
@@ -871,7 +900,7 @@ def inline_template_fallback(title: str, variables: dict[str, Any], lines: list[
     body.append("")
     body.append("> 本段为模板兜底生成（AI 不可用），内容已包含事实字段，请人工补充结论。")
     if not lines:
-        return render_template(INSPECT_HANDLING, variables)
+        return render_template(_builtin_skeleton("project"), variables)
     return "\n".join(body)
 
 

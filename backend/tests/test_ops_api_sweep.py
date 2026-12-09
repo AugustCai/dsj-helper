@@ -10,6 +10,10 @@ from datetime import date, timedelta
 
 import pytest
 
+# 本文件全部用例走 `mysql_db`（真实 MySQL 建表 + seed），必须打 mysql 标记：
+# 否则 `-m "not mysql"` 会照样收集它们，而 SQLite 语义下起不来（历史上它们因此一直是 ERROR）。
+pytestmark = pytest.mark.mysql
+
 
 @pytest.fixture()
 def api(mysql_db):

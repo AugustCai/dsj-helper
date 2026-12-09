@@ -1354,7 +1354,24 @@ def to_task(
     priority = str(payload.get("priority") or alert.severity or "P2").upper()
     if priority not in SEVERITIES:
         priority = "P2"
-    template_code = payload.get("template_code") or "inspect_handling"
+    # 任务分类（docs/22 §4.4）：显式 `category_id` 优先；不传则**按预警类别映射**默认分类
+    # （`CATEGORY_FOR_ALERT_CATEGORY`：VOLUME_ABNORMAL → 运维/数据治理 等）。
+    # 映射放在这里而不是 task 模块内部，是因为本入口用的是通用 `create_task`（不知道预警类别）。
+    category_id = payload.get("category_id")
+    task_type_hint: str | None = None
+    if not category_id:
+        try:
+            from app.modules.task import categories as task_categories
+
+            mapped = task_categories.get_category_by_code_any(
+                db, task_categories.alert_default_category_code(alert.category)
+            )
+            if mapped is not None:
+                category_id = int(mapped.id)
+                # 映射到专项分类（SPECIAL → 专项/其他工作）时任务也必须是 project，否则 422 类型不一致
+                task_type_hint = mapped.task_type
+        except Exception as exc:  # noqa: BLE001 - 分类表缺失/迁移未跑时退回兜底分类由 task 模块处理
+            logger.debug("预警类别 → 任务分类映射失败（alert=%s）：%s", alert.id, exc)
     description = f"来源预警 {alert.alert_no}：{alert.message or alert.title}"
     try:
         task = fn(
@@ -1362,18 +1379,18 @@ def to_task(
             user,
             title=alert.title,
             priority=priority,
-            template_code=template_code,
+            category_id=category_id,
             resource_id=alert.resource_id,
             collaborator_ids=[int(i) for i in (payload.get("collaborator_ids") or []) if i],
             due_at=due_at,
-            category="incident",
             source="alert",
             from_alert_id=alert.id,
             description=description,
             ai_generate=bool(payload.get("ai_generate")),
+            task_type=task_type_hint or "ops",
         )
     except TypeError as exc:
-        # 签名不同（backend-3 版本演进）→ 重试最小参数集
+        # 签名不同（task 模块版本演进）→ 重试最小参数集
         logger.warning("create_task 签名不匹配，降级调用：%s", type(exc).__name__)
         try:
             task = fn(db, user, title=alert.title, from_alert_id=alert.id, resource_id=alert.resource_id)

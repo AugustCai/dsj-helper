@@ -85,6 +85,14 @@
 
             <!-- 来源与关联 -->
             <el-descriptions-item label="来源">{{ sourceLabel(task.source) }}</el-descriptions-item>
+            <!--
+              任务分类（docs/22 §5.2）：显示「运维任务 / 数据接入」完整路径。
+              为什么不是 `template_code`：模板已并入任务分类，用户要看的是"这是哪一类工作"，不是内部编码。
+            -->
+            <el-descriptions-item label="任务分类">
+              <span v-if="task.category_path || task.category_name">{{ task.category_path || task.category_name }}</span>
+              <span v-else class="text-3">未设置</span>
+            </el-descriptions-item>
             <el-descriptions-item v-if="task.resource_name" label="关联资源">{{ task.resource_name }}</el-descriptions-item>
             <el-descriptions-item v-if="task.alert_no" label="关联预警">{{ task.alert_no }}</el-descriptions-item>
         </el-descriptions>

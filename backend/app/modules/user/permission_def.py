@@ -66,7 +66,10 @@ PAGES: list[PageDef] = [
     # ---- 工作任务 ----
     PageDef("task.list", "任务列表", "task", "/task/list", "task-list", "工作任务", "Document"),
     PageDef("task.detail", "任务详情", "task", "/task/:id", "task-detail", "工作任务", "", True),
-    PageDef("task.template", "任务模板", "task", "/task/templates", "task-templates", "工作任务", "Files"),
+    # 任务分类（docs/22 §5.1）：原「任务模板」页整体改为「任务分类」页（维护分类及其问题描述模板）。
+    # 注意 page_key 必须与前端路由的 `meta.page_key` 一致（`/task/categories`），
+    # 改名由迁移 0013 同步 `sys_menu` / `sys_page` 行，老库不会丢管理员配过的菜单。
+    PageDef("task.category", "任务分类", "task", "/task/categories", "task-categories", "工作任务", "Files"),
     PageDef("report", "报告中心", "report", "/report", "report", "工作任务", "Document"),
     # ---- 数据资源 ----
     PageDef("res.list", "资源台账", "resource", "/resource/list", "resource-list", "数据资源", "Coin"),
@@ -207,7 +210,14 @@ ACTIONS: list[ActionDef] = [
     _a("task.detail.body_edit", "编辑任务正文", "task:edit", "task.detail", "专项任务 Markdown 正文（需编辑锁）"),
     _a("task.detail.share", "分享", "task:share", "task.detail"),
     _a("task.detail.close", "关闭/删除任务", "task:close", "task.detail"),
-    _a("task.template.write", "维护任务模板", "task_template:write", "task.template"),
+    # 任务分类（docs/22 §5.5）。原来只有一个 `task_template:write` 管全部操作，
+    # 现在按"查看 / 改 / 删 / AI 生成"拆成 4 个码：能建≠能删、写模板的人不一定有 CRUD 权。
+    # ⚠️ 这 3 个非只读码全部登记在 `_CATEGORY_NO_DEFAULT_ACTION_CODES`，**默认不授予内置角色**，
+    #    授不授由管理员在「权限配置」页勾（否则取消授权后 seed 又会补回来）。
+    _a("task.category.read", "查看任务分类", "task_category:read", "task.category", "只读", readonly=True),
+    _a("task.category.write", "新建 / 编辑 / 停用分类", "task_category:write", "task.category", "含恢复默认模板"),
+    _a("task.category.delete", "删除自定义分类", "task_category:delete", "task.category", "内置分类不可删；有任务引用 409"),
+    _a("task.category.ai_draft", "AI 一键生成分类模板", "task_category:ai_draft", "task.category", "可单独授给会写模板的人而不给 CRUD"),
     # ------------------------------------------------------------------ 报告
     _a("report.view", "查看/生成/导出报告", "report:view:team", "report"),
     _a("report.view_all", "查看全部报告", "report:view:all", "report"),
@@ -338,7 +348,7 @@ DEFAULT_NAV: list[MenuDef] = [
     # 工作任务
     _group("menu.task", "工作任务", "Document", 20),
     _leaf("task.list", sort=21, group_key="menu.task"),
-    _leaf("task.template", sort=22, group_key="menu.task"),
+    _leaf("task.category", sort=22, group_key="menu.task"),
     _leaf("report", sort=23, group_key="menu.task"),
     # 需求 4a：专项管理从**顶层**移入「工作任务」分组下（用户要求"放到任务管理的子目录中"）。
     # 只改菜单位置，**页面 key / 权限码全部不变**（历史授权继续有效）。
@@ -509,6 +519,11 @@ ALIASES: dict[str, tuple[str, ...]] = {
     # ---- 新码 → 老码（页面 / 分组 / 操作 → 拆分前的旧码）----
     menu_code("menu.task"): ("task:create", "task:edit"),
     menu_code("menu.task.list"): ("task:create", "task:edit"),
+    menu_code("menu.task.category"): ("task:edit",),
+    # ⚠️ **升级兼容用的旧条目，故意保留**（docs/22 §5.1）：
+    # 老库里 `sys_menu` 还没有迁移到 `menu.task.category`（迁移 0013 做改名）时，`has("menu:menu.task.template")`
+    # 仍要有别名可查，否则老前端/老菜单行在迁移前一刻会判定失败。
+    # 反向也不写它（`_REVERSE_ALIASES` 由本表推导），避免 `task:edit` 把已取消的「任务分类」菜单又放行。
     menu_code("menu.task.template"): ("task:edit",),
     menu_code("menu.alert"): ("alert:ack", "alert:resolve"),
     menu_code("menu.alert.list"): ("alert:ack", "alert:resolve"),
@@ -567,8 +582,15 @@ ALIASES: dict[str, tuple[str, ...]] = {
     # ⚠️ deprecated（docs/20 §4.1）：`project:delete` 已从 ACTIONS 下线（专项只能归档），
     # 这里保留一版兼容条目，避免历史库/历史前端引用该码时判定报错；下个版本删除。
     "project:delete": ("project:write",),
+    # ---- 任务分类（docs/22 §5.5）：老码 `task_template:write` 一个码管全部操作，
+    #      升级后拆成 3 个。**只授过老码的角色必须仍能做这三件事**（否则升级即失能），
+    #      因此三个新码都接受老码；`task_category:read` 不写老码——老码是"写"，不能放大成"读"以外的东西。
+    #      同时保留 `"task_template:write"` 的反向条目（老码 → 新码），让老前端/老配置查老码也能命中。
+    "task_category:write": ("task_template:write",),
+    "task_category:delete": ("task_template:write",),
+    "task_category:ai_draft": ("task_template:write",),
+    "task_template:write": ("task_category:write",),
     "report:delete": ("report:view:all", "system:config"),
-    "task_template:write": ("task:edit", "task:create"),
     # ---- 老码 → 新码（历史库里只授了老码的角色，升级后仍能进页面/做动作）----
     # 注意：这里写的是**页面码**（menu:<page_key>），不是菜单码（menu:menu.<x>）；
     #      菜单码的方向由上半部分「页面匹配时也接受老页面码」覆盖。
@@ -590,7 +612,7 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "report:view:team": ("menu:report",),
     "report:view:all": ("menu:report",),
     "task:create": ("menu:task.list",),
-    "task:edit": ("menu:task.list", "menu:task.template"),
+    "task:edit": ("menu:task.list", "menu:task.category"),
     "task:share": ("menu:task.list",),
     "task:close": ("menu:task.list",),
     "user:manage": ("menu:sys.user", "menu:sys.org"),
@@ -694,7 +716,7 @@ _SHARED_PAGE_KEYS = (
     [
         "task.list",
         "task.detail",
-        "task.template",
+        "task.category",
         "report",
     ]
     + [f"res.{k}" for k in ("list", "detail", "plan", "job")]
@@ -712,7 +734,7 @@ _LEADER_ONLY_PAGE_KEYS: list[str] = []
 _OPERATOR_PAGE_KEYS: list[str] = [
     k
     for k in _SHARED_PAGE_KEYS
-    if k not in {"task.template", "alert.rule", "ops.duty", "board.global"}
+    if k not in {"task.category", "alert.rule", "ops.duty", "board.global"}
 ]
 
 
@@ -759,8 +781,28 @@ _PROJECT_EXTRA_ACTION_CODES: frozenset[str] = frozenset(
 )
 
 
+# docs/22 §5.5：任务分类的写类操作码**只声明不默认授权**（与上面 `_PROJECT_EXTRA_ACTION_CODES` 同一套路）。
+# 为什么必须显式列成常量：宿主页面 `task.category` 在 leader 的默认页面集里（leader 要能进页面查看），
+# `_action_codes_for()` 会**顺带**把该页面上的写操作一起授给 leader —— 老 `task_template:write` 就是这样
+# 被自动授予组长的（只有 operator 的 `operator_skip` 排除了它）。照抄旧口径的话，管理员在「权限配置」页
+# 取消 leader 的写权限后，下次 seed 又会按默认值补回来，表现为"取消授权不生效"。放进本集合后，
+# 内置角色只拿到 `task_category:read`（只读，由页面派生），写权限勾多少就是多少。
+_CATEGORY_NO_DEFAULT_ACTION_CODES: frozenset[str] = frozenset(
+    {
+        "task_category:write",
+        "task_category:delete",
+        "task_category:ai_draft",
+    }
+)
+
+
 def _action_codes_for(pages: list[str], *, skip: set[str] | None = None) -> list[str]:
-    skip = set(skip or set()) | SYS_ONLY_CODES | _PROJECT_EXTRA_ACTION_CODES
+    skip = (
+        set(skip or set())
+        | SYS_ONLY_CODES
+        | _PROJECT_EXTRA_ACTION_CODES
+        | _CATEGORY_NO_DEFAULT_ACTION_CODES
+    )
     out: list[str] = []
     for action in ACTIONS:
         if action.code in skip:
@@ -812,7 +854,8 @@ def _role_default_codes() -> dict[str, list[str]]:
         "duty:manage",
         "leave:approve",
         "category:owner",
-        "task_template:write",
+        # ⚠️ 任务分类的 3 个写码已由 `_CATEGORY_NO_DEFAULT_ACTION_CODES` 统一排除（见该常量），
+        # 这里不再重复列 `task_template:write`（那条老码已下线，写进来只会误导）。
         "board:global_edit",
         "report:view:all",
         "report:delete",

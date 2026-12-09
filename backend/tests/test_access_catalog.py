@@ -9,6 +9,7 @@
 5. **老码别名（Q8）**：只授老码的角色升级后仍能进页面；`resource:owner` 不给别名。
 6. **双闸门（Q3）**：操作权限放开后，任务级资格判定（谁能确认哪张单）仍然生效。
 7. **R4 回归**：`GET /projects` 等原先"仅登录"的接口现在要求页面权限，且改权限**立即生效**。
+8. **任务分类（docs/22 §5.5）**：`task.template` → `task.category` 的页面/菜单/4 动作码/别名/默认授权。
 """
 from __future__ import annotations
 
@@ -117,9 +118,10 @@ class TestCatalogContract:
 
     @pytest.mark.parametrize("role", ["leader", "operator"])
     def test_default_grants_cover_expected_pages(self, role):
-        """leader 覆盖全部业务页面；operator 例外（模板/规则/值班/全体大板/系统类不属默认职责）。"""
+        """leader 覆盖全部业务页面；operator 例外（分类/规则/值班/全体大板/系统类不属默认职责）。"""
         granted = set(pd.ROLE_DEFAULT_CODES[role])
-        operator_exempt = {"task.template", "alert.rule", "ops.duty", "board.global"}
+        # docs/22 §5.5：任务分类页面（原 task.template）只默认给 leader 只读查看，operator 不给
+        operator_exempt = {"task.category", "alert.rule", "ops.duty", "board.global"}
         missing = [
             p.key
             for p in pd.PAGES
@@ -208,7 +210,7 @@ class TestNav:
         from app.modules.user.access_service import build_nav
 
         keys = _menu_keys(build_nav(seeded, _current(seeded, _make_user(seeded, "lead01", "leader"))))
-        assert {"menu.task.list", "menu.task.template", "menu.res.list"} <= set(keys)
+        assert {"menu.task.list", "menu.task.category", "menu.res.list"} <= set(keys)
         assert not [k for k in keys if k.startswith("menu.sys.")]
 
     def test_user_without_page_permission_does_not_see_menu(self, seeded):
@@ -374,6 +376,7 @@ class TestDoubleGate:
         """`_may_confirm` 只看业务资格：即便给了 task:confirm，非接收人仍不可确认。"""
         from app.core.ids import next_no
         from app.modules.task import flow as flow_service
+        from app.modules.task.categories import get_default_category
         from app.modules.task.models import TASK_TYPE_OPS, Task
 
         creator = _make_user(db, "dg_creator", "operator", seed_first=True)
@@ -383,6 +386,8 @@ class TestDoubleGate:
             title="双闸门验证",
             status="resolved",
             task_type=TASK_TYPE_OPS,
+            # docs/22：`task.category_id` 是 NOT NULL 且无默认值（分类必填），造数据必须显式给
+            category_id=int(get_default_category(db, TASK_TYPE_OPS).id),
             owner_id=creator.id,
             created_by=creator.id,
             received_by=creator.id,
@@ -619,3 +624,217 @@ class TestProjectCenterCatalog:
 
 def _all_shared_pages() -> list[str]:
     return list(pd._SHARED_PAGE_KEYS) + list(pd._LEADER_ONLY_PAGE_KEYS)
+
+
+# ====================================================================== 10. 任务分类（docs/22 §5.1 / §5.5）
+class TestTaskCategoryCatalog:
+    """「任务模板」→「任务分类」的三层权限改造（docs/22 §5.5 R4）。
+
+    为什么单独一组：本次对权限体系的唯一"默认值"改动就是这里 —— 老口径下
+    `task_template:write` 因宿主页面在 leader 页面集里被**自动**授给了组长，
+    管理员在「权限配置」页取消后下次 seed 又补回来（= 取消授权不生效，AGENTS.md 记录过的坑）。
+    现在写码统一进 `_CATEGORY_NO_DEFAULT_ACTION_CODES`，这几条断言钉死该口径。
+    """
+
+    NEW_CODES = {
+        "task_category:read": "task.category.read",
+        "task_category:write": "task.category.write",
+        "task_category:delete": "task.category.delete",
+        "task_category:ai_draft": "task.category.ai_draft",
+    }
+    WRITE_CODES = ("task_category:write", "task_category:delete", "task_category:ai_draft")
+
+    def test_page_declared_with_route_and_menu(self):
+        """1) 页面存在于 PAGES、菜单在 DEFAULT_NAV、`task.template` 已不存在。"""
+        page = pd.PAGE_BY_KEY.get("task.category")
+        assert page is not None, "task.category 页面未声明"
+        assert page.name == "任务分类"
+        assert page.route_path == "/task/categories", "路由必须是 /task/categories（docs/22 §5.1）"
+        assert page.route_name == "task-categories"
+        assert page.group == "工作任务"
+        assert page.page_code == "menu:task.category"
+        assert page.page_code in pd.PERMISSION_CODE_SET, "页面码必须进权限码清单（否则权限配置页勾不到）"
+
+        menu = next((m for m in pd.DEFAULT_NAV if m.key == "menu.task.category"), None)
+        assert menu is not None, "menu.task.category 不在 DEFAULT_NAV（侧栏不会出现任务分类）"
+        assert menu.page_key == "task.category"
+        assert menu.group_key == "menu.task"
+        assert menu.title == "任务分类"
+
+        # 旧页面 / 旧菜单必须已下线（迁移 0013 负责把库里的行改名）
+        assert "task.template" not in pd.PAGE_BY_KEY, "旧页面 task.template 仍在 PAGES"
+        assert "menu.task.template" not in pd.MENU_BY_KEY, "旧菜单 menu.task.template 仍在 DEFAULT_NAV"
+
+    def test_page_route_exists_in_frontend_router(self):
+        """1') 前端路由必须声明 `meta.page_key = 'task.category'`（前端由 E 负责，未合并时跳过）。"""
+        if not ROUTER_FILE.exists():
+            pytest.skip("前端路由文件不存在")
+        text = ROUTER_FILE.read_text(encoding="utf-8")
+        if "task/categories" not in text:
+            pytest.skip("前端 /task/categories 路由尚未合并（前端同伴负责）")
+        assert re.search(r"page_key:\s*'task.category'", text), (
+            "前端任务分类路由必须声明 meta.page_key='task.category'（否则路由守卫与后端页面码对不上）"
+        )
+
+    def test_four_action_codes_declared_and_host_pages_resolve(self):
+        """2) 4 个动作码：都在 ACTIONS、code/name 正确、宿主页面能解析、进权限码清单。"""
+        for code, key in self.NEW_CODES.items():
+            action = pd.ACTION_BY_KEY.get(key)
+            assert action is not None, f"{key} 未声明进 ACTIONS（管理员勾不到 {code}）"
+            assert action.code == code, f"{key} 的权限码应为 {code}"
+            assert action.pages and action.pages[0] == "task.category", f"{key} 必须挂在任务分类页上"
+            for page_key in action.pages:
+                assert page_key in pd.PAGE_BY_KEY, f"{key} 引用了不存在的页面 {page_key}"
+            perm = pd.PERMISSION_DEF_BY_CODE.get(code)
+            assert perm is not None, f"{code} 未进入权限码清单"
+            assert perm.group == "工作任务", f"{code} 的 group 应为「工作任务」，实际 {perm.group}"
+            assert perm.perm_type == pd.PERM_TYPE_ACTION
+
+        # 只有查看是只读码（由页面派生默认授予），其余 3 个都是写码
+        assert pd.ACTION_BY_KEY["task.category.read"].readonly_action is True
+        for key in ("task.category.write", "task.category.delete", "task.category.ai_draft"):
+            assert pd.ACTION_BY_KEY[key].readonly_action is False, f"{key} 不能被当成只读码默认授予"
+
+        # 老动作 key / 老码必须已下线，且**不能**再加回 ACTIONS
+        assert "task.template.write" not in pd.ACTION_BY_KEY
+        assert "task_template:write" not in pd.PERMISSION_CODE_SET
+        assert "task_template:write" in pd.ALIASES, "老码别名必须保留（升级兼容），见 docs/22 §5.5"
+
+    def test_default_grants_leader_read_only_and_operator_none(self):
+        """3) leader 有页面码 + 只读码、**没有**写码；operator 页面码与动作码都没有。"""
+        leader = set(pd.ROLE_DEFAULT_CODES["leader"])
+        assert "menu:task.category" in leader, "leader 默认应能进任务分类页（只读查看）"
+        # 注意：叶子菜单码 `menu:menu.task.category` 不单独出现在默认授权里（与其它叶子一致，
+        # `build_nav` 以页面码为准判定叶子可见），这里只断页面码与分组菜单码。
+        assert "menu:menu.task" in leader, "leader 默认应能看到「工作任务」分组（任务分类挂在其下）"
+        assert "task_category:read" in leader
+        leaked = sorted(leader & set(self.WRITE_CODES))
+        assert not leaked, f"leader 默认授权出现了任务分类写码：{leaked}（违反 docs/22 §5.5 最小集）"
+
+        operator = set(pd.ROLE_DEFAULT_CODES["operator"])
+        assert "menu:task.category" not in operator, "operator 默认不应有任务分类页面码"
+        op_task_codes = sorted(c for c in operator if c.startswith("task_category:") or c == "menu:task.category")
+        assert not op_task_codes, f"operator 默认授权出现了任务分类相关码：{op_task_codes}"
+
+    def test_default_grants_admin_has_all_four(self):
+        """4) admin 自动化覆盖 4 个码（`admin = sorted(PERMISSION_CODE_SET)`）。"""
+        admin = set(pd.ROLE_DEFAULT_CODES["admin"])
+        missing = sorted(set(self.NEW_CODES) - admin)
+        assert not missing, f"admin 默认授权缺少任务分类码：{missing}"
+        assert "menu:task.category" in admin
+
+    def test_write_codes_are_never_auto_granted_by_host_page(self):
+        """写码必须真正登记在 `_CATEGORY_NO_DEFAULT_ACTION_CODES` 里。
+
+        只断"当前默认值里没有"是不够的：`_action_codes_for()` 会在**下一次**按宿主页面派生写码，
+        漏登记的话 seed 之后 leader 又被补回写权限（"取消授权不生效"）。
+        """
+        for code in self.WRITE_CODES:
+            assert code in pd._CATEGORY_NO_DEFAULT_ACTION_CODES, f"{code} 未进 no_default 集合，会被页面派生授给 leader"
+
+    def test_legacy_code_alias_grants_category_write(self):
+        """5) 只授 `task_template:write` 的角色 `has("task_category:write")` 为真（双向别名）。"""
+        from app.core.permissions import CurrentUser
+
+        legacy = CurrentUser(
+            id=1, username="u", display_name="u", org_id=None, is_admin=False,
+            roles=["leader"], permissions={"task_template:write"}, data_scope="TEAM",
+        )
+        assert legacy.has("task_category:write") is True
+        assert legacy.has("task_category:delete") is True
+        assert legacy.has("task_category:ai_draft") is True
+
+        # 反向：库里只授了新写码，老前端问老码时也要能命中
+        from app.modules.user.permission_def import _REVERSE_ALIASES
+
+        assert "task_template:write" in _REVERSE_ALIASES.get("task_category:write", ()), (
+            "反向索引缺 task_template:write → task_category:write"
+        )
+
+    def test_shared_page_keys_declared_after_rename(self):
+        """`_SHARED_PAGE_KEYS` / `_OPERATOR_PAGE_KEYS` 里不能再残留 `task.template`（拼错会被静默跳过）。"""
+        assert "task.category" in pd._SHARED_PAGE_KEYS
+        assert "task.template" not in pd._SHARED_PAGE_KEYS
+        assert "task.category" not in pd._OPERATOR_PAGE_KEYS
+        for key in _all_shared_pages():
+            assert key in pd.PAGE_BY_KEY, f"默认页面集里的 {key} 不存在于 PAGES"
+
+    def test_sync_catalog_retires_renamed_legacy_rows(self, seeded):
+        """目录同步：库里残留的老 `task.template*` 行被退役，新 `task.category*` 行就位（幂等）。
+
+        模拟"代码已更新、迁移 0013 还没跑"的环境：手工插回老行后跑两次 `sync_catalog`，
+        确认老行被清掉（第一次置退役/删除，第二次不再重复计数也不会报错）。
+        """
+        from app.modules.user import access_service
+        from app.modules.user.models import SysAction, SysMenu, SysPage
+
+        # 老行的还原（模拟未迁移的库）
+        seeded.add(SysMenu(menu_key="menu.task.template", title="任务模板", icon="Files", sort=22,
+                           page_key="task.template", perm_code="menu:menu.task.template",
+                           status=1, source="code", is_builtin=True, is_dirty=False))
+        seeded.add(SysPage(page_key="task.template", menu_key="menu.task.template", path="/task/templates",
+                           route_name="task-templates", module_key="task", name="任务模板",
+                           status=1, source="code", is_dirty=False))
+        seeded.add(SysAction(action_key="task.template.write", page_key="task.template",
+                             code="task_template:write", name="维护任务模板", source="code"))
+        seeded.flush()
+
+        access_service.sync_catalog(seeded)
+        seeded.flush()
+
+        menus = {m.menu_key: m for m in seeded.execute(select(SysMenu)).scalars().all()}
+        pages = {p.page_key: p for p in seeded.execute(select(SysPage)).scalars().all()}
+        actions = {a.action_key: a for a in seeded.execute(select(SysAction)).scalars().all()}
+
+        assert "menu.task.category" in menus and menus["menu.task.category"].status == 1
+        assert "task.category" in pages and pages["task.category"].status == 1
+        assert "task.category.write" in actions
+        # 老行：纯重复目录，必须退役（不再以启用态出现在权限配置页）
+        assert not (menus.get("menu.task.template") and menus["menu.task.template"].status == 1), (
+            "老菜单 menu.task.template 仍是启用态（权限配置页会出现两套目录）"
+        )
+        assert not (pages.get("task.template") and pages["task.template"].status == 1), (
+            "老页面 task.template 仍是启用态"
+        )
+        assert "task.template.write" not in actions, "老动作 key 应被清掉（新目录已就位）"
+
+        # 幂等：再跑一次不应报错、也不应把老行"复活"
+        again = access_service.sync_catalog(seeded)
+        seeded.flush()
+        assert again["menus_retired"] == 0 and again["pages_retired"] == 0
+        assert "task.template.write" not in {
+            a.action_key for a in seeded.execute(select(SysAction)).scalars().all()
+        }
+
+    def test_nav_hides_category_for_operator_and_shows_for_leader(self, seeded):
+        """端到端：leader 侧栏出现任务分类、operator 不出现（与默认授权一致）。"""
+        from app.modules.user.access_service import build_nav
+
+        def _mk(username: str, role_code: str, is_admin: bool = False):
+            return _current(seeded, _make_user(seeded, username, role_code, is_admin=is_admin))
+
+        leader_keys = _menu_keys(build_nav(seeded, _mk("lead_cat", "leader")))
+        assert "menu.task.category" in leader_keys
+        operator_keys = _menu_keys(build_nav(seeded, _mk("op_cat", "operator")))
+        assert "menu.task.category" not in operator_keys
+
+    def test_category_router_gates_match_declared_action_keys(self):
+        """分类维护接口必须用**我们声明的 action key** 做闸门（B 的路由 ↔ 权限定义一致）。
+
+        为什么钉死：`require_action()` 同时接受"操作 key"与"权限码"两种写法，
+        写成 `require_action("task_category:write")`（权限码）也能跑通，但这样
+        ① 权限配置页的「操作」树里勾不到它、② 改 key 时两边不会一起变。
+        """
+        router = MODULES / "task" / "router.py"
+        assert router.exists()
+        text = router.read_text(encoding="utf-8")
+        assert '"task.category.write"' in text, "分类写接口未使用 task.category.write 闸门"
+        assert '"task.category.delete"' in text, "分类删除接口未使用 task.category.delete 闸门"
+        assert '"task.category.ai_draft"' in text, "AI 草稿接口未使用 task.category.ai_draft 闸门"
+        # 不得退回权限码字面量（权限目录与路由会分叉）
+        assert '"task_category:write"' not in text, "路由应引用操作 key，而不是权限码字面量"
+        # 用到的每个 key 都必须在 ACTIONS 里有定义（否则权限配置页配不了）
+        used = set(re.findall(r'require_action\(\s*"((?:task\.)[^"]+)"', text))
+        assert used, "未解析到任何 task.* 的 require_action"
+        unknown = {k for k in used if k not in pd.ACTION_BY_KEY}
+        assert not unknown, f"路由引用了未定义的 action key：{sorted(unknown)}"

@@ -162,6 +162,55 @@
                 </el-table>
               </div>
             </div>
+
+            <!--
+              按任务分类分布（docs/22 §4.5.2，「报告中心」落点）。
+              口径由后端在生成报告时**快照**进 `stats_json.tasks.by_category`（历史报告不漂移），
+              后端没返回这项时整块不渲染（不造假数据、不显示空表）。
+              ⚠️ 2026-12-09 用户要求**隐藏**（"没用"）：只加 `SHOW_CATEGORY_DIST` 开关，实现与后端快照全保留。
+            -->
+            <div v-if="SHOW_CATEGORY_DIST && byCategory.length" class="ops-panel">
+              <div class="ops-title">
+                按任务分类分布
+                <el-tooltip placement="top">
+                  <template #content>
+                    统计口径与任务列表一致（本期新建 ∪ 本期关闭 ∪ 本期有处理动作），
+                    按任务当前分类分组；报告生成时快照，历史报告不会因分类调整而变
+                  </template>
+                  <el-icon class="text-3"><InfoFilled /></el-icon>
+                </el-tooltip>
+              </div>
+              <div class="cat-dist">
+                <el-table :data="byCategory" size="small" class="cat-dist-table">
+                  <el-table-column prop="category_path" label="任务分类" min-width="180">
+                    <template #default="{ row }">{{ row.category_path || row.category_name || '未分类' }}</template>
+                  </el-table-column>
+                  <el-table-column prop="total" label="任务数" width="90" align="right" />
+                  <el-table-column label="占比" width="90" align="right">
+                    <template #default="{ row }">{{ ((row.ratio ?? 0) * 100).toFixed(0) }}%</template>
+                  </el-table-column>
+                  <el-table-column label="未闭环" width="86" align="right">
+                    <template #default="{ row }">{{ row.active ?? '-' }}</template>
+                  </el-table-column>
+                  <el-table-column label="平均处理时长" width="120" align="right">
+                    <template #default="{ row }">
+                      {{ row.avg_hours == null ? '-' : `${Number(row.avg_hours).toFixed(1)} h` }}
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <!-- 饼图：直接用 CSS conic-gradient，避免为一张小图引入额外图表实例 -->
+                <div class="cat-pie-wrap">
+                  <div class="cat-pie" :style="{ background: pieBackground }" />
+                  <div class="cat-legend">
+                    <div v-for="(c, i) in byCategory.slice(0, 8)" :key="c.category_id ?? i" class="legend-row">
+                      <span class="legend-dot" :style="{ background: PIE_COLORS[i % PIE_COLORS.length] }" />
+                      <span class="legend-name ellipsis">{{ c.category_path || c.category_name || '未分类' }}</span>
+                      <span class="text-3 legend-num">{{ c.total }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
             <article class="md-preview" v-html="renderedHtml" />
           </div>
         </template>
@@ -300,6 +349,72 @@ const opsCard = computed(() => {
     byOrg: ops.by_reporter_org || [],
     overdue: ops.overdue_list || [],
   }
+})
+
+/**
+ * 是否显示报告里的「按任务分类分布」。
+ *
+ * 2026-12-09 用户要求隐藏（"没用"）：**只关入口、不删实现**——后端 `stats_json.tasks.by_category`
+ * 快照、`byCategory` / 饼图 / 表格样式全部保留，改回 `true` 即可恢复。
+ */
+const SHOW_CATEGORY_DIST = false
+
+/**
+ * 「按任务分类分布」（docs/22 §4.5.2）：口径由后端在生成报告时快照进 `stats_json.tasks.by_category`。
+ * 后端尚未返回该字段时返回空数组 → 整块不渲染（**不造假数据、不显示空表**）。
+ */
+interface CategoryDistRow {
+  category_id?: number
+  category_path?: string
+  category_name?: string
+  total: number
+  active?: number
+  closed?: number
+  overdue?: number
+  ratio?: number
+  avg_hours?: number | null
+}
+
+const PIE_COLORS = ['#2F6BFF', '#F59E0B', '#16A34A', '#DC2626', '#8B5CF6', '#0EA5E9', '#EC4899', '#64748B']
+
+const byCategory = computed<CategoryDistRow[]>(() => {
+  const t = current.value?.stats_json?.tasks
+  const raw = t?.by_category || current.value?.stats_json?.by_category
+  if (!Array.isArray(raw) || !raw.length) return []
+  const rows = raw
+    .map((r: any) => ({
+      category_id: r.category_id,
+      category_path: r.category_path || r.category_name || '',
+      category_name: r.category_name || '',
+      total: Number(r.total || r.count || 0),
+      active: r.active ?? r.open ?? undefined,
+      closed: r.closed ?? undefined,
+      overdue: r.overdue ?? undefined,
+      ratio: r.ratio ?? undefined,
+      avg_hours: r.avg_hours ?? r.avg_handle_hours ?? null,
+    }))
+    .filter((r) => r.total > 0 || r.category_path)
+  // 后端没给 ratio 时前端补算（仅展示用，不改口径）
+  const sum = rows.reduce((n, r) => n + r.total, 0)
+  return rows
+    .map((r) => ({ ...r, ratio: r.ratio ?? (sum ? r.total / sum : 0) }))
+    .sort((a, b) => b.total - a.total)
+})
+
+/** 饼图背景：conic-gradient 按占比拼色 */
+const pieBackground = computed(() => {
+  const rows = byCategory.value
+  const total = rows.reduce((n, r) => n + r.total, 0) || 1
+  let acc = 0
+  const stops: string[] = []
+  rows.forEach((r, i) => {
+    const start = (acc / total) * 100
+    acc += r.total
+    const end = (acc / total) * 100
+    const color = PIE_COLORS[i % PIE_COLORS.length]
+    stops.push(`${color} ${start.toFixed(2)}% ${end.toFixed(2)}%`)
+  })
+  return `conic-gradient(${stops.join(',')})`
 })
 
 const statsCards = computed(() => {
@@ -654,6 +769,54 @@ onMounted(async () => {
   font-size: 13px;
   font-weight: 600;
   margin-bottom: 10px;
+}
+
+/* 按任务分类分布（docs/22 §4.5.2）：表格 + 饼图并排，窄屏自动堆叠 */
+.cat-dist {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 16px;
+  align-items: start;
+}
+.cat-dist-table { background: #fff; border-radius: 6px; }
+.cat-pie-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.cat-pie {
+  width: 132px;
+  height: 132px;
+  border-radius: 50%;
+  /* 白色内环做成"甜甜圈"，比整饼更易读数 */
+  -webkit-mask: radial-gradient(circle at center, transparent 44%, #000 45%);
+  mask: radial-gradient(circle at center, transparent 44%, #000 45%);
+}
+.cat-legend {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.legend-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+.legend-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.legend-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.legend-num { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+@media (max-width: 1000px) {
+  .cat-dist { grid-template-columns: 1fr; }
+  .cat-pie-wrap { flex-direction: row; }
 }
 
 .ops-grid {

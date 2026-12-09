@@ -117,7 +117,14 @@ class AckIn(BaseModel):
 
 
 class ToTaskIn(BaseModel):
-    template_code: str | None = Field(default=None, max_length=64)
+    """预警转任务入参（docs/22 §4.4：任务模板 → 任务分类，传 `category_id`）。
+
+    `category_id` 不传 → 后端按预警类别映射默认分类（`CATEGORY_FOR_ALERT_CATEGORY`）：
+    `NO_UPDATE/CHECK_FAILED → 运维/运维巡检`、`VOLUME_ABNORMAL → 运维/数据治理`、
+    `STATE_RECOVERED → 运维/其他工作`、`SPECIAL → 专项/其他工作`。
+    """
+
+    category_id: int | None = Field(default=None, description="任务分类 id（不传按预警类别映射）")
     priority: str | None = Field(default=None, max_length=8)
     collaborator_ids: list[int] = Field(default_factory=list)
     due_at: str | None = Field(default=None, description="ISO8601，可带 Z")

@@ -1,15 +1,15 @@
 """种子模板（由 `app/db/seed.py` 调用，root 合并进全量种子）。
 
 提供三类模板数据，**幂等**（按 code/key upsert，已存在则跳过或按需更新）：
-1. `TASK_TEMPLATES`：3 套任务 Markdown 定式模板（inspect_handling / data_repair / special_check）
-   —— 权威内容来自 `app.modules.task.templates.BUILTIN_TEMPLATES`。
+1. `TASK_CATEGORIES`：12 条内置**任务分类**（docs/22：8 运维 + 4 专项）
+   —— 权威内容来自 `app.modules.task.categories.BUILTIN_TASK_CATEGORIES`。
 2. `ALERT_RULE_TEMPLATES`：5 类规则模板默认参数（docs/06）。
 3. `BOARD_TEMPLATES`：4 套看板模板（个人默认 / 专项默认 / 全体大板 / 预警态势）。
 
 用法（root 在 `app/db/seed.py` 中）：
 ```python
-from app.db.seed_templates import seed_task_templates, seed_alert_rule_templates, seed_board_templates
-seed_task_templates(db)
+from app.db.seed_templates import seed_task_categories, seed_alert_rule_templates, seed_board_templates
+seed_task_categories(db)
 seed_alert_rule_templates(db)     # 需要 alert 模块模型就绪；未就绪返回 0
 seed_board_templates(db)
 ```
@@ -24,44 +24,62 @@ from app.core.timeutil import now_utc
 logger = get_logger(__name__)
 
 
-# ====================================================================== 1) 任务模板
-def task_templates() -> list[dict[str, Any]]:
-    from app.modules.task.templates import BUILTIN_TEMPLATES
+# ====================================================================== 1) 任务分类（docs/22 §3.2）
+def task_categories() -> list[dict[str, Any]]:
+    """内置任务分类（12 条）的权威来源，返回深拷贝。"""
+    from app.modules.task.categories import builtin_categories
 
-    return list(BUILTIN_TEMPLATES)
+    return builtin_categories()
 
 
-def seed_task_templates(db: Any, *, overwrite: bool = False) -> int:
-    """写入 3 套任务模板（幂等）。返回新增/更新条数。"""
+def seed_task_categories(db: Any, *, overwrite: bool = False) -> int:
+    """写入 12 条内置任务分类（幂等，按 `(task_type, code)` 判断）。返回新增/更新条数。
+
+    **默认只补不覆盖**：已存在的分类（管理员可能改过模板/说明/启用/排序）一律不动——
+    否则每次 `init-db` / 重启种子都会把管理员调好的模板打回出厂值（与菜单 `is_dirty` 同一道理）。
+    传 `overwrite=True` 才会按代码常量回写（仅测试/运维显式重置用）。
+
+    分类若被人工改过 code（理论上不允许），按 `(task_type, code)` 找不到时会**再按 code 全局找**，
+    找到就只补 `task_type`（防御性，避免同一条内置分类被静默插成两条）。
+    """
     from sqlalchemy import select
 
-    from app.modules.task.models import TaskTemplate
+    from app.modules.task.models import TaskCategory
 
     count = 0
-    for item in task_templates():
-        row = db.execute(select(TaskTemplate).where(TaskTemplate.code == item["code"])).scalars().first()
+    for item in task_categories():
+        row = db.execute(
+            select(TaskCategory).where(TaskCategory.task_type == item["task_type"], TaskCategory.code == item["code"])
+        ).scalars().first()
+        if row is None:
+            row = db.execute(select(TaskCategory).where(TaskCategory.code == item["code"])).scalars().first()
         if row is None:
             db.add(
-                TaskTemplate(
+                TaskCategory(
+                    task_type=item["task_type"],
                     code=item["code"],
                     name=item["name"],
-                    content_md=item["content_md"],
-                    variables_json=item["variables_json"],
+                    description=item["description"],
+                    content_template=item["content_template"],
+                    variables_json=item["variables"] or None,
                     is_system=True,
-                    sort=item["sort"],
                     enabled=True,
+                    sort=item["sort"],
                 )
             )
             count += 1
         elif overwrite:
+            row.task_type = item["task_type"]
             row.name = item["name"]
-            row.content_md = item["content_md"]
-            row.variables_json = item["variables_json"]
+            row.description = item["description"]
+            row.content_template = item["content_template"]
+            row.variables_json = item["variables"] or None
+            row.is_system = True
             row.sort = item["sort"]
             row.enabled = True
             count += 1
     db.flush()
-    logger.info("task templates seeded: %s", count)
+    logger.info("task categories seeded: %s", count)
     return count
 
 
@@ -380,19 +398,18 @@ def _has_table(db: Any, name: str) -> bool:
 def seed_all_templates(db: Any, *, overwrite: bool = False) -> dict[str, int]:
     """root 调用：一次写入全部模板种子（哪类模块未就绪就跳过哪类）。"""
     return {
-        "task_templates": seed_task_templates(db, overwrite=overwrite),
+        "task_categories": seed_task_categories(db, overwrite=overwrite),
         "alert_rule_templates": seed_alert_rule_templates(db, overwrite=overwrite),
         "board_templates": seed_board_templates(db, overwrite=overwrite),
     }
 
 
 __all__ = [
-    "TASK_TEMPLATES",
     "ALERT_RULE_TEMPLATES",
     "RULES_TEMPLATES",
     "BOARD_TEMPLATES",
-    "task_templates",
-    "seed_task_templates",
+    "task_categories",
+    "seed_task_categories",
     "seed_alert_rule_templates",
     "seed_board_templates",
     "seed_all_templates",

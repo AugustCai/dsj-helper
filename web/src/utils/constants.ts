@@ -93,10 +93,69 @@ export const TASK_STATUS_HELP: Record<string, string> = Object.fromEntries(
   TASK_STATUS.filter((i) => i.help).map((i) => [i.value, i.help]),
 )
 
-/** 任务类型（docs/18 §3）：本期只做 ops，project 下期上线后自动出现 */
-export const TASK_TYPES = [
-  { value: 'ops', label: '运维任务', type: 'primary', help: '工单闭环：提出 → 接收 → 派发 → 处理 → 确认 → 关闭' },
-  { value: 'project', label: '专项任务', type: 'warning', help: '长文档协作：Markdown 正文 + 编辑锁 + 版本记录' },
+/**
+ * 任务分类的一级（docs/22 §3.2 / §5.2）——**代号 `ops` / `project` 只出现在这里**，
+ * 界面上必须展示中文名 + 一句话说明（AGENTS.md §4.0 F1）。
+ *
+ * 建单时「任务分类」的选择**同时决定任务类型**：选了运维分类就是运维任务，
+ * 选了专项分类就是专项任务，因此建单表单里**不再单独给一个「任务类型」单选**（docs/22 §5.2）。
+ */
+export const TASK_CATEGORY_TYPE_OPTIONS: { value: 'ops' | 'project'; label: string; type: string; help: string }[] = [
+  {
+    value: 'ops',
+    label: '运维任务',
+    type: 'primary',
+    help: '工单闭环：提出 → 接收 → 派发 → 处理 → 确认 → 关闭',
+  },
+  {
+    value: 'project',
+    label: '专项任务',
+    type: 'warning',
+    help: '专项下的长文档协作：Markdown 正文 + 编辑锁 + 版本记录',
+  },
+]
+
+/** 一级代号 → 中文名（`categoryPath` 拼路径用，也是 show 在标签上的字） */
+export const TASK_CATEGORY_TYPE_LABEL: Record<string, string> = Object.fromEntries(
+  TASK_CATEGORY_TYPE_OPTIONS.map((i) => [i.value, i.label]),
+)
+
+/** 一级代号 → 徽标色（运维=蓝，专项=橙，与既有「任务类型」列口径一致） */
+export const TASK_CATEGORY_TYPE_TAG: Record<string, 'primary' | 'warning'> = {
+  ops: 'primary',
+  project: 'warning',
+}
+
+/** 分类正文模板的硬约束（docs/22 §3.4，前端**预校验**，后端仍是最终裁决） */
+export const TASK_CATEGORY_LIMITS = {
+  /** 正文模板最多行数 */
+  maxLines: 60,
+  /** 正文模板最多字数 */
+  maxChars: 3000,
+  /** 变量最多 5 个（超过后端 422 TOO_MANY_VARIABLES） */
+  maxVariables: 5,
+  /** 一句话说明最多字数 */
+  maxDescription: 120,
+  /** 分类名最多字数 */
+  maxName: 32,
+} as const
+
+/** 模板变量类型（docs/22 §3.4：只有 text / date / textarea 三种，前端只渲染这 3 种控件） */
+export const TASK_CATEGORY_VAR_TYPES: { value: 'text' | 'date' | 'textarea'; label: string }[] = [
+  { value: 'text', label: '单行文本' },
+  { value: 'date', label: '日期' },
+  { value: 'textarea', label: '多行文本' },
+]
+
+/**
+ * 系统变量（docs/22 §3.4）：**不需要在变量表里声明、也不让用户填**，
+ * 渲染时由后端自动带入。分类模板里可以直接用 `{{title}}` / `{{today}}` / `{{reporter}}` / `{{due_date}}`。
+ */
+export const TASK_CATEGORY_SYSTEM_VARS: { name: string; label: string; help: string }[] = [
+  { name: 'title', label: '任务标题', help: '建单时填的标题' },
+  { name: 'today', label: '今天', help: '当天日期 YYYY-MM-DD' },
+  { name: 'reporter', label: '提出人', help: '建单时填的提出人' },
+  { name: 'due_date', label: '截止日期', help: '截止日期 YYYY-MM-DD，未设置则为空' },
 ]
 
 /** 运维流程动作（docs/18 §4.4）——日志/处理记录里显示中文名 */
@@ -170,15 +229,9 @@ export const SEVERITY_OPTIONS = [
 /** 预警级别色彩（P1=红 P2=橙 P3=蓝，docs/11 §2.1 语义固定） */
 export const SEVERITY_COLORS: Record<string, string> = { P1: '#DC2626', P2: '#F59E0B', P3: '#2F6BFF' }
 
-/** 任务分类（docs/04 §7 task.category） */
-export const TASK_CATEGORIES = [
-  { value: 'incident', label: '故障处置' },
-  { value: 'inspect', label: '巡检处置' },
-  { value: 'optimize', label: '优化改进' },
-  { value: 'special', label: '专项排查' },
-]
-
-/** 编辑记录类型徽标（docs/07 §5.3 save_type） */
+/**
+ * 编辑记录类型徽标（docs/07 §5.3 save_type）
+ */
 export const SAVE_TYPES = [
   { value: 'autosave', label: '自动保存', type: 'info' },
   { value: 'manual', label: '保存版本', type: 'primary' },

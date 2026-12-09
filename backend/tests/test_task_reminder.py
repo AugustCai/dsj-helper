@@ -15,6 +15,24 @@ from sqlalchemy import select
 from app.core.timeutil import now_utc
 from tests.test_b3_sample import api_ok, b3  # noqa: F401  - fixture
 
+
+def _ops_other_id(db) -> int:
+    """取「运维任务 / 其他工作」分类 id（docs/22 起 `task.category_id` NOT NULL）。
+
+    直接构造 `Task(...)` 的测试夹具必须显式给分类；这里查一次拿 id，
+    取不到时**建一条**（极少数不走 `seed_task_categories` 的小库），保证造数不因缺分类失败。
+    """
+    from app.modules.task.categories import get_default_category
+    from app.modules.task.models import TaskCategory
+
+    row = get_default_category(db, "ops")
+    if row is not None:
+        return int(row.id)
+    row = TaskCategory(task_type="ops", code="ops_other", name="其他工作", is_system=True, enabled=True, sort=8)
+    db.add(row)
+    db.flush()
+    return int(row.id)
+
 BASE = "/api/v1"
 
 
@@ -29,7 +47,7 @@ def _make_resolved(db, *, user_id: int, days_ago: float, title="超期任务"):
         task_type="ops",
         status="resolved",
         priority="P2",
-        category="incident",
+        category_id=_ops_other_id(db),
         source="manual",
         content_md="问题",
         reporter_name="张伟",
@@ -162,7 +180,7 @@ def test_non_resolved_tasks_not_scanned(b3):
             task_type="ops",
             status="processing",
             priority="P2",
-            category="incident",
+            category_id=_ops_other_id(db),
             source="manual",
             content_md="x",
             reporter_name="张伟",
@@ -206,7 +224,7 @@ def test_notify_includes_org_leader(b3):
             task_type="ops",
             status="resolved",
             priority="P2",
-            category="incident",
+            category_id=_ops_other_id(db),
             source="manual",
             content_md="x",
             reporter_name="张伟",

@@ -179,17 +179,36 @@ WIDGET_TYPES: list[dict[str, Any]] = [
         "dataset": "dist.task",
         "render_type": "pie",
         "category": "dist",
-        "description": "按状态/优先级统计任务",
+        "description": "按状态/优先级/任务分类统计任务",
         "boards": ["personal", "global"],
         "default_title": "任务状态分布",
         "default_size": {"w": 4, "h": 6, "minW": 3, "minH": 4},
         "config_schema": {
             "fields": [
-                _f("dimension", "维度", "select", "status", options=[{"label": "状态", "value": "status"}, {"label": "优先级", "value": "priority"}, {"label": "分类", "value": "category"}]),
+                _f("dimension", "维度", "select", "status", options=[{"label": "状态", "value": "status"}, {"label": "优先级", "value": "priority"}, {"label": "任务分类", "value": "category"}]),
                 TIME_WINDOW,
             ]
         },
         "defaults": {"dimension": "status", "time_window": {"type": "relative", "days": 30}},
+    },
+    # 任务分类分布（docs/22 §4.5.2 看板落点）：按分类的堆叠柱——未闭环 + 已关闭
+    {
+        "type": "task.category_stats",
+        "label": "任务分类分布",
+        "name": "任务分类分布（未闭环/已关闭）",
+        "dataset": "dist.task_category",
+        "render_type": "bar",
+        "category": "task",
+        "description": "按任务分类统计未闭环与已关闭数量（口径同任务列表 KPI：待确认算未闭环）",
+        "boards": ["personal", "global"],
+        "default_title": "按任务分类统计",
+        "default_size": {"w": 6, "h": 6, "minW": 4, "minH": 4},
+        "config_schema": {
+            "fields": [
+                _f("top_n", "显示分类数", "number", 12, help_="默认 12（内置分类条数），按任务数降序取前 N"),
+            ]
+        },
+        "defaults": {"top_n": 12},
     },
     # ---------------------------------------------------------------- 预警
     {

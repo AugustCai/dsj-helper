@@ -1,4 +1,4 @@
-"""提交完成 / 确认打回 / 子任务编辑的细粒度权限（docs/19 v1.5）。
+﻿"""提交完成 / 确认打回 / 子任务编辑的细粒度权限（docs/19 v1.5）。
 
 需求原文：
 1. **点完成**只允许：最后一个子任务的实施人、被指派人、负责人、接收人；
@@ -19,7 +19,12 @@ BASE = "/api/v1"
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {"task_type": "ops", "title": "权限矩阵验证", "reporter_name": "张伟", "description": "问题"}
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 

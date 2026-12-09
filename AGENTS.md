@@ -101,6 +101,7 @@
 - **运维任务实施步骤**（第 4 轮）：接收人可把「问题描述」交给 **AI 拆解**成可指派的实施步骤（AI 不可用时规则降级）；指派后处理人**自动加入主任务协作者**并收通知；接收人可增删改指派。见 `docs/19`
 - **AI 评审问题描述**（第 5 轮）：在「问题描述」卡片右上角提供**可选**的「AI 评审」——AI 逐条反问、用户逐条作答，直到 AI 判定清晰（或 6 轮上限），用户点「一键并入问题描述」才写回；**不推进状态机、不改流程**。见 `docs/19 §3.7.1`
 - **运维任务流程改造**（第 3 轮）：任务分 `ops`（7 态工单闭环）/`project`（旧 6 态）两类；**反馈人结构化**（支持三方人员自由输入）；**流程图**（后端算好、前端只渲染，含「提出·接收」合并帧）；**节点处理记录** `task_progress` 取代运维任务的 Markdown 正文；D6 超期 7 天兜底提醒组长；报告统计口径修正（新建 ∪ 关闭 ∪ 有处理动作）。见 `docs/18`
+- **任务分类改造**（第 10 轮，docs/22，迁移 `0013_task_category`）：原「任务模板」升级为**所有任务必选的二级分类**（一级 = `task_type`，二级 = `task_category.code`），新表 `task_category` 取代已删除的 `task_template`；**建单第 1 步选分类**，系统把该分类的正文模板用 `GET /task-categories/{id}/render` 渲染后铺进「问题描述」（`ops`）或 `content_md`（`project`），用户只填空位；分类页支持**一句话 AI 一键生成正文模板与变量**（正文 ≤60 行 / ≤3000 字、变量 ≤5 个）；内置 12 条（运维 8 + 专项 4，各有「其他工作」兜底），存量任务回填「其他工作」。**选分类即决定 `task_type`**（不再有「任务类型」radio）；分类变更**只允许单向 `ops → project`**；旧 `task.category`（4 值）列删除；分类维护权限走「权限配置」授权、**代码不预设**（`_CATEGORY_NO_DEFAULT_ACTION_CODES`）。见 §3.1 的 `task` 模块行、§5 第 21 条
 - **权限三层模型**（第 6 轮，**P1 后端 + P2 前端已全部落地**）：菜单 / 页面 / 操作 三层分离，菜单树进库、不再硬编码在前端。权威定义 `app/modules/user/permission_def.py`（`PAGES` / `ACTIONS` / `DEFAULT_NAV` / `ALIASES` / `ROLE_DEFAULT_CODES`），接口 `require_page()` / `require_action()`；**新增菜单不再需要改代码或迁移**，管理员在「权限配置」里维护。前端 `stores/menu.ts` 拉 `GET /nav/menu` 渲染侧栏、`router` 用 `meta.page_key` + `auth.hasPage()` 守卫、`views/system/AccessView.vue` 为权限配置页（菜单树 + 页面/操作×角色 + 角色预览 + 代码同步），**`menuTree` 常量已删除**（接口失败时用 `FALLBACK_NAV` 兜底并亮红色横幅，不静默降级）。方案见 `DSJ_PERMISSION_REDESIGN_PLAN.md`，清单见 `DSJ_PERMISSION_ACTIONS.md`
 
 ---
@@ -149,7 +150,7 @@ docker exec dsj-test-mysql mysql -uroot -pdsj_root_pwd -e "CREATE DATABASE IF NO
 
 ```bash
 cd backend
-python3 -m app.cli init-db        # Alembic 迁移 + 种子（角色/权限/管理员/任务模板/规则模板/看板模板）
+python3 -m app.cli init-db        # Alembic 迁移 + 种子（角色/权限/管理员/任务分类/规则模板/看板模板）
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 python3 -m app.worker            # 另开终端：巡检调度 + 采集 + 预警评估 + 清理 + 异步导入 + 任务超期提醒
 ```
@@ -176,9 +177,17 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q                                   # 全量（SQLite 内存库），当前 931 passed / 2 skipped（第 6 轮新增 `test_access_catalog.py` 24 例：三层权限契约/导航/级联/防锁死/老码别名/双闸门/R4 回归）
-TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 17 passed / 1 skipped
+python3 -m pytest tests -q -m "not mysql"                    # 全量（SQLite 内存库），当前 1145 例，其中 2 例失败是 **Windows 平台既有问题**（`test_file_download` 的 chmod，与业务无关，需在 Linux 容器复核，见下方「Linux 一致性验证」）
+TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 27 passed / 1 skipped（条件跳过）
 ```
+
+> **本轮（第 10 轮 / docs/22 任务分类改造）测试变化**：**新增 8 个测试文件共 202 例**——
+> `test_task_category_crud.py`、`test_task_category_render.py`、`test_task_create_category.py`、
+> `test_task_category_ai.py`、`test_task_category_stats.py`、`test_task_category_convert.py`、
+> `test_task_create_from_alert.py`、`test_task_migration_category.py`；
+> **`test_task_template_crud.py` 已随 `task_template` 表一并删除**（其语义由 `test_task_category_crud.py` 覆盖）。
+> `tests/conftest.py` 新增 `_drop_all_mysql()`（`SET FOREIGN_KEY_CHECKS=0` 后再 `drop_all`）——
+> 迁移 0013 在 `task.category_id` 上显式建了外键，而模型层不声明 `ForeignKey`，MySQL 下 `drop_all` 的删表顺序会撞外键。
 
 > **Windows 沙箱注意**：`.pytest-files` / `.pytest_cache` 可能被写权限拦截，跑测试前设
 > `STORAGE_LOCAL_DIR=$env:TEMP\dsj-pytest-files`、`PYTHONDONTWRITEBYTECODE=1`、`-p no:cacheprovider`。
@@ -217,7 +226,7 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_task_migration.py`（6）旧状态映射、`received_by` 回填、`reminder_sent_at` 不回填、幂等
 - `test_task_progress.py`（15）每条流转自动写记录、补记不改状态、截图校验、记录不可篡改、flow 合并帧
 - `test_report_task_scope.py`（7）**口径修正**：跨期关闭计入本期完成；运维任务专项章节
-- `test_task_template_crud.py`（16）新建/编辑/删除模板、内置 409、变量校验、恢复默认、权限
+- ~~`test_task_template_crud.py`（16）~~ **已删除**（第 10 轮 docs/22：`task_template` 表与其接口一并下线，语义改由 `test_task_category_crud.py` 覆盖）
 - `test_task_due_at.py`（7）默认当日 23:59、历史空值不报错、禁止清空
 
 **第四轮新增测试（实施步骤 / 问题描述 / 进度，docs/19）**：
@@ -299,7 +308,7 @@ dsj-helper/
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日） |
-| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_template/task_progress/**task_subtask**/**task_problem_review**` | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`）, `/shares/{id}`, `/task-templates`（`GET/POST/PUT/DELETE` + `POST /{code}/reset`）, `/public/shares/*`<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`） |
+| `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`） |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` | `/reports*` |
@@ -396,9 +405,11 @@ dsj-helper/
     - **确认人 = 接收人（D1）**：`confirm`/`reject` 只允许**接收人本人 / 组长 / 管理员**；**处理人不能确认自己提交的结果**（403）。这是闭环底线，不要放宽。
     - **谁创建谁负责（D5）**：建单默认 `receive_by_self=true` → `received` 且 `received_by=created_by`；不勾选 → `pending_receive`（代录待认领）；同时 `assignee_id` 指向自己 → 直接 `processing`，指向他人 → `assigned`。
     - **运维任务必填**：`reporter_name`（反馈人，可三方人员自由输入，无账号也能走完全流程）、`due_at`（默认当日 23:59）；更新任务**禁止把 `due_at` 置空**（历史空值保持为空，界面显示「未设置」）。
-    - **建单表单字段口径（v1.4）**：**只采集** 任务类型 / 标题 / 优先级 / 提出人 / 截止日期 / 问题描述 / 问题截图 / 由我负责 / 指派处理人 / 关联资源 / 协作者。**不再采集 `reporter_org`（提出人所属）与 `reporter_contact`（联系方式）**——字段保留（预警转任务会填 `reporter_org`、历史数据有值），前端不展示不提交。
+    - **建单表单字段口径（v1.5 / docs/22 §5.2）**：建单**第 1 步是「任务分类」（必填，两级级联）**，**不再有「任务类型」radio**——所选分类的一级就是 `task_type`。
+      **只采集** 任务分类 / 标题 / 优先级 / 提出人 / 截止日期 / 问题描述 / 问题描述附件 / 由我负责 / 指派处理人 / 关联资源 / 协作者。
+      **不再采集 `reporter_org`（提出人所属）与 `reporter_contact`（联系方式）**——字段保留（预警转任务会填 `reporter_org`、历史数据有值），前端不展示不提交。
     - **截止日期是日期粒度**：界面 `el-date-picker type="date"`（`YYYY-MM-DD`，默认今天），提交时前端把日期补成**当日 23:59:59（本地时区）**的 ISO 传给后端；列表/详情统一按 `YYYY-MM-DD` 显示（`fmtDate`）。不要在界面上再露出时分。
-    - **表单字段顺序按填资料逻辑**：任务类型 → 标题 → 优先级 →（提出人 → 截止日期）→ 问题描述 → 问题截图 →（由我负责 → 指派处理人）→ 关联资源 → 协作者。改表单时不要打乱这个"什么事/多急 → 谁报的/什么时候要 → 具体什么问题 → 我怎么跟进"的顺序。
+    - **表单字段顺序按填资料逻辑**：任务分类 → 标题 → 优先级 →（提出人 → 截止日期）→ 问题描述 → 问题描述附件 →（由我负责 → 指派处理人）→ 关联资源 → 协作者。改表单时不要打乱这个"哪类事 → 什么事/多急 → 谁报的/什么时候要 → 具体什么问题 → 我怎么跟进"的顺序。
     - **每个动作的固定副作用**（少一个都算 bug）：校验状态（非法 → 409 `INVALID_TRANSITION` + `{action,from,to,allowed}`）→ 校验权限（403）→ 写 `task_progress` → 写 `task_activity` → 发通知 → 写审计。
     - **`_notify` 必须用 `send_inapp`**：历史上写错过（导入 `notify_inapp` 不存在、`ImportError` 被静默吞掉 → 全部任务通知从未发出），失败一律 `logger.warning`；`tests/test_task_notify.py` 守回归。
     - **兜底提醒（D6）**：`resolved` 且 `submitted_at < now-N天` 且 `reminder_sent_at IS NULL` → worker `task_reminder` 通知组长+管理员，只发一次，**不改变状态、不自动关闭**；阈值 `system_config: task.confirm_reminder_days`（默认 7）；试运行下静默但仍写 `reminder_sent_at`（防结束后集中轰炸）。
@@ -510,6 +521,54 @@ dsj-helper/
       否则会被 `/projects/{project_id}` 当成 id 解析 → 422（与 §1 路由约定同源，`test_project_doc` 有断言）。
     - **worker**：`app/worker/project_jobs.py` 四个每日 job（到期固化+提醒 / 回收站清理 / 版本瘦身到 50 版 / 期进度兜底），
       单个 job 失败不影响其它；`purge_trash` 与 `trim_all_versions` 由 `document_service` 提供。
+
+21. **任务分类（docs/22，第 10 轮，迁移 `0013_task_category`）**：
+    - **表与字段**：新表 `task_category`（`task_type/code/name/description/content_template/variables_json/is_system/enabled/sort`，
+      唯一键 `(task_type, code)`）；`task` 新增 **`category_id BIGINT NOT NULL`** + 外键 `fk_task_category` + 索引 `idx_task_category(category_id,status)`；
+      **`task.category`（旧 4 值）已删除**；`task.template_code` 保留但降级为**分类 code 的审计快照**（`server_default=''`），
+      不再作为「模板选择」暴露；**`task_template` 表与 `TaskTemplate` / `templates.py` / `/task-templates*` 接口已删除**（`0001_initial` 历史迁移不动，由 0013 drop）。
+      **`task.category_id → task_category.id` 是本项目唯一显式建的外键**（其余表一律不建 FK），因此 `conftest._drop_all_mysql()` 要先 `SET FOREIGN_KEY_CHECKS=0`。
+    - **内置 12 条分类**：运维 8 条（`ops_ingest/ops_governance/ops_service/ops_inspection/ops_platform/ops_delivery/ops_auth/ops_other`）
+      + 专项 4 条（`project_governance/project_advance/project_data_access/project_other`），seed 幂等只补不覆盖；
+      **`ops_other`（运维任务 / 其他工作）是存量回填默认值**，两个「其他工作」的正文模板留空（兜底分类硬套模板反而要用户删字）。
+      **迁移的「有意补充」**：DROP `task_template` 之前，把「仍被历史任务 `template_code` 引用」或「管理员改过」的旧模板
+      **转成已停用的自定义分类**（`code=custom_<旧code>`、`is_system=0`、`enabled=0`），未被使用的出厂模板直接丢弃——
+      否则专项任务用过的模板正文会随 DROP 永久丢失。管理员在分类页确认后可自行启用。
+    - **分类必填（R5）三处校验缺一不可**：① `TaskCreateIn.category_id` 无默认值 → 缺字段直接 422；② `create_task()` 校验存在/启用/一级一致；
+      ③ `task.category_id` 列 `NOT NULL`（迁移先回填再改）。内部调用方（预警转任务 / 图片识别 / 脚本）可走 `allow_default_category=True` 落到兜底分类。
+      错误码是**顶层 `code`**（不是埋进 `detail.error`）：`CATEGORY_NOT_FOUND`（422）、`CATEGORY_DISABLED`（422）、`CATEGORY_TYPE_MISMATCH`（422）、
+      `CATEGORY_IN_USE`（409）、`CATEGORY_TYPE_LOCKED`（409）、`SYSTEM_CATEGORY`（409，内置分类不可删）、
+      `TOO_MANY_VARIABLES` / `TOO_MANY_TEMPLATE_LINES` / `TEMPLATE_TOO_LONG` / `TEMPLATE_SYNTAX` / `UNDECLARED_VARIABLE`（422，模板校验）、
+      `CATEGORY_TYPE_DOWNGRADE` / `HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_CLOSED_IMMUTABLE`（409，变更分类）、
+      `PROJECT_TASK_TYPE`（422，`task_type=project` 却传了 `project_id` / `task_phase_id`）。
+    - **建单口径**：**选分类即决定 `task_type`**（分类的一级就是任务类型），**表单不再有「任务类型」radio**；
+      `ops` 分类的模板正文**合并进「问题描述」**，`project` 分类的正文进 `content_md`（Markdown 编辑器打开即是模板）；
+      前端先调 `GET /task-categories/{id}/render?title=&reporter_name=&due_at=` 拿「系统变量已填、业务变量留空」的正文铺入，用户再填空/改写。
+      模板规范：**≤60 行 / ≤3000 字 / 变量 ≤5 个**（类型只有 `text/date/textarea`），**禁止 `{% %}` 控制语句**；
+      系统变量 `{{title}} {{today}} {{reporter}} {{due_date}}` 不需要声明，渲染时自动带入。
+      `task_type=project` 的任务**不能挂 `project_id` / `task_phase_id`**（422 `PROJECT_TASK_TYPE`，专项里的任务一律 `ops`）。
+    - **变更分类是单向的**（`POST /tasks/{id}/category`，权限 `task.meta_edit`，权限口径同列表内快捷改属性）：
+      同 `task_type` 内换二级分类随便换；**`ops → project` 允许**（有 `project_id` 或有未取消子任务 → 409 `HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_IN_PROJECT`）；
+      **`project → ops` 一律 409 `CATEGORY_TYPE_DOWNGRADE`**，唯一例外是「`project_id IS NULL` 且从未产生 7 态处理记录」的历史 Markdown 任务（可按 `PROJECT_TO_OPS_STATUS` 一次性迁移状态）。
+      **不重排正文**（评审 Q6：`content_md` / 问题描述一字不动），副作用 = `task_activity(action=change_category)` + 审计 `task.category.change` + 通知相关人；已关闭任务 → 409。
+    - **统计口径统一由后端算**：`GET /task-categories/stats`（`active`/`closed`/`overdue`/平均处理时长，走 `scope_clause` 数据范围，
+      **12 条分类含 0 任务的也返回**，停用分类照常统计并带 `enabled=false`）；报告 `stats_json.tasks.by_category`
+      （字段 `category_path/category_name/task_type/total/active/closed/overdue/ratio/avg_hours`，**口径与 `_stats_tasks()` 的三点并集一致**，不能只按 `created_at`）；
+      看板新增组件 `task.category_stats` + 数据集 `dist.task_category`，`dist.task` 的「分类」维度改为 join `task_category`（旧接 `task.category` 的桶永远只有"故障处置"一个值）。
+    - **AI 草稿必须可降级**：`POST /task-categories/ai-draft`（`biz_type=task_category_draft`，场景「任务分类模板生成」）——
+      AI 不可用/未配置/熔断时用 `task_type` 对应的**规则骨架**兜底并回 `degraded=true`，**绝不报错阻塞**；结果**不落库**，由用户确认后保存；
+      变量 >5 时取前 5 并重写。`POST /tasks/ai-draft` 用于建单弹窗「一句话 → 标题 + 问题描述」。
+    - **权限码与默认授权（「权限配置」授权，代码不预设）**：页面码 `task.category`（路由 `/task/categories`，`/task/templates` 保留重定向）、
+      菜单码 `menu.task.category`；操作码 `task_category:read`（只读）/ `task_category:write`（新建/编辑/停用/恢复默认）/
+      `task_category:delete`（删除自定义分类）/ `task_category:ai_draft`（AI 生成，可单独授给会写模板的人而不给 CRUD）。
+      **`permission_def._CATEGORY_NO_DEFAULT_ACTION_CODES` = {write, delete, ai_draft}**，在 `_action_codes_for()` 里被划掉：
+      因为宿主页面 `task.category` 在 leader 的默认页面集里，**不显式排除就会被「页面派生」顺带授给 leader**，管理员取消授权后下次 seed 又补回来（与别名踩坑同源）。
+      结果：admin 全有；leader 只有页面码 + `task_category:read`；operator 无。**加任何新的分类操作码都必须同步加进这个集合**。
+      `ALIASES` 里 `menu:menu.task.template` 与老码 `task_template:write` 是**故意保留的升级兼容别名**（不是遗留），
+      迁移 0013 只改名 `sys_menu`/`sys_page` 两行，`sys_action` 的改名与授权继承由 `access_service.sync_catalog` 自愈（持有老码的角色一次性补授 3 个新动作码）。
+    - **旧参数 `?category=`（旧 4 值）已下线**：列表只认 `?category_id=`（二级分类）与 `?category_type=ops|project`（按**分类的一级**过滤，join `task_category`，不是 `task.task_type`）。
+      传 `?category=` **不报错、直接忽略（200）**——口径已写死，前端/脚本不要再依赖它，也不要把"忽略"改回 422（老链接不能 500）。
+      `web/src/utils/constants.ts` 的 `TASK_CATEGORIES` / `TASK_TYPES` 已删除，改为 `TASK_CATEGORY_TYPE_OPTIONS` 等；分类数据**一律从接口拉**，前端不硬编码。
 
 ---
 

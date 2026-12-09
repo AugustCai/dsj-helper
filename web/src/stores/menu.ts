@@ -23,7 +23,7 @@ export const FALLBACK_NAV: NavNode[] = [
     perm_code: 'menu:menu.task',
     children: [
       { menu_key: 'menu.task.list', title: '任务列表', icon: 'Document', is_group: false, page_key: 'task.list', path: '/task/list', perm_code: 'menu:menu.task.list' },
-      { menu_key: 'menu.task.template', title: '任务模板', icon: 'Files', is_group: false, page_key: 'task.template', path: '/task/templates', perm_code: 'menu:menu.task.template' },
+      { menu_key: 'menu.task.category', title: '任务分类', icon: 'Files', is_group: false, page_key: 'task.category', path: '/task/categories', perm_code: 'menu:menu.task.category' },
       { menu_key: 'menu.report', title: '报告中心', icon: 'Document', is_group: false, page_key: 'report', path: '/report', perm_code: 'menu:menu.report' },
     ],
   },

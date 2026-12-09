@@ -96,6 +96,32 @@ def sync_permission_codes(db: Session) -> dict[str, int]:
     return {"created": created, "updated": updated, "deprecated": deprecated, "total": len(pd.PERMISSION_CODES_DEF)}
 
 
+# ====================================================================== 改名/下线的老 key
+# 背景（docs/22 §5.1 / §5.5）：`permission_def` 里「任务模板」整体改名为「任务分类」——
+# 页面 `task.template` → `task.category`、动作 `task.template.write` → 4 个 `task_category:*`。
+# 老库里的行**迁移 0013 负责改名**（保证 `sys_role_permission` 的授权关系跟着走）；但：
+# - 只跑 seed / `POST /access/sync` 而没跑迁移的环境（如开发机先更新代码），
+#   `sync_catalog` 会发现代码里已经没有这些 key → 只把 status 置 0，**留着一堆同名同义的僵尸行**；
+# - 权限配置页因此出现「任务模板」和「任务分类」两套目录，管理员会误勾老行。
+# 所以这里补代码侧改名表，让 `sync_catalog`（= seed / access-sync 的唯一入口）也能自愈，且**幂等**：
+#   · 菜单/页面：老行被管理员改过（is_dirty=1 / source=ui）且新 key 还没进库 → **就地改名**（保留他的配置）；
+#     老行没被改过、新行已在库 → 老行是纯重复目录 → **物理删除**。
+#   · 动作：老 key 已被拆成多个新 key（没有 1:1 对应）→ 老行**一律删除**
+#     （`task_template:write` 的权限码本身保留在 `ALIASES` 里，老授权不受影响）。
+# 不在这里改名 `sys_permission` 行：权限码的改名/deprecated 标记见 `sync_permission_codes`，
+# 授权关系（`sys_role_permission`）的迁移归迁移 0013。
+_LEGACY_MENU_KEYS: dict[str, str] = {"menu.task.template": "menu.task.category"}
+_LEGACY_PAGE_KEYS: dict[str, str] = {"task.template": "task.category"}
+_LEGACY_ACTION_NEW_KEYS: dict[str, tuple[str, ...]] = {
+    "task.template.write": (
+        "task.category.read",
+        "task.category.write",
+        "task.category.delete",
+        "task.category.ai_draft",
+    ),
+}
+
+
 # ====================================================================== 目录同步（菜单/页面/操作）
 def sync_catalog(db: Session) -> dict[str, int]:
     """把 `permission_def` 的 `DEFAULT_NAV` / `PAGES` / `ACTIONS` 补进库（只增不删）。
@@ -103,7 +129,9 @@ def sync_catalog(db: Session) -> dict[str, int]:
     - 库里没有的 key → 新增（source=code）；
     - 已存在且 `is_dirty=0` → 跟随代码更新展示字段（标题/图标/排序/归属）；
     - 已存在且 `is_dirty=1`（管理员改过）或 source=ui → **不覆盖**；
-    - 代码里消失的 → 只把 status 置 0（不物理删除，避免老授权悬空）。
+    - 代码里消失的 → 只把 status 置 0（不物理删除，避免老授权悬空）；
+    - `_LEGACY_*_KEYS` / `_LEGACY_ACTION_NEW_KEYS` 里的改名老 key → 新 key 已就绪时物理删除（纯重复目录，
+      判定规则见上方常量注释；幂等，跑几次结果一致）。
     """
     stats = {"menus_created": 0, "menus_updated": 0, "menus_retired": 0,
              "pages_created": 0, "pages_updated": 0, "pages_retired": 0,
@@ -156,7 +184,17 @@ def sync_catalog(db: Session) -> dict[str, int]:
             stats["menus_updated"] += 1
     db.flush()
     for key, row in menus.items():
-        if key not in pd.MENU_BY_KEY and row.status != 0:
+        new_key = _LEGACY_MENU_KEYS.get(key)
+        handled = False
+        if new_key is not None and pd.MENU_BY_KEY.get(new_key) is not None:
+            new_in_db = new_key in menus or bool(
+                db.execute(select(SysMenu.id).where(SysMenu.menu_key == new_key)).scalar()
+            )
+            # 管理员改过的老行也可能被就地"接管"成新 key（保留他的标题/排序，等价于迁移 0013 的改名）
+            handled = _retire_renamed_row(db, row, new_key, keep_dirty=bool(row.is_dirty) or row.source == "ui", new_in_db=new_in_db)
+        if handled:
+            stats["menus_retired"] += 1
+        elif key not in pd.MENU_BY_KEY and row.status != 0:
             row.status = 0
             stats["menus_retired"] += 1
     db.flush()
@@ -207,7 +245,18 @@ def sync_catalog(db: Session) -> dict[str, int]:
             stats["pages_updated"] += 1
     db.flush()
     for key, row in pages.items():
-        if key not in pd.PAGE_BY_KEY and row.status != 0:
+        new_key = _LEGACY_PAGE_KEYS.get(key)
+        handled = False
+        if new_key is not None and pd.PAGE_BY_KEY.get(new_key) is not None:
+            new_in_db = new_key in pages or bool(
+                db.execute(select(SysPage.id).where(SysPage.page_key == new_key)).scalar()
+            )
+            handled = _retire_renamed_row(
+                db, row, new_key, keep_dirty=bool(row.is_dirty) or row.source == "ui", new_in_db=new_in_db
+            )
+        if handled:
+            stats["pages_retired"] += 1
+        elif key not in pd.PAGE_BY_KEY and row.status != 0:
             row.status = 0
             stats["pages_retired"] += 1
 
@@ -246,11 +295,62 @@ def sync_catalog(db: Session) -> dict[str, int]:
             stats["actions_updated"] += 1
     db.flush()
     for key, row in actions.items():
+        if key in _LEGACY_ACTION_NEW_KEYS:
+            if _retire_legacy_action(db, key, row, actions):
+                stats["actions_retired"] += 1
+            continue
         if key not in pd.ACTION_BY_KEY and getattr(row, "source", "code") != "ui":
             db.delete(row)
             stats["actions_retired"] += 1
     db.flush()
     return stats
+
+
+def _retire_legacy_action(db: Session, key: str, row: SysAction, actions: dict[str, SysAction]) -> bool:
+    """改名/拆分的动作老行处置（返回 True 表示物理删除）。
+
+    老 key 已被拆成多个新 key（没有 1:1 对应），目录里不需要它：**直接删行**。
+    历史授权不受影响 —— `task_template:write` 的权限码本身保留在 `ALIASES`（升级兼容），
+    `sys_role_permission` 的迁移由 0013 负责；跑过迁移的环境里这一行本来就不存在。
+    """
+    if getattr(row, "page_key", None) is not None:
+        row.page_key = _LEGACY_PAGE_KEYS.get(row.page_key, row.page_key)
+    db.delete(row)
+    return True
+
+
+def _retire_renamed_row(db: Session, row: Any, new_key: str, *, keep_dirty: bool, new_in_db: bool) -> bool:
+    """改名老行的处置，返回 True 表示"已处理"（计数进 retired）。规则（全部幂等）：
+
+    1. 老行被管理员改过（`is_dirty=1` / `source=ui`）且新 key **还没进库** → **就地改名为新 key**
+       （等价于迁移 0013 的改名，保留管理员配过的标题/排序/图标）；
+    2. 新行已存在（本次新增或迁移已改名）→ 老行是纯重复目录 → **物理删除**；
+    3. 老行被管理员改过、新 key 已在库 → 只把老行 `status=0`（保留他的配置，但不出现在启用目录里）；
+    4. 其它（新 key 还没进库、老行也没被改过）→ 留待下一次同步处理，返回 False。
+    """
+    if keep_dirty and not new_in_db:
+        if hasattr(row, "menu_key"):
+            row.menu_key = new_key
+            row.perm_code = pd.menu_code(new_key)
+            # 老菜单可能是分组（管理员自建），统一按代码定义纠正，避免叶子/分组错位
+            menu = pd.MENU_BY_KEY.get(new_key)
+            if menu is not None:
+                row.page_key = menu.page_key
+                row.is_group = menu.is_group
+                row.parent_menu_key = menu.group_key
+        elif hasattr(row, "page_key"):
+            row.page_key = new_key
+        row.is_dirty = True
+        db.flush()
+        return True
+    if new_in_db:
+        db.delete(row)
+        db.flush()
+        return True
+    if keep_dirty and getattr(row, "status", 0) != 0:
+        row.status = 0
+        return True
+    return False
 
 
 # ====================================================================== 菜单树

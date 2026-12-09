@@ -10,9 +10,10 @@
 - task_comment      评论
 - task_activity     活动流（粗粒度）
 - task_share        免登录分享（只存 token 的 sha256）
-- task_template     Markdown 定式模板（Jinja2 变量）
+- task_category     任务分类（docs/22：原「任务模板」升级为两级分类，替代已删除的 task_template）
 
-约定：不使用物理外键；时间列存 UTC naive。
+约定：不使用物理外键（`task.category_id → task_category.id` 是**唯一例外**，由迁移 0013 显式建
+FK 兜住脏数据，模型侧不声明 ForeignKey）；时间列存 UTC naive。
 """
 from __future__ import annotations
 
@@ -117,7 +118,11 @@ FLOW_ACTIONS = [ACT_RECEIVE, ACT_ASSIGN, ACT_START, ACT_PROCESS, ACT_SUBMIT, ACT
 
 PRIORITIES = ["P1", "P2", "P3"]
 
-TASK_CATEGORIES = ["incident", "inspect", "optimize", "special"]
+# ---------------------------------------------------------------- 任务分类（docs/22 §3）：一级 = task_type
+# 二级分类的编码/名称/正文模板见 `app/modules/task/categories.py` 的 BUILTIN_TASK_CATEGORIES；
+# 任务上的 `category_id` 非空（迁移 0013 回填后改 NOT NULL），存量任务归入「其他工作」。
+TASK_CATEGORY_TYPE_PROJECT = TASK_TYPE_PROJECT   # 专项任务
+TASK_CATEGORY_TYPE_OPS = TASK_TYPE_OPS           # 运维任务
 
 SAVE_TYPE_AUTOSAVE = "autosave"
 SAVE_TYPE_MANUAL = "manual"
@@ -155,6 +160,8 @@ class Task(PkMixin, TimestampMixin, Base):
         Index("idx_task_status_submitted", "status", "submitted_at"),
         Index("idx_task_received", "received_by", "status"),
         Index("idx_task_assignee", "assignee_id", "status"),
+        # 任务分类（docs/22 §7.1）：分类统计 / 列表按分类筛选的主查询索引
+        Index("idx_task_category", "category_id", "status"),
     )
 
     task_no: Mapped[str] = mapped_column(String(32), nullable=False, comment="展示单号 TSK-20261203-0001")
@@ -167,11 +174,13 @@ class Task(PkMixin, TimestampMixin, Base):
         comment="ops: pending_receive/received/assigned/processing/resolved/closed；project: draft/open/in_progress/pending/resolved/closed",
     )
     priority: Mapped[str] = mapped_column(String(8), nullable=False, default="P3", server_default="P3", comment="P1/P2/P3")
-    category: Mapped[str] = mapped_column(
-        String(24), nullable=False, default="incident", server_default="incident", comment="incident/inspect/optimize/special"
-    )
+    # 任务分类（docs/22 §3.3）：业务以 id 为准，名称/说明走 join 实时取（管理员改了分类名要立刻生效）。
+    # 迁移 0013 回填后 NOT NULL（DB 层兜底「分类必填」）；此处不声明 ForeignKey——FK 由迁移显式建，
+    # 避免 SQLite 单测 create_all 时的外键顺序问题（与本项目其它表一致）。
+    category_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="任务分类（必填，迁移时回填）")
+    # 旧「模板选择」降级为**审计快照**：新建任务时写入该分类的 code，便于历史追溯与回滚。
     template_code: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="inspect_handling", server_default="inspect_handling", comment="任务模板 code"
+        String(32), nullable=False, default="", server_default="", comment="任务分类 code 快照（不再作为模板选择）"
     )
     resource_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="关联资源")
     project_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="关联专项")
@@ -402,20 +411,50 @@ class TaskShare(PkMixin, Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="创建时间(UTC)")
 
 
-class TaskTemplate(PkMixin, TimestampMixin, Base):
-    __tablename__ = "task_template"
-    __table_args__ = (UniqueConstraint("code", name="uk_task_template_code"),)
+class TaskCategory(PkMixin, TimestampMixin, Base):
+    """任务分类（docs/22 §3.1，原「任务模板」升级而来）。
 
-    code: Mapped[str] = mapped_column(String(32), nullable=False, comment="模板编码 inspect_handling/data_repair/special_check")
-    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="模板名称")
-    content_md: Mapped[str] = mapped_column(Text, nullable=False, comment="Jinja2 变量模板")
-    variables_json: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="变量说明 [{name,label,type,required}]")
-    task_type: Mapped[str] = mapped_column(
-        String(16), nullable=False, default=TASK_TYPE_PROJECT, server_default=TASK_TYPE_PROJECT, comment="适用类型 ops/project（模板主要服务专项任务，docs/18 §15.2）"
+    一级 = `task_type`（`project` 专项 / `ops` 运维，沿用 `task.task_type` 的码值），
+    二级 = `code`（内置项固定、全局唯一；自定义项由后端生成 `c_<uuid8>`，用户不填编码）。
+
+    设计要点：
+    - 建单时**先选分类**，系统把 `content_template`（正文模板）铺进「问题描述」（运维任务）
+      或「正文」（专项任务）；`variables_json` 是用户需要填的 **≤5 个业务变量**；
+    - 模板里的系统变量（`{{title}} {{today}} {{reporter}} {{due_date}}`）不需要声明；
+    - 内置分类（`is_system=True`）可改模板/说明/启用/排序、可「恢复默认」，**不可删除**、code 不可改；
+    - 分类**不做物理删除**（有任务在用 → 只能停用），从根上避免 `task.category_id` 孤儿数据。
+    """
+
+    __tablename__ = "task_category"
+    __table_args__ = (
+        UniqueConstraint("task_type", "code", name="uk_task_category_type_code"),
+        Index("idx_task_category_type_sort", "task_type", "sort"),
     )
-    is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="内置模板")
-    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="排序")
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", comment="启用")
+
+    task_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=TASK_TYPE_OPS, server_default=TASK_TYPE_OPS, comment="一级分类 project 专项 / ops 运维"
+    )
+    code: Mapped[str] = mapped_column(String(32), nullable=False, comment="二级分类编码（内置项固定；自定义 c_<uuid8>）")
+    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="二级分类名称（如“数据接入”）")
+    description: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="", server_default="", comment="一句话说明（≤120 字，新建任务下拉副标题）"
+    )
+    content_template: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", comment="正文模板（Jinja2 {{变量}}，≤60 行 / ≤3000 字，可空）"
+    )
+    variables_json: Mapped[list | None] = mapped_column(
+        JSON, nullable=True, comment="业务变量 [{name,label,type,required,placeholder}]，≤5 个"
+    )
+    is_system: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="内置分类：可改模板/说明，不可删除，code 不可改"
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1", comment="停用后不在新建任务下拉出现，存量任务照常显示"
+    )
+    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="同 task_type 内排序")
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<TaskCategory {self.id} {self.task_type}/{self.code} {self.name}>"
 
 
 class TaskProblemReview(PkMixin, TimestampMixin, Base):

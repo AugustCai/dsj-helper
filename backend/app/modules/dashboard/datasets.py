@@ -678,18 +678,37 @@ def _ds_status_grid(db: Session, user: CurrentUser, config: dict, start: date, e
 
 
 def _ds_dist_task(db: Session, user: CurrentUser, config: dict, start: date, end: date) -> dict[str, Any]:
+    """任务分布（按状态 / 优先级 / **任务分类**）。
+
+    docs/22 §7.2：「分类」维度原来按已删除的 `task.category`（旧 4 值）统计，桶永远只有"故障处置"一个；
+    改为 **join `task_category` 按 `name` 分组**（语义从旧 4 值换成新两级分类的二级名称）。
+    空分类不出现（分布图只看有任务的），分类被删/脏数据落到「未分类」桶。
+    """
     if not has_table(db, "task"):
         return empty_result("pie")
     try:
         from app.modules.task.models import Task
+
+        try:
+            from app.modules.task.models import TaskCategory
+        except ImportError:  # pragma: no cover - 老库未迁移
+            TaskCategory = None  # noqa: N806
         from app.modules.task.service import scope_clause
 
         dimension = config.get("dimension") or "status"
-        column = {"status": Task.status, "priority": Task.priority, "category": Task.category}.get(dimension, Task.status)
-        stmt = select(column, func.count()).group_by(column)
         clause = scope_clause(db, user)
-        if clause is not None:
-            stmt = stmt.where(clause)
+        if dimension == "category" and TaskCategory is not None:
+            stmt = select(TaskCategory.name, func.count()).select_from(Task).outerjoin(
+                TaskCategory, TaskCategory.id == Task.category_id
+            )
+            if clause is not None:
+                stmt = stmt.where(clause)
+            stmt = stmt.group_by(TaskCategory.name)
+        else:
+            column = {"status": Task.status, "priority": Task.priority}.get(dimension, Task.status)
+            stmt = select(column, func.count()).group_by(column)
+            if clause is not None:
+                stmt = stmt.where(clause)
         rows = db.execute(stmt).all()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dist.task failed: %s", exc)
@@ -706,8 +725,56 @@ def _ds_dist_task(db: Session, user: CurrentUser, config: dict, start: date, end
         "resolved": "待确认",
         "closed": "已关闭",
     }
-    data = [{"name": label_map.get(r[0], r[0]), "value": int(r[1])} for r in rows]
+    data = [{"name": label_map.get(r[0], r[0]) or "未分类", "value": int(r[1])} for r in rows]
     return {"type": "pie", "data": data, "meta": _meta(unit="个")}
+
+
+def _ds_dist_task_category(db: Session, user: CurrentUser, config: dict, start: date, end: date) -> dict[str, Any]:
+    """任务分类分布（docs/22 §4.5.2「三个落点」之三：看板 `task.category_stats` 组件）。
+
+    **按任务分类的堆叠条形图**：每个分类两根柱——「未闭环」+「已关闭」。
+    与 `GET /task-categories/stats` 同口径（§4.5.1）：未闭环 = `status != closed`
+    （`resolved` 待确认也算未闭环）；数据范围走 `scope_clause`。
+
+    `config.top_n`（默认 12 = 内置分类条数）控制显示多少个分类，按任务总数降序取 Top N；
+    返回的 `x_axis` 顺序与 `series[].data` 一一对应（前端 ECharts 直接消费）。
+    """
+    if not has_table(db, "task"):
+        return empty_result("bar")
+    try:
+        from sqlalchemy import case
+
+        from app.modules.task.models import Task, TaskCategory
+        from app.modules.task.service import scope_clause
+
+        top_n = max(int(config.get("top_n") or 12), 1)
+        active_expr = func.sum(case((Task.status != "closed", 1), else_=0))
+        closed_expr = func.sum(case((Task.status == "closed", 1), else_=0))
+        total_expr = func.count(Task.id)
+        stmt = (
+            select(TaskCategory.name, total_expr.label("total"), active_expr.label("active"), closed_expr.label("closed"))
+            .select_from(Task)
+            .join(TaskCategory, TaskCategory.id == Task.category_id)
+            .group_by(TaskCategory.id, TaskCategory.name)
+        )
+        clause = scope_clause(db, user)
+        if clause is not None:
+            stmt = stmt.where(clause)
+        rows = db.execute(stmt).all()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dist.task_category failed: %s", exc)
+        return empty_result("bar")
+    ranked = sorted(rows, key=lambda r: (-int(r[1] or 0), r[0] or ""))[:top_n]
+    categories = [r[0] or "未分类" for r in ranked]
+    return {
+        "type": "bar",
+        "categories": categories,
+        "series": [
+            {"name": "未闭环", "data": [int(r[2] or 0) for r in ranked]},
+            {"name": "已关闭", "data": [int(r[3] or 0) for r in ranked]},
+        ],
+        "meta": _meta(unit="个", note="未闭环含待确认；数据范围按当前用户"),
+    }
 
 
 def _ds_rank_tasks(db: Session, user: CurrentUser, config: dict, start: date, end: date) -> dict[str, Any]:
@@ -839,6 +906,7 @@ DATASETS: dict[str, Callable[..., dict[str, Any]]] = {
     "trend.alert_close": _ds_trend_alert_close,
     "heat.calendar": _ds_heat_calendar,
     "dist.task": _ds_dist_task,
+    "dist.task_category": _ds_dist_task_category,
     "rank.tasks": _ds_rank_tasks,
     "status.grid": _ds_status_grid,
     "list.alert": _ds_list_alert,

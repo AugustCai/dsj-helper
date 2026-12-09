@@ -39,6 +39,9 @@ def api(mysql_db):
         r = client.post("/api/v1/auth/login", json={"username": "sweep_admin", "password": "Sweep@12345"})
         assert r.status_code == 200, r.text
         client.headers.update({"Authorization": f"Bearer {r.json()['access_token']}"})
+        # docs/22：任务分类必填 —— 取「专项任务 / 其他工作」给专项任务用（seed_all 已写入 12 条内置分类）
+        cats = client.get("/api/v1/task-categories", params={"task_type": "project"}).json()["items"]
+        client.headers["X-Test-Project-Category"] = str(cats[0]["id"])
         yield client
     app.dependency_overrides.clear()
 
@@ -77,7 +80,8 @@ class TestApiSweep:
             ("GET", "/api/v1/notifications", 200),
             ("GET", "/api/v1/notifications/unread-count", 200),
             ("GET", "/api/v1/tasks", 200),
-            ("GET", "/api/v1/task-templates", 200),
+            ("GET", "/api/v1/task-categories", 200),
+            ("GET", "/api/v1/task-categories/stats", 200),
             ("GET", "/api/v1/boards", 200),
             ("GET", "/api/v1/boards/widget-types", 200),
             ("GET", "/api/v1/boards/templates", 200),
@@ -207,7 +211,7 @@ class TestApiSweep:
         assert api.get(f"/api/v1/projects/{pid}").json()["status"] == "active"
 
     def test_05_task_full_lifecycle(self, api):
-        r = api.post("/api/v1/tasks", json={"title": f"SWEEP任务{uuid.uuid4().hex[:4]}", "priority": "P2", "task_type": "project"})
+        r = api.post("/api/v1/tasks", json={"title": f"SWEEP任务{uuid.uuid4().hex[:4]}", "priority": "P2", "task_type": "project", "category_id": int(api.headers["X-Test-Project-Category"])})
         assert r.status_code == 201, r.text
         task = r.json()
         tid = task["id"]
@@ -351,7 +355,7 @@ class TestApiSweep:
         # 评论删除（回归：前端「评论」页签删除按钮调 DELETE /tasks/{id}/comments/{cid} 曾 404）
         r = api.post(
             "/api/v1/tasks",
-            json={"title": f"评论任务{uuid.uuid4().hex[:4]}", "priority": "P3", "task_type": "project"},
+            json={"title": f"评论任务{uuid.uuid4().hex[:4]}", "priority": "P3", "task_type": "project", "category_id": int(api.headers["X-Test-Project-Category"])},
         )
         assert r.status_code in (200, 201), r.text
         ctid = r.json()["id"]

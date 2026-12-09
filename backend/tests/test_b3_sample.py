@@ -46,6 +46,7 @@ class B3Ctx:
         self.Session = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
         self.db: Session = self.Session()
         self.users: dict[str, dict[str, Any]] = {}
+        self.categories: dict[str, int] = {}
         self.app: Any = None
 
     # ------------------------------------------------------------ HTTP
@@ -119,6 +120,31 @@ def _token_for(user_id: int) -> str:
     return create_access_token(str(user_id))
 
 
+# ====================================================================== 任务分类（docs/22）
+def seed_task_categories(db: Session) -> dict[str, int]:
+    """写入 12 条内置任务分类（幂等），返回 `{code: id}`。
+
+    docs/22 起 `task.category_id` 是 **NOT NULL 且建单必填**，所以任何建单用例都必须先有分类。
+    B3 系列夹具不走 `app.db.seed.seed_all()`（那会连带跑菜单/角色种子，污染 SQLite 小库），
+    这里只调 `seed_task_categories()` 把 12 条内置分类灌进去。
+
+    返回 `{code: id}`，用例里用 `ctx.categories["ops_other"]` 取兜底分类 id。
+    """
+    from app.db.seed_templates import seed_task_categories as _seed
+    from app.modules.task.models import TaskCategory
+
+    _seed(db)
+    db.flush()
+    rows = db.execute(select(TaskCategory)).scalars().all()
+    return {r.code: int(r.id) for r in rows}
+
+
+def category_id_of(ctx: Any, code: str = "ops_other") -> int:
+    """取某个内置分类的 id（夹具已种好），供建单请求体直接用。"""
+    assert code in ctx.categories, f"未找到任务分类 {code}，可用：{sorted(ctx.categories)}"
+    return int(ctx.categories[code])
+
+
 # backend-3 测试所需的最小权限集合（task / board / report / ai / file）
 # 权限重构后新增了**页面码**（进入页面的门槛）与细化的**操作码**；
 # 这里把 B3 测试用到的页面/操作码一并授予，保持原有行为不变。
@@ -186,6 +212,8 @@ def b3():
     _assign_role(db, bob_id, operator_role)
     admin_role = _make_role_with_perms(db, code="b3_admin_role", data_scope="ALL", perm_codes=B3_PERMS)
     _assign_role(db, admin_id, admin_role)
+    # 任务分类（docs/22）：建单必填 category_id，夹具统一先种 12 条内置分类
+    ctx.categories = seed_task_categories(db)
     db.commit()
 
     ctx.users = {
@@ -207,4 +235,4 @@ def b3():
         engine.dispose()
 
 
-__all__ = ["B3Ctx", "B3_PERMS", "api_ok", "make_sqlite_engine", "b3"]
+__all__ = ["B3Ctx", "B3_PERMS", "api_ok", "make_sqlite_engine", "b3", "category_id_of", "seed_task_categories"]

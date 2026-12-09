@@ -19,6 +19,7 @@ BASE = "/api/v1"
 
 # ====================================================================== 工具
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {
         "task_type": "ops",
         "title": "交易表数据未更新",
@@ -27,6 +28,10 @@ def _create(ctx, who="alice", **payload):
         "reporter_org": "交易组",
         "description": "昨日数据未更新",
     }
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
@@ -232,7 +237,8 @@ def test_assignee_cannot_confirm_own_submission(b3):
         is_admin=False, roles=[], permissions={"task:create"}, data_scope="SELF",
     )
     task = task_service.create_task(
-        db, alice, title="派发场景", task_type="ops", reporter_name="张伟", description="问题", assignee_id=bob.id
+        db, alice, title="派发场景", task_type="ops", reporter_name="张伟", description="问题", assignee_id=bob.id,
+        category_id=b3.categories["ops_other"],  # docs/22：建单必填任务分类
     )
     db.flush()
     tid = task.id
@@ -311,7 +317,11 @@ def test_reject_records_rejected_from(b3):
 # ====================================================================== 5. 非 ops 任务
 def test_project_task_rejected_by_flow_endpoints(b3):
     proj = api_ok(
-        b3.client().post(f"{BASE}/tasks", json={"title": "专项任务", "task_type": "project", "status": "open"}, headers=b3.headers("alice")),
+        b3.client().post(
+            f"{BASE}/tasks",
+            json={"title": "专项任务", "task_type": "project", "status": "open", "category_id": b3.categories["project_other"]},
+            headers=b3.headers("alice"),
+        ),
         201,
     )
     resp = _post(b3, proj["id"], "receive")

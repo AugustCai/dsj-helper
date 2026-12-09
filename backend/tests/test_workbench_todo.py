@@ -1,4 +1,4 @@
-"""工作台「我的待办任务」必须能看到运维任务（docs/19 v1.3 回归）。
+﻿"""工作台「我的待办任务」必须能看到运维任务（docs/19 v1.3 回归）。
 
 **踩坑**：工作台前端请求 `/tasks?mine=true&status=open,in_progress,pending`，
 这三个是**专项任务旧 6 态**；运维任务是 7 态（`pending_receive/received/assigned/processing`），
@@ -28,7 +28,12 @@ def test_active_statuses_cover_all_ops_states():
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {"task_type": "ops", "title": "工作台待办验证", "reporter_name": "张伟", "description": "问题"}
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 

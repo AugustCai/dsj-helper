@@ -94,6 +94,7 @@ def _task(db, *, task_no: str, owner_id: int, project_id: int | None = None, pha
         status=status,
         priority="P2",
         task_type=TASK_TYPE_OPS,
+        category_id=kw.pop("category_id", None) or _task_category_id(db, TASK_TYPE_OPS),
         owner_id=owner_id,
         created_by=owner_id,
         received_by=kw.pop("received_by", owner_id),
@@ -133,6 +134,30 @@ def _err_code(fn, *args, **kwargs) -> AppError:
 
 def _admin(db):
     return _current(db, _make_user(db, f"adm_{phase_service.__name__.split('.')[-1]}_{db.bind is not None}_phase", "admin", is_admin=True))
+
+
+def _task_category_id(db, task_type: str = "ops") -> int:
+    """取某一级的兜底任务分类 id（docs/22 起 `task.category_id` NOT NULL，直接造 `Task` 必须给）。
+
+    优先用种子已写入的内置分类；小库没种分类时**就地建一条**，保证造数不因缺分类失败。
+    """
+    from app.modules.task.categories import get_default_category
+    from app.modules.task.models import TaskCategory
+
+    row = get_default_category(db, task_type)
+    if row is not None:
+        return int(row.id)
+    row = TaskCategory(
+        task_type=task_type,
+        code="project_other" if task_type == "project" else "ops_other",
+        name="其他工作",
+        is_system=True,
+        enabled=True,
+        sort=8,
+    )
+    db.add(row)
+    db.flush()
+    return int(row.id)
 
 
 # ====================================================================== 1. 期号自增

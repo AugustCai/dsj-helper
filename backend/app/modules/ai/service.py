@@ -262,27 +262,58 @@ async def generate_task_draft(
     db: Session,
     task: Any,
     *,
-    template_code: str | None = None,
+    category: Any | None = None,
     template_content: str | None = None,
     user_id: int | None = None,
     extra_variables: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """生成任务初稿。返回 `{content_md, title, priority, summary, suggested_steps, degraded, model}`。"""
-    from app.modules.task.templates import fill_missing_sections, get_template, render_builtin
+    """生成任务初稿。返回 `{content_md, title, priority, summary, suggested_steps, degraded, model}`。
 
-    code = template_code or getattr(task, "template_code", None) or "inspect_handling"
+    docs/22 §4.8：不再依赖 `task/templates.py`（已删除），模板正文来自**任务分类**：
+
+    - `category`：`TaskCategory` 行（或任何带 `content_template` / `variables_json` 的对象）；
+      不传则按 `task.category_id` 现查一次；
+    - `template_content`：显式覆盖正文模板（"按指定模板重排"用）。
+    """
+    from app.modules.task.categories import render_for_task
+
+    if category is None:
+        try:
+            from app.modules.task.categories import get_category
+
+            category = get_category(db, getattr(task, "category_id", None))
+        except Exception:  # noqa: BLE001 - 分类表缺失/未迁移时按"无模板"处理
+            category = None
     facts = build_facts(db, task)
     variables = build_variables(task, facts, extra_variables)
-    tpl = get_template(code)
-    content_tpl = template_content or tpl["content_md"]
+    if template_content is not None:
+        content_tpl = template_content
+    else:
+        content_tpl = getattr(category, "content_template", "") or ""
 
-    fallback_md = render_builtin(code, variables)
+    # 兜底正文：分类模板渲染（系统变量 + 事实变量）；分类没有模板时用通用骨架，保证非空
+    if content_tpl.strip():
+        fallback_md = render_for_task(
+            category,
+            title=getattr(task, "title", "") or "",
+            reporter_name=getattr(task, "reporter_name", "") or "",
+            due_at=getattr(task, "due_at", None),
+            values=variables,
+        )["content"]
+    else:
+        fallback_md = ai_provider.render_template_fallback(
+            "", variables, task_type=getattr(task, "task_type", None), content_md=None
+        )
     if template_content:
-        fallback_md = ai_provider.render_template_fallback(code, variables, content_md=template_content)
+        fallback_md = ai_provider.render_template_fallback(template_content, variables)
 
     prompt = {
         "facts": facts,
-        "template_code": code,
+        "category": {
+            "code": getattr(category, "code", None),
+            "name": getattr(category, "name", None),
+            "task_type": getattr(category, "task_type", None),
+        },
         "variables": variables,
         "template_markdown": content_tpl,
         "output_schema": {
@@ -319,8 +350,6 @@ async def generate_task_draft(
     if not content_md:
         content_md = fallback_md
         degraded = True
-    else:
-        content_md = fill_missing_sections(content_md, code, variables)
 
     suggested = data.get("suggested_steps") or []
     if not isinstance(suggested, list):
@@ -469,6 +498,8 @@ SCENE_LABELS: dict[str, str] = {
     BIZ_TASK_SUMMARY: "任务摘要",
     "task_subtask_split": "步骤拆解",
     "task_problem_review": "问题描述评审",
+    "task_category_draft": "任务分类模板生成",
+    "task_brief_draft": "问题描述起稿",
     "image_recognize": "图片识别",
     "image_task_generate": "图片建任务",
     BIZ_REPORT: "报告叙述",
@@ -804,6 +835,8 @@ __all__ = [
     "polish_content",
     "summarize_task",
     "write_report_narrative",
+    "generate_category_draft",
+    "generate_task_from_brief",
     "test_config",
     "list_ai_logs",
     "serialize_log",
@@ -881,3 +914,255 @@ async def generate_task_from_image(
         "ai_status": result.status,
         "error": result.error,
     }
+
+
+# ====================================================================== 任务分类 AI 草稿（docs/22 §4.7）
+SYSTEM_PROMPT_CATEGORY_DRAFT = """你是资深的运维流程设计者，负责为「任务分类」生成一份**尽量简短的正文模板**。
+
+约束（硬性，违反会被后端规整或拒绝）：
+1. 模板用 Jinja2 的 `{{ 变量名 }}` 占位；**禁止** `{% ... %}` 控制语句、禁止过滤器/循环/条件；
+2. 系统变量已由系统自动带入，**不要声明也不要让用户填**：`{{title}}`（任务标题）、`{{today}}`（今天）、
+   `{{reporter}}`（提出人）、`{{due_date}}`（截止日期）；
+3. 业务变量**最多 5 个**、建议 0~3 个，变量名只能是小写字母开头的英文/数字/下划线（如 issue、expect_date）；
+   变量类型只有 text / date / textarea 三种；
+4. 正文**最多 60 行 / 3000 字**，建议 4~15 行；语种中文；
+5. 兜底分类（"其他工作"）不要硬套模板——如果用户描述里没有可结构化的信息，就只输出 2~4 行待填空位。
+
+输出**只输出 JSON**（不要代码围栏），格式：
+{"name_suggestion": "分类名称", "description": "一句话说明 ≤60 字",
+ "content_template": "正文模板", "variables": [{"name":"issue","label":"问题现象","type":"textarea","required":true}]}"""
+
+SYSTEM_PROMPT_TASK_BRIEF = """你是资深大数据运维工程师。用户会用一句话描述一件要做的事，请据此起一份任务草稿。
+
+要求：
+1. 只陈述用户给出的信息与合理补充的「待填写项」，**不要编造**具体数据、时间、人名；
+2. 标题 ≤ 40 字，动词开头，能一眼看出做什么；
+3. 正文遵循给定分类模板的结构（系统变量已代入）；分类没有模板时用「问题现象/影响范围/处理方式/验证结果」四段；
+4. 输出**只输出 JSON**（不要代码围栏）：{"title": "...", "content": "正文"}"""
+
+
+def _category_brief_prompt(
+    *,
+    brief: str,
+    task_type: str,
+    category_name: str | None,
+    current_template: str | None,
+    type_label: str,
+) -> list[dict[str, Any]]:
+    """组装分类模板生成的提示词（AI 与降级共用同一份事实）。"""
+    payload = {
+        "brief": (brief or "").strip(),
+        "task_type": task_type,
+        "task_type_label": type_label,
+        "category_name": (category_name or "").strip() or None,
+        "current_template": (current_template or "").strip() or None,
+    }
+    intro = "请为下面这个「任务分类」生成正文模板与变量定义（JSON）：\n" + json.dumps(payload, ensure_ascii=False)
+    if payload["current_template"]:
+        intro += "\n\n用户给了现有模板：请在其基础上**润色/精简**（保留原有章节与想要的字段），不要推倒重来。"
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT_CATEGORY_DRAFT},
+        {"role": "user", "content": intro},
+    ]
+
+
+def _rule_category_draft(*, brief: str, task_type: str, category_name: str | None) -> dict[str, Any]:
+    """AI 不可用时的规则骨架（degraded=True）：按一级取内置骨架，变量从描述里抽 0~3 个。
+
+    **绝不报错阻塞**：分类维护页点一次"AI 生成"就要有东西落进编辑器，用户再手工改。
+    """
+    from app.modules.task.categories import TYPE_LABELS, TYPE_PROJECT
+
+    text = (brief or "").strip()
+    if task_type == TYPE_PROJECT:
+        template = (
+            "# {{title}}\n\n"
+            "#### 背景\n- 提出人：{{reporter}}　提出日期：{{today}}\n\n"
+            "#### 现状\n- \n\n"
+            "#### 计划\n- [ ] \n\n"
+            "#### 结论\n（完成后填写）\n"
+        )
+    else:
+        template = "问题现象：\n影响范围：\n处理方式：\n验证结果：\n"
+    if text:
+        template += f"\n备注：{text[:200]}\n"
+    return {
+        "name_suggestion": (category_name or "").strip() or (text[:16] or TYPE_LABELS.get(task_type, "任务分类")),
+        "description": text[:120] if text else f"AI 不可用，已按「{TYPE_LABELS.get(task_type, task_type)}」内置骨架生成",
+        "content_template": template,
+        "variables": [],
+        "degraded": True,
+        "warnings": ["AI 不可用，已用内置骨架生成，请手工调整"],
+        "model": None,
+    }
+
+
+async def generate_category_draft(
+    db: Session,
+    *,
+    brief: str,
+    task_type: str = "ops",
+    category_name: str | None = None,
+    current_template: str | None = None,
+    user_id: int | None = None,
+) -> dict[str, Any]:
+    """分类正文模板 AI 草稿（`POST /task-categories/ai-draft`，docs/22 §4.7）。
+
+    返回 `{name_suggestion, description, content_template, variables, degraded, warnings, model}`。
+
+    - `biz_type="task_category_draft"`：自动进 AI 调用日志与场景字典（「任务分类模板生成」）；
+    - **温度沿用配置值**（`temperature=None`，AGENTS.md §5.7 禁止写死）；
+    - 输出要求 JSON，`parse_json_content` 解析；解析失败 → 降级（`degraded=True`）；
+    - AI 不可用 / `AI_ENABLED=false` / 熔断 → 规则骨架（按一级的通用正文），**绝不报错阻塞**；
+    - 结果**不自动保存**：前端填进编辑器、用户确认后点保存（与 AI 拆解步骤同样的"可改后确认"）。
+    """
+    from app.modules.task.categories import TYPE_LABELS
+
+    tt = (task_type or "ops").strip() or "ops"
+    fallback = _rule_category_draft(brief=brief, task_type=tt, category_name=category_name)
+    messages = _category_brief_prompt(
+        brief=brief,
+        task_type=tt,
+        category_name=category_name,
+        current_template=current_template,
+        type_label=TYPE_LABELS.get(tt, tt),
+    )
+    result = await ai_provider.call_ai(
+        db,
+        biz_type="task_category_draft",
+        biz_id=None,
+        user_id=user_id,
+        messages=messages,
+        json_schema={"type": "object"},
+        # 温度不写死：跟随「AI 配置」页保存的值
+        temperature=None,
+        profile="task_generate",
+        fallback=lambda: json.dumps(
+            {
+                "name_suggestion": fallback["name_suggestion"],
+                "description": fallback["description"],
+                "content_template": fallback["content_template"],
+                "variables": fallback["variables"],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    data = ai_provider.parse_json_content(result.content) or {}
+    content = str(data.get("content_template") or "").strip()
+    degraded = result.degraded
+    warnings: list[str] = []
+    if not content:
+        content = fallback["content_template"]
+        degraded = True
+        warnings.append("AI 未返回可用的正文模板，已用内置骨架")
+    variables = data.get("variables")
+    if not isinstance(variables, list):
+        variables = fallback["variables"] if degraded else []
+    if degraded:
+        warnings.append("AI 不可用，已用内置骨架生成，请手工调整")
+    return {
+        "name_suggestion": str(data.get("name_suggestion") or fallback["name_suggestion"] or "")[:32],
+        "description": str(data.get("description") or fallback["description"] or "")[:120],
+        "content_template": content,
+        "variables": [v for v in variables if isinstance(v, dict)],
+        "degraded": degraded,
+        "warnings": warnings,
+        "model": result.model,
+        "ai_status": result.status,
+        "error": result.error,
+    }
+
+
+async def generate_task_from_brief(
+    db: Session,
+    *,
+    brief: str,
+    category_id: int | None = None,
+    task_type: str | None = None,
+    user_id: int | None = None,
+) -> dict[str, Any]:
+    """建单弹窗「AI 起稿」（`POST /tasks/ai-draft`，docs/22 §4.7）：一句话 → `{title, content}`，**不落库**。
+
+    - 有 `category_id` 时按该分类的正文模板渲染初稿（系统变量已填、业务变量留空）并写进提示词；
+    - AI 不可用 / 解析失败 → 规则降级（`degraded=True`）：标题取一句话的前半段，正文 = 分类模板或通用骨架；
+    - **绝不报错阻塞**：建单弹窗不能因为 AI 没配就打不开。
+    """
+    from app.modules.task.categories import (
+        TYPE_PROJECT,
+        get_category,
+        normalize_variables,
+        render_for_task,
+    )
+
+    text = (brief or "").strip()
+    category = get_category(db, category_id) if category_id else None
+    tt = (task_type or getattr(category, "task_type", None) or "ops").strip() or "ops"
+    title = _title_from_brief(text)
+    rendered = render_for_task(category, title=title)["content"] if category is not None else ""
+    if not rendered.strip():
+        rendered = (
+            (f"# {title}\n\n{text}" if tt == TYPE_PROJECT else f"问题描述：{text}")
+            if text
+            else ""
+        )
+    fallback = json.dumps({"title": title, "content": rendered}, ensure_ascii=False)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT_TASK_BRIEF},
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "brief": text,
+                    "task_type": tt,
+                    "category": {
+                        "name": getattr(category, "name", None),
+                        "description": getattr(category, "description", None),
+                        "content_template": getattr(category, "content_template", None),
+                        "variables": normalize_variables(getattr(category, "variables_json", None) or []),
+                    },
+                    "rendered_template": rendered,
+                    "output_schema": {"title": "string", "content": "正文"},
+                },
+                ensure_ascii=False,
+                default=str,
+            ),
+        },
+    ]
+    result = await ai_provider.call_ai(
+        db,
+        biz_type="task_brief_draft",
+        biz_id=None,
+        user_id=user_id,
+        messages=messages,
+        json_schema={"type": "object"},
+        temperature=None,
+        profile="task_generate",
+        fallback=lambda: fallback,
+    )
+    data = ai_provider.parse_json_content(result.content) or {}
+    content = str(data.get("content") or data.get("content_md") or "").strip()
+    degraded = result.degraded
+    if not content:
+        content = rendered
+        degraded = True
+    return {
+        "title": str(data.get("title") or title)[:255],
+        "content": content,
+        "degraded": degraded,
+        "warnings": [] if not degraded else ["AI 不可用，已用模板骨架生成，请手工补充"],
+        "model": result.model,
+        "ai_status": result.status,
+        "error": result.error,
+    }
+
+
+def _title_from_brief(brief: str) -> str:
+    """规则降级时的标题：取一句话的前 40 字，去掉"请帮我/麻烦"之类客套。"""
+    title = (brief or "").strip()
+    for prefix in ("请帮我", "帮我", "麻烦", "需要", "能否"):
+        if title.startswith(prefix):
+            title = title[len(prefix):].lstrip("，,：: ")
+            break
+    title = title.splitlines()[0] if title else ""
+    return (title[:40] or "新任务").strip()
+

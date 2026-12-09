@@ -1,4 +1,4 @@
-"""任务通知必须真正写入 `notify_log`（docs/18 §6.2 / R7 存量缺陷回归）。
+﻿"""任务通知必须真正写入 `notify_log`（docs/18 §6.2 / R7 存量缺陷回归）。
 
 历史缺陷：`task/service.py` 的 `_notify()` 曾 `from app.modules.notify.service import notify_inapp`，
 而实际导出名是 `send_inapp`；`ImportError` 被 `except ImportError: return` 静默吞掉，
@@ -17,7 +17,12 @@ BASE = "/api/v1"
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {"task_type": "ops", "title": "通知测试任务", "reporter_name": "张伟", "description": "问题"}
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 

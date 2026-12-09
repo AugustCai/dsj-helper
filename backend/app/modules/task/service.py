@@ -24,7 +24,7 @@ from app.core.logging import get_logger
 from app.core.pagination import PageParams, apply_sort, make_page
 from app.core.timeutil import as_iso, now_utc
 from app.core.permissions import SCOPE_ALL, SCOPE_TEAM, CurrentUser, team_user_ids
-from app.modules.task import templates as tpl
+from app.modules.task import categories as cat
 from app.modules.task.models import (
     ACT_AI_GENERATE,
     ACT_COMMENT,
@@ -55,7 +55,6 @@ from app.modules.task.models import (
     FLOW_ACTIONS,
     LEGACY_TASK_STATUSES,
     OPS_STATUSES,
-    TASK_CATEGORIES,
     TASK_STATUS_ASSIGNED,
     TASK_STATUS_CLOSED,
     TASK_STATUS_DRAFT,
@@ -73,13 +72,13 @@ from app.modules.task.models import (
     Task,
     TaskActivity,
     TaskAlert,
+    TaskCategory,
     TaskComment,
     TaskEditLock,
     TaskEditLog,
     TaskMember,
     TaskProgress,
     TaskShare,
-    TaskTemplate,
     TaskVersion,
 )
 
@@ -316,6 +315,48 @@ def get_task_or_404(db: Session, task_id: int, user: CurrentUser, *, require_vie
 
 
 # ====================================================================== 序列化
+def _category_map(db: Session, category_ids: Iterable[int | None]) -> dict[int, dict[str, Any]]:
+    """**一次**批量取任务分类信息（docs/22 §4.4 / §4.5.3「禁止 N+1」）。
+
+    列表页一屏 20 条任务如果逐行 `db.get(TaskCategory, ...)` 就是 20 条 SQL；
+    这里一次 `SELECT ... WHERE id IN (...)` 取回，`serialize_brief` 只查字典。
+
+    返回 `{category_id: {category_id, category_code, category_name, category_type, category_path, category_enabled}}`。
+
+    **停用分类照常返回**（`category_enabled=false`）：存量任务必须能显示自己的分类，
+    前端据 `enabled` 只做灰显、不隐藏（§4.5.3）。
+    找不到的分类（历史脏数据 / 分类被物理删掉）**不抛错**，返回空字典由调用方给 None。
+    """
+    ids = {int(i) for i in category_ids if i}
+    if not ids:
+        return {}
+    try:
+        rows = db.execute(
+            select(
+                TaskCategory.id,
+                TaskCategory.code,
+                TaskCategory.name,
+                TaskCategory.task_type,
+                TaskCategory.enabled,
+            ).where(TaskCategory.id.in_(list(ids)))
+        ).all()
+    except Exception as exc:  # noqa: BLE001 - 分类表缺失（老库未迁移）不应让列表 500
+        logger.warning("批量读取任务分类失败：%s", exc)
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for cid, code, name, task_type, enabled in rows:
+        item = {"id": int(cid), "code": code or "", "name": name or "", "task_type": task_type or TASK_TYPE_OPS}
+        out[int(cid)] = {
+            "category_id": int(cid),
+            "category_code": code or "",
+            "category_name": name or "",
+            "category_type": task_type or TASK_TYPE_OPS,
+            "category_path": cat.category_path(item),
+            "category_enabled": bool(enabled),
+        }
+    return out
+
+
 def serialize_brief(
     db: Session,
     row: Task,
@@ -324,6 +365,7 @@ def serialize_brief(
     members: dict[int, list[dict]] | None = None,
     progress_stats: dict[int, dict[str, Any]] | None = None,
     last_progress: dict[int, dict[str, Any]] | None = None,
+    category_map: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     # 注意要把 **接收人 / 处理人** 也算进名字映射：详情页「责任人」「实施人」靠它显示，
     # 漏了会出现"派发后实施人显示为空"（只解析 owner_id/created_by 是不够的）
@@ -339,13 +381,25 @@ def serialize_brief(
         member_list = members.get(row.id, [])
     else:
         member_list = _member_list(db, [row.id]).get(row.id, [])
+    # 任务分类（docs/22 §4.4）：列表页由 `list_tasks` 一次批量查好传进来；
+    # 单独序列化（详情/分享/单条）时这里补一次，保证任何入口都返回同样的 5 个字段。
+    if category_map is None:
+        category_map = _category_map(db, [getattr(row, "category_id", None)])
+    category_info = category_map.get(int(getattr(row, "category_id", 0) or 0)) or {}
     return {
         "id": row.id,
         "task_no": row.task_no,
         "title": row.title,
         "status": row.status,
         "priority": row.priority,
-        "category": row.category,
+        # 旧 `category`（incident/inspect/optimize/special 4 值）已在迁移 0013 删除，
+        # 统一换成 5 个 `category_*` 字段；`template_code` 降级为审计快照（§3.3）
+        "category_id": category_info.get("category_id", getattr(row, "category_id", None)),
+        "category_code": category_info.get("category_code"),
+        "category_name": category_info.get("category_name"),
+        "category_type": category_info.get("category_type"),
+        "category_path": category_info.get("category_path"),
+        "category_enabled": category_info.get("category_enabled"),
         "template_code": row.template_code,
         "resource_id": row.resource_id,
         "project_id": row.project_id,
@@ -457,6 +511,9 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
             "subtasks": _subtask_summary(db, row),
             # AI 评审问题描述（docs/19 §3.7.1）：是否可评审由后端判定，前端不自行猜
             "review": _problem_review(db, row, user),
+            # 变更分类的可用性（docs/22 §4.6 / §5.4）：**判定全在后端**，前端只按它显隐按钮，
+            # 不自行推断「单向规则」——否则前后端各写一份口径必然漂移。
+            "can_change_category": _can_change_category(db, row, user),
         }
     )
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
@@ -477,6 +534,54 @@ def _problem_review(db: Session, row: Task, user: CurrentUser | None) -> dict[st
     except Exception as exc:  # noqa: BLE001
         logger.debug("problem review brief failed: %s", exc)
         return {"status": "none", "can_review": False, "can_review_reason": "评审状态读取失败", "session": None, "max_turns": 6}
+
+
+def _can_change_category(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:
+    """详情页「变更分类」按钮的可用性（**后端算，前端只渲染**）。
+
+    返回 `{allowed, reason}`：
+
+    | 场景 | allowed | reason |
+    |---|---|---|
+    | 已关闭 | false | 已关闭的任务不能变更分类 |
+    | 无编辑权限 | false | 仅任务成员可变更分类 |
+    | `project` 且挂在专项下 / 已进过 7 态 | false | 专项任务不能改回运维任务 |
+    | 其余 | true | "" |
+
+    权限口径与 `_assert_can_edit` 一致（创建人/接收人/负责人/协作者/管理员），
+    这里**不抛错**、只返回判定；真正执行时 `change_task_category()` 会再校验一遍。
+    """
+    if str(getattr(row, "status", "")) == TASK_STATUS_CLOSED:
+        return {"allowed": False, "reason": "已关闭的任务不能变更分类"}
+    if user is not None:
+        try:
+            _assert_can_edit(db, row, user)
+        except AppError:
+            return {"allowed": False, "reason": "只有任务成员（创建人/接收人/负责人/协作者）可以变更分类"}
+    task_type = getattr(row, "task_type", None) or TASK_TYPE_OPS
+    if task_type == TASK_TYPE_PROJECT:
+        if getattr(row, "project_id", None):
+            return {"allowed": False, "reason": "该任务挂在专项下（专项里的任务必须是运维任务），请先在专项里移出"}
+        try:
+            if _has_flow_progress(db, row.id):
+                return {"allowed": False, "reason": "该任务已产生运维处理记录，不能改回运维任务"}
+        except Exception:  # noqa: BLE001 - 处理记录表缺失时不阻断
+            pass
+    return {"allowed": True, "reason": ""}
+
+
+def _has_flow_progress(db: Session, task_id: int) -> bool:
+    """任务是否产生过 7 态处理记录（§4.6.2 例外判定，与 `category_service` 同口径）。"""
+    from app.modules.task.category_service import SEVEN_STATE_ACTIONS
+
+    return (
+        db.execute(
+            select(TaskProgress.id)
+            .where(TaskProgress.task_id == int(task_id), TaskProgress.action.in_(SEVEN_STATE_ACTIONS))
+            .limit(1)
+        ).scalar()
+        is not None
+    )
 
 
 def _task_alerts(db: Session, task_id: int) -> list[dict[str, Any]]:
@@ -1110,7 +1215,8 @@ def list_tasks(
     project_id: int | None = None,
     resource_id: int | None = None,
     keyword: str | None = None,
-    category: str | None = None,
+    category_id: int | None = None,
+    category_type: str | None = None,
     task_type: str | None = None,
     reporter_org: str | None = None,
     reporter_name: str | None = None,
@@ -1156,8 +1262,17 @@ def list_tasks(
         stmt = stmt.where(Task.project_id == project_id)
     if resource_id:
         stmt = stmt.where(Task.resource_id == resource_id)
-    if category:
-        stmt = stmt.where(Task.category == category)
+    # 任务分类筛选（docs/22 §4.4）：`category_id` 精确筛二级分类；`category_type` 按**分类的一级**
+    # 过滤（join task_category 查 `task_category.task_type`，不是 task.task_type —— 后者是任务自己的
+    # 一级，两者跨一级变更期间可能短暂不一致，分类筛选项必须以分类为准）
+    if category_id:
+        stmt = stmt.where(Task.category_id == int(category_id))
+    if category_type and category_type.strip() not in ("", "all"):
+        ct = category_type.strip()
+        if ct not in TASK_TYPES:
+            raise validation_error(f"category_type 只能是 ops / project（或 all），当前是 {ct}")
+        matched = select(TaskCategory.id).where(TaskCategory.task_type == ct)
+        stmt = stmt.where(Task.category_id.in_(matched))
     if keyword:
         like = f"%{keyword.strip()}%"
         stmt = stmt.where(or_(Task.title.like(like), Task.task_no.like(like), Task.content_md.like(like)))
@@ -1180,8 +1295,18 @@ def list_tasks(
     members = _member_list(db, [r.id for r in rows])
     progress_stats = _subtask_stats_map(db, [r.id for r in rows])
     last_progress = _last_progress_map(db, [r.id for r in rows])
+    # 分类信息**一次批量查**（docs/22 §4.5.3 禁止 N+1）；传进来后 serialize_brief 不再逐行查
+    category_map = _category_map(db, [r.category_id for r in rows])
     items = [
-        serialize_brief(db, r, name_map=names, members=members, progress_stats=progress_stats, last_progress=last_progress)
+        serialize_brief(
+            db,
+            r,
+            name_map=names,
+            members=members,
+            progress_stats=progress_stats,
+            last_progress=last_progress,
+            category_map=category_map,
+        )
         for r in rows
     ]
     return make_page(items, total, params)
@@ -1193,14 +1318,13 @@ def create_task(
     *,
     title: str,
     priority: str = "P2",
-    template_code: str = tpl.DEFAULT_TEMPLATE_CODE,
+    category_id: int | None = None,
     resource_id: int | None = None,
     project_id: int | None = None,
     phase_id: int | None = None,
     owner_id: int | None = None,
     collaborator_ids: list[int] | None = None,
     due_at: datetime | None = None,
-    category: str = "incident",
     source: str = "manual",
     from_alert_id: int | None = None,
     description: str | None = None,
@@ -1216,23 +1340,53 @@ def create_task(
     receive_by_self: bool = True,
     assignee_id: int | None = None,
     file_ids: list[int] | None = None,
+    # ---------------- docs/22 任务分类
+    category_template_values: dict[str, Any] | None = None,
+    allow_default_category: bool = True,
+    category: TaskCategory | None = None,
 ) -> Task:
-    """建任务（docs/18 §4.2 / §6.5）。
+    """建任务（docs/18 §4.2 / §6.5，分类改造见 docs/22 §4.4）。
 
-    「谁创建谁负责」（D5）：
+    **「谁创建谁负责」（D5）**：
     - `receive_by_self=True`（默认）→ 创建人即接收人，初始 `received`；
       若同时 `assignee_id` 指定：自己 → 直接 `processing`；他人 → 直接 `assigned`；
     - `receive_by_self=False` → `pending_receive`（代录待认领，仅 ops）。
 
     `task_type=project` 仍走旧逻辑（status 默认 open）。
+
+    **任务分类（docs/22 §4.4）**：
+    - `category_id` 校验三项：存在（否则 422 `CATEGORY_NOT_FOUND`）、启用（422 `CATEGORY_DISABLED`）、
+      与 `task_type` 一致（422 `CATEGORY_TYPE_MISMATCH`）；
+    - `allow_default_category=True`（内部调用方：预警转任务 / 图片识别 / 脚本）时空 id 落到兜底分类；
+      前端建单必须传（`TaskCreateIn.category_id` 无默认值 → 缺字段直接 422）；
+    - 写 `row.category_id` 与 `row.template_code = category.code`（后者是审计快照，NOT NULL 列）；
+    - **模板正文的落点**：ops 任务合并进「问题描述」（`description`，即 `content_md` 兼容字段 +
+      首条处理记录）；project 任务作为 `content_md` 初值（Markdown 编辑器打开即是模板）。
     """
     priority = priority if priority in PRIORITIES else "P3"
-    category = category if category in TASK_CATEGORIES else "incident"
     task_type = task_type if task_type in TASK_TYPES else TASK_TYPE_OPS
     # 兼容旧调用方 / 专项任务：显式传了旧 6 态之一时按 project 处理（docs/18 §6.3「对 task_type=project 仍走旧逻辑」）
     if status in LEGACY_TASK_STATUSES:
         task_type = TASK_TYPE_PROJECT
     is_ops = task_type == TASK_TYPE_OPS
+    # 分类解析（§4.4 必填校验第 2 处）：必须在 task_type 定下来之后做，才能查 CATEGORY_TYPE_MISMATCH
+    category_row = category or _resolve_category(db, category_id, task_type, allow_default=allow_default_category)
+    # **project 类型任务不能挂专项**（docs/20 §3.11）：不变量 `project_id IS NOT NULL → task_type == ops`，
+    # 与 docs/22 §4.6 的单向约束是同一个规则的正反两面。
+    # 不做"静默忽略"（用户选了专项、界面成功、库里没写 = 静默不生效，AGENTS.md 明令禁止），
+    # 也不做"照写"（会造出"专项里的 project 任务"，`phase_service.link_project_tasks`、
+    # 期计数与 `link_task` 能力全部踩脏数据，等于把冲突推迟到读取时爆），所以**显式 422**。
+    if not is_ops and project_id:
+        raise validation_error(
+            "专项任务不能归入某个专项（「专项任务」是任务类型，与专项归属是两回事）；"
+            "如需挂到专项，请选择「运维任务」下的分类",
+            {"error": "PROJECT_TASK_TYPE", "task_type": task_type, "project_id": int(project_id)},
+        )
+    if not is_ops and phase_id:
+        raise validation_error(
+            "专项任务不能归入某一期（期属于专项下的运维任务）",
+            {"error": "PROJECT_TASK_TYPE", "task_type": task_type, "phase_id": int(phase_id)},
+        )
     if status is None:
         status = TASK_STATUS_PENDING_RECEIVE if (is_ops and not receive_by_self) else (
             TASK_STATUS_RECEIVED if is_ops else TASK_STATUS_OPEN
@@ -1257,16 +1411,23 @@ def create_task(
             raise validation_error("标题不能为空")
     title = title[:255]
 
-    template = _load_template(db, template_code) or {"code": tpl.DEFAULT_TEMPLATE_CODE, "content_md": None}
-    code = template["code"]
+    # 分类模板渲染（系统变量自动带入、业务变量留空/按入参填）——**永不抛错**
+    rendered = cat.render_for_task(
+        category_row,
+        title=title,
+        reporter_name=(reporter_name or "").strip(),
+        due_at=due_at,
+        values=category_template_values or {},
+    )
+    template_text = (rendered.get("content") or "").strip()
 
     row = Task(
         task_no=next_no(db, Task, Task.task_no, "TSK"),
         title=title,
         status=status,
         priority=priority,
-        category=category,
-        template_code=code,
+        category_id=int(category_row.id),
+        template_code=(category_row.code or "")[:32],
         resource_id=resource_id,
         project_id=project_id,
         task_phase_id=int(phase_id) if phase_id else None,
@@ -1298,6 +1459,8 @@ def create_task(
         _mark_alert_tasked(db, from_alert_id, row.id)
 
     # 运维任务（D13）：不再生成 Markdown 正文，问题描述落到结构化字段 + 首条处理记录
+    # 分类模板正文（docs/22 §4.4）：ops 任务**合并进问题描述**（description 为空则直接用渲染结果，
+    # 否则 description + "\n\n" + 渲染正文，保住用户手写内容在前）；project 任务作为 content_md 初值。
     problem = (description or "").strip()
     if is_ops:
         now = now_utc()
@@ -1313,16 +1476,18 @@ def create_task(
                 row.status = TASK_STATUS_RECEIVED
         else:
             row.status = TASK_STATUS_PENDING_RECEIVE
+        problem = _merge_problem_with_template(problem, template_text)
         if problem:
-            row.content_md = problem  # 兼容只读旧字段：问题描述即纯文本，不渲染 Markdown 模板
+            # 兼容只读旧字段：问题描述即纯文本，不渲染 Markdown 模板（content_md 与处理记录同源）
+            row.content_md = problem
         if assignee_id and int(assignee_id) != int(user.id):
             _insert_members(db, row.id, [int(assignee_id)], role=MEMBER_ROLE_COLLABORATOR)
         # 问题描述附件（建单上传，独立于处理记录，§13.2 / v1.8 附件化：≤10 个，不限图片）
         for fid in _assert_files_attachable(db, file_ids, limit=MAX_TASK_ATTACHMENTS, label="问题描述"):
             _attach_file_to_task(db, fid, row.id, user.id)
     elif not row.content_md:
-        # 专项任务：模板渲染（无 AI），AI 生成在调用方异步补全
-        row.content_md = _render_initial(db, row, template, description)
+        # 专项任务：分类模板渲染（无 AI），AI 生成在调用方异步补全
+        row.content_md = template_text
     db.flush()
 
     if is_ops and problem:
@@ -1502,7 +1667,7 @@ def create_task_from_recognized(
     info: dict[str, Any],
     file_ids: list[int] | None = None,
     priority: str | None = None,
-    template_code: str = "inspect_handling",
+    category_id: int | None = None,
     resource_id: int | None = None,
     project_id: int | None = None,
     collaborator_ids: list[int] | None = None,
@@ -1510,8 +1675,10 @@ def create_task_from_recognized(
     task_type: str = TASK_TYPE_OPS,
     receive_by_self: bool = True,
 ) -> Any:
-    """由图片识别结果创建任务（docs/07 新增能力）。
+    """由图片识别结果创建任务（docs/07 新增能力；分类见 docs/22 §4.4）。
 
+    - **分类默认「运维任务 / 其他工作」**（`ops_other`）：识别结果判断不了分类，
+      不让用户在"识别完还得再想分类"这一步卡住，事后可在详情页改；
     - 正文优先用 AI 润色后的 `info["content_md"]`，否则用 `image_recognize.build_task_content` 渲染定式；
     - 把上传的图片挂到任务（`file_object.biz_type=task, biz_id=task_id`），并在正文末尾追加图片引用；
     - 记录活动 `create_from_image` 并写审计（只存摘要，不存图片内容）。
@@ -1536,12 +1703,11 @@ def create_task_from_recognized(
         user,
         title=title,
         priority=priority or info.get("priority") or "P2",
-        template_code=template_code,
+        category_id=category_id,
         resource_id=resource_id,
         project_id=project_id,
         collaborator_ids=collaborator_ids or [],
         due_at=due_at,
-        category="incident",
         source="ai",
         description=info.get("problem"),
         content_md=content_md,
@@ -1580,30 +1746,41 @@ def create_task_from_recognized(
     return row
 
 
-def _load_template(db: Session, code: str | None) -> dict[str, Any] | None:
-    if not code:
-        return None
-    try:
-        row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
-    except Exception:  # noqa: BLE001
-        row = None
-    if row is not None:
-        return {"code": row.code, "content_md": row.content_md, "name": row.name}
-    if code in tpl.TEMPLATE_BY_CODE:
-        return {"code": code, "content_md": tpl.TEMPLATE_BY_CODE[code]["content_md"], "name": tpl.TEMPLATE_BY_CODE[code]["name"]}
-    return None
+def _resolve_category(
+    db: Session,
+    category_id: int | None,
+    task_type: str,
+    *,
+    allow_default: bool = True,
+) -> TaskCategory:
+    """建单链路解析分类并做三项校验（docs/22 §4.4 R5），转调 `category_service`。
+
+    `service` 里保留一层薄封装，是为了让**建单主流程不 import `category_service`**——
+    后者会反过来 import `service`（复用 `_assert_can_edit` / `_notify` / `add_activity`），
+    模块级互相 import 会成环；函数内 import 规避。
+    """
+    from app.modules.task import category_service
+
+    return category_service.resolve_category_for_create(
+        db, category_id=category_id, task_type=task_type, allow_default=allow_default
+    )
 
 
-def _render_initial(db: Session, row: Task, template: dict[str, Any], description: str | None) -> str:
-    from app.modules.ai.service import build_facts, build_variables
+def _merge_problem_with_template(problem: str, template_text: str) -> str:
+    """运维任务的「问题描述」= 用户手写的 `description` + 分类模板渲染正文（docs/22 §4.4）。
 
-    facts = build_facts(db, row)
-    variables = build_variables(row, facts, {"description": description or ""})
-    content = template.get("content_md") or tpl.TEMPLATE_BY_CODE[tpl.DEFAULT_TEMPLATE_CODE]["content_md"]
-    md = tpl.render_template(content, variables)
-    if description and description.strip() and "## 一、概述" in md:
-        md = md.replace("## 一、概述\n", f"## 一、概述\n\n> {description.strip()}\n", 1)
-    return md
+    - 用户没写 → 直接用渲染结果（选完分类就有一份可填空的正文，这是本方案的核心收益）；
+    - 用户写了 → **用户内容在前、模板在后**（`description + "\\n\\n" + 渲染正文`）：
+      模板里的「待填空位」跟着用户描述走，用户不会觉得自己的字被模板顶掉了；
+    - 模板为空（如「其他工作」兜底分类）→ 原样返回用户内容（不做多余的换行拼装）。
+    """
+    problem = (problem or "").strip()
+    template_text = (template_text or "").strip()
+    if not template_text:
+        return problem
+    if not problem:
+        return template_text
+    return f"{problem}\n\n{template_text}"
 
 
 def _insert_members(db: Session, task_id: int, user_ids: Iterable[int], *, role: str) -> int:
@@ -1650,23 +1827,32 @@ def get_task(db: Session, user: CurrentUser, task_id: int) -> dict[str, Any]:
 
 
 def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict[str, Any]) -> Task:
-    """元信息更新（标题/优先级/负责人/截止时间/关联资源/专项）。正文走 save_version。"""
+    """元信息更新（标题/优先级/负责人/截止时间/关联资源/专项/分类）。正文走 save_version。
+
+    **`category_id` 不走简单 setattr**：委托 `category_service.change_task_category()`——
+    那里有单向约束（§4.6）、状态映射、活动流、审计与通知，缺一项就会出现
+    "改了分类但没记一笔"或"专项任务被直接改成运维任务"的脏数据。
+    """
     row = get_task_or_404(db, task_id, user)
     _assert_can_edit(db, row, user)
     before: dict[str, Any] = {}
     after: dict[str, Any] = {}
-    for field in ("title", "priority", "category", "resource_id", "project_id", "risk_level"):
+    for field in ("title", "priority", "resource_id", "project_id", "risk_level"):
         if field in payload and payload[field] is not None:
             old = getattr(row, field)
             new = payload[field]
             if field == "priority" and new not in PRIORITIES:
                 raise validation_error("优先级只能是 P1/P2/P3")
-            if field == "category" and new not in TASK_CATEGORIES:
-                raise validation_error("非法的任务分类")
             if old != new:
                 before[field] = old
                 after[field] = new
                 setattr(row, field, new)
+    # 任务分类（docs/22 §4.4）：旧 4 值 `category` 已随迁移删除，统一改 `category_id`
+    if payload.get("category_id") is not None:
+        from app.modules.task import category_service
+
+        category_service.change_task_category(db, user, task_id, int(payload["category_id"]), skip_permission=True)
+        after["category_id"] = int(payload["category_id"])
     if "owner_id" in payload and payload["owner_id"] and payload["owner_id"] != row.owner_id:
         before["owner_id"] = row.owner_id
         after["owner_id"] = payload["owner_id"]
@@ -2264,7 +2450,7 @@ def change_status(
 
         when = to_local(now_utc()).strftime("%Y-%m-%d %H:%M")
         old_md = row.content_md or ""
-        new_md = tpl.append_to_result_section(old_md, note, when=when)
+        new_md = cat.append_to_result_section(old_md, note, when=when)
         if new_md != old_md:
             row.content_md = new_md
             _write_edit_log(db, row, user_id=user.id, save_type=SAVE_TYPE_MANUAL, old_md=old_md, new_md=new_md,
@@ -2397,7 +2583,7 @@ def create_task_from_alert(
     alert: Any,
     user: CurrentUser | None = None,
     *,
-    template_code: str | None = None,
+    category_id: int | None = None,
     priority: str | None = None,
     collaborator_ids: list[int] | None = None,
     due_at: datetime | None = None,
@@ -2413,7 +2599,7 @@ def create_task_from_alert(
         from app.modules.task.service import create_task_from_alert
         task = create_task_from_alert(
             db, alert, current_user,          # alert: alert.models.Alert 实例
-            template_code="inspect_handling", # 可选，默认按预警类别推断
+            category_id=None,                 # 可选，不传按预警类别映射（docs/22 §4.4）
             priority="P2",                    # 可选，默认按预警级别映射
             collaborator_ids=[12, 15],        # 可选
             due_at=None,                      # 可选，aware/naive UTC 均可（内部统一转 UTC）
@@ -2423,11 +2609,13 @@ def create_task_from_alert(
 
     行为：
     - 标题默认取 `alert.title`，主责人默认 `alert.owner_id / assignee_id`（都没有则用 `user.id`）；
-    - 正文由**模板渲染**生成（即使 AI 不可用也一定有初稿），`from_alert_id=alert.id`；
+    - **分类**：显式 `category_id` 优先；否则按预警类别映射（`CATEGORY_FOR_ALERT_CATEGORY`，
+      如 `VOLUME_ABNORMAL → 运维/数据治理`、`SPECIAL → 专项/其他工作`）；
+    - 正文由**分类模板渲染**生成（即使 AI 不可用也一定有初稿），`from_alert_id=alert.id`；
     - 同时写 `task_alert` 关联、活动流、审计，并回调 backend-2 的 `mark_task_created`（存在则调用）；
     - 幂等：若该预警已转过任务（`task_alert` 已有记录且任务未关闭），直接返回已有任务。
     - **不**发起 AI 调用；需要 AI 初稿时调用方在事务内 `await ai_service.generate_task_draft(...)`
-      并写回 `task.content_md`（参考 `app.modules.task.router.create_task` 的实现）。
+      并写回正文（参考 `app.modules.task.router.create_task` 的实现）。
     """
     alert_id = int(getattr(alert, "id", 0) or 0)
     if not alert_id:
@@ -2437,10 +2625,25 @@ def create_task_from_alert(
     if existing is not None and existing.status != TASK_STATUS_CLOSED:
         return existing
 
-    category = _alert_category_of(alert)
-    code = template_code or tpl.TEMPLATE_FOR_ALERT_CATEGORY.get(category, tpl.DEFAULT_TEMPLATE_CODE)
-    if code not in tpl.TEMPLATE_BY_CODE:
-        code = tpl.DEFAULT_TEMPLATE_CODE
+    # 注意：这里的 `alert_category` 是**预警类别**（alert.category，属 alert 模块），
+    # 不是任务分类（task.category_id）。docs/22 §7.2 明确要求改名以免与新口径混淆。
+    alert_category = _alert_category_of(alert)
+    # 预警类别映射出来的分类可能是一级 project（SPECIAL → 专项/其他工作），因此必须在
+    # task_type 定稿之后再解析分类；显式 category_id 时同样以分类的一级为准（建单一致性）
+    resolved_category_id = category_id
+    if not resolved_category_id:
+        code = cat.alert_default_category_code(alert_category)
+        mapped = cat.get_category_by_code_any(db, code)
+        if mapped is not None:
+            resolved_category_id = int(mapped.id)
+    # 分类一级与任务类型必须一致（docs/22 §4.4）：无论分类是「按预警类别映射」还是「调用方显式传入」，
+    # 不一致都必须**由分类一级决定 task_type**，否则 `create_task()` 会抛 422 `CATEGORY_TYPE_MISMATCH`。
+    # 本函数的调用方（alert 的 to-task、worker）并不了解分类一级，传入的 `task_type` 默认值
+    # (`TASK_TYPE_OPS`) 不该压过用户选的专项分类——这正是"SPECIAL 预警必须建专项任务"的落点。
+    if resolved_category_id:
+        picked = cat.get_category(db, int(resolved_category_id))
+        if picked is not None:
+            task_type = picked.task_type or TASK_TYPE_OPS
     prio = priority or _alert_severity_priority(alert)
     # alert 模型的负责人字段是 assignee_id（docs/04）；这里兼容 owner_id 命名
     owner_id = getattr(alert, "owner_id", None) or getattr(alert, "assignee_id", None) or (user.id if user else None)
@@ -2458,12 +2661,11 @@ def create_task_from_alert(
         user,
         title=title or getattr(alert, "title", None) or f"预警 {alert_id} 处置",
         priority=prio,
-        template_code=code,
+        category_id=resolved_category_id,
         resource_id=getattr(alert, "resource_id", None),
         owner_id=owner_id,
         collaborator_ids=collaborator_ids or [],
         due_at=_parse_dt(due_at) if isinstance(due_at, str) else due_at,
-        category="incident",
         source=source,
         from_alert_id=alert_id,
         description=getattr(alert, "message", None),
@@ -2481,7 +2683,8 @@ def create_task_from_alert(
         {
             "alert_id": alert_id,
             "alert_no": getattr(alert, "alert_no", None),
-            "category": category,
+            # activity 里仍记**预警类别**（alert.category），与新任务分类（category_id）不是一回事
+            "category": alert_category,
             "severity": getattr(alert, "severity", None),
         },
     )
@@ -2826,12 +3029,16 @@ def public_share_view(
         title = task.title
 
     names = user_name_map(db, [task.owner_id, share.created_by])
+    category_info = _category_map(db, [task.category_id]).get(int(task.category_id or 0)) or {}
     data = {
         "task_no": task.task_no,
         "title": title,
         "status": task.status,
         "priority": task.priority,
-        "category": task.category,
+        # 旧 `category` 已删除（docs/22 §7.2），分享页展示「运维任务 / 数据接入」分类路径
+        "category_id": category_info.get("category_id"),
+        "category_name": category_info.get("category_name"),
+        "category_path": category_info.get("category_path"),
         "owner_name": names.get(task.owner_id),
         "created_by_name": names.get(share.created_by),
         "created_at": as_iso(task.created_at),
@@ -2864,210 +3071,6 @@ def _public_comments(db: Session, task_id: int) -> list[dict[str, Any]]:
         for r in rows
     ]
 
-
-# ====================================================================== 模板 CRUD
-def _template_dict(row: TaskTemplate, *, with_content: bool = True) -> dict[str, Any]:
-    return {
-        "code": row.code,
-        "name": row.name,
-        "task_type": getattr(row, "task_type", None) or TASK_TYPE_PROJECT,
-        "content_md": row.content_md if with_content else None,
-        "variables": row.variables_json or [],
-        "variables_json": row.variables_json or [],
-        "is_system": bool(row.is_system),
-        "enabled": bool(row.enabled),
-        "sort": row.sort,
-        "updated_at": as_iso(row.updated_at),
-    }
-
-
-def list_templates(db: Session, include_disabled: bool = False, task_type: str | None = None) -> list[dict[str, Any]]:
-    try:
-        rows = db.execute(select(TaskTemplate).order_by(TaskTemplate.sort.asc(), TaskTemplate.id.asc())).scalars().all()
-    except Exception:  # noqa: BLE001 - 表不存在时退回内置模板
-        rows = []
-    tt_filter = (task_type or "").strip()
-    if not rows:
-        return [
-            {
-                "code": t["code"],
-                "name": t["name"],
-                "task_type": TASK_TYPE_PROJECT,
-                "variables": t["variables_json"],
-                "variables_json": t["variables_json"],
-                "is_system": True,
-                "enabled": True,
-                "content_md": t["content_md"] if include_disabled else None,
-            }
-            for t in tpl.BUILTIN_TEMPLATES
-            if not tt_filter or tt_filter == TASK_TYPE_PROJECT
-        ]
-    items = []
-    for r in rows:
-        if not include_disabled and not r.enabled:
-            continue
-        if tt_filter and (getattr(r, "task_type", None) or TASK_TYPE_PROJECT) != tt_filter:
-            continue
-        items.append(_template_dict(r))
-    return items
-
-
-def get_template(db: Session, code: str, *, with_content: bool = True) -> dict[str, Any]:
-    try:
-        row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
-    except Exception:  # noqa: BLE001
-        row = None
-    if row is None:
-        builtin = tpl.TEMPLATE_BY_CODE.get(code)
-        if builtin is None:
-            raise not_found("任务模板")
-        return {
-            "code": builtin["code"],
-            "name": builtin["name"],
-            "task_type": TASK_TYPE_PROJECT,
-            "content_md": builtin["content_md"] if with_content else None,
-            "variables": builtin["variables_json"],
-            "variables_json": builtin["variables_json"],
-            "is_system": True,
-            "enabled": True,
-        }
-    return _template_dict(row, with_content=with_content)
-
-
-def _validate_template_vars(content_md: str, variables: list[dict[str, Any]] | None) -> None:
-    """变量校验（docs/18 §15.2）：`content_md` 里出现的 `{{ var }}` 必须在 variables_json 中声明。"""
-    declared = {str(v.get("name")) for v in (variables or []) if isinstance(v, dict) and v.get("name")}
-    used = set()
-    for name in re.findall(r"{{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*}}", content_md or ""):
-        used.add(name)
-    # Jinja 控制语法里的标识符不校验（{% for x in list %}），只校验输出变量
-    missing = sorted(used - declared)
-    if missing:
-        raise validation_error(f"正文模板使用了未声明变量：{', '.join(missing)}", {"missing": missing, "declared": sorted(declared)})
-
-
-def create_template(
-    db: Session,
-    user: CurrentUser,
-    *,
-    code: str,
-    name: str,
-    task_type: str = TASK_TYPE_PROJECT,
-    content_md: str = "",
-    variables_json: list[dict[str, Any]] | None = None,
-    enabled: bool = True,
-) -> dict[str, Any]:
-    """新建模板（docs/18 §15.3）：只能建自定义模板；内置 code 保留给种子。"""
-    code = (code or "").strip()
-    if not code:
-        raise validation_error("模板编码不能为空")
-    if code in tpl.TEMPLATE_BY_CODE:
-        raise conflict("TEMPLATE_EXISTS", f"编码 {code} 是内置模板，不能重复创建")
-    exists = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
-    if exists is not None:
-        raise conflict("TEMPLATE_EXISTS", f"模板编码 {code} 已存在")
-    tt = task_type if task_type in TASK_TYPES else TASK_TYPE_PROJECT
-    _validate_template_vars(content_md, variables_json)
-    row = TaskTemplate(
-        code=code,
-        name=(name or code)[:64],
-        task_type=tt,
-        content_md=content_md or "",
-        variables_json=variables_json,
-        is_system=False,
-        sort=100,
-        enabled=bool(enabled),
-    )
-    db.add(row)
-    db.flush()
-    _audit(db, user, "task_template.create", "task_template", code, after={"name": row.name, "task_type": tt})
-    db.flush()
-    return get_template(db, code)
-
-
-def delete_template(db: Session, user: CurrentUser, code: str) -> dict[str, Any]:
-    """删除自定义模板；内置模板 → 409（docs/18 §15.3）。"""
-    row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
-    if row is None:
-        # 内置模板可能尚未落库（种子只在 seed 时写入）——依然视为系统模板，不允许"删除"
-        if code in tpl.TEMPLATE_BY_CODE:
-            raise conflict("SYSTEM_TEMPLATE", "内置模板不能删除，可停用")
-        raise not_found("任务模板")
-    if bool(row.is_system):
-        raise conflict("SYSTEM_TEMPLATE", "内置模板不能删除，可停用")
-    db.delete(row)
-    db.flush()
-    _audit(db, user, "task_template.delete", "task_template", code, after={"deleted": True})
-    db.flush()
-    return {"ok": True, "code": code}
-
-
-def upsert_template(
-    db: Session,
-    user: CurrentUser,
-    code: str,
-    *,
-    name: str | None,
-    content_md: str | None,
-    enabled: bool | None,
-    task_type: str | None = None,
-    variables_json: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
-    if row is None:
-        builtin = tpl.TEMPLATE_BY_CODE.get(code)
-        if builtin is None:
-            raise not_found("任务模板")
-        row = TaskTemplate(
-            code=code,
-            name=name or builtin["name"],
-            content_md=content_md if content_md is not None else builtin["content_md"],
-            variables_json=variables_json if variables_json is not None else builtin["variables_json"],
-            task_type=task_type if task_type in TASK_TYPES else TASK_TYPE_PROJECT,
-            is_system=True,
-            sort=builtin["sort"],
-            enabled=True if enabled is None else enabled,
-        )
-        db.add(row)
-    else:
-        if name is not None:
-            row.name = name
-        if content_md is not None:
-            if "{{" not in content_md and "{%" not in content_md:
-                logger.info("task template %s updated without jinja variables", code)
-            row.content_md = content_md
-        if enabled is not None:
-            row.enabled = enabled
-        if task_type is not None:
-            if task_type not in TASK_TYPES:
-                raise validation_error(f"非法任务类型：{task_type}")
-            row.task_type = task_type
-        if variables_json is not None:
-            row.variables_json = variables_json
-    _validate_template_vars(row.content_md or "", row.variables_json)
-    db.flush()
-    _audit(db, user, "task_template.update", "task_template", code, after={"name": row.name, "enabled": bool(row.enabled)})
-    db.flush()
-    return get_template(db, code)
-
-
-def reset_template(db: Session, user: CurrentUser, code: str) -> dict[str, Any]:
-    """恢复默认（docs/18 §15.2）：内置模板一键还原种子内容。"""
-    builtin = tpl.TEMPLATE_BY_CODE.get(code)
-    if builtin is None:
-        raise not_found("任务模板")
-    row = db.execute(select(TaskTemplate).where(TaskTemplate.code == code)).scalars().first()
-    if row is None:
-        return upsert_template(db, user, code, name=None, content_md=None, enabled=True)
-    row.content_md = builtin["content_md"]
-    row.variables_json = builtin["variables_json"]
-    row.name = builtin["name"]
-    row.enabled = True
-    row.task_type = TASK_TYPE_PROJECT
-    db.flush()
-    _audit(db, user, "task_template.reset", "task_template", code, after={"reset": True})
-    db.flush()
-    return get_template(db, code)
 
 
 # ====================================================================== 置顶（需求 1）
@@ -3326,7 +3329,6 @@ __all__ = [
     "OPS_TRANSITIONS",
     "TRANSITIONS",
     "build_flow",
-    "create_template",
     "delete_template",
     "flow_assign",
     "flow_add_progress",
@@ -3338,7 +3340,6 @@ __all__ = [
     "flow_start",
     "flow_submit",
     "list_progress",
-    "reset_template",
     "transitions_for",
     "acquire_lock",
     "create_task_from_alert",

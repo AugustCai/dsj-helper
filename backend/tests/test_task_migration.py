@@ -23,6 +23,20 @@ from app.modules.task.models import (
 )
 
 
+
+def _ops_other_id(db) -> int:
+    """取「运维任务 / 其他工作」分类 id（docs/22 起 `task.category_id` NOT NULL）。"""
+    from app.modules.task.categories import get_default_category
+    from app.modules.task.models import TaskCategory
+
+    row = get_default_category(db, "ops")
+    if row is not None:
+        return int(row.id)
+    row = TaskCategory(task_type="ops", code="ops_other", name="其他工作", is_system=True, enabled=True, sort=8)
+    db.add(row)
+    db.flush()
+    return int(row.id)
+
 # ====================================================================== 常量口径
 def test_status_constants_match_docs():
     """7 态（docs/18 §4.1）+ 旧 6 态（专项任务）都必须在合法集合里。"""
@@ -69,7 +83,7 @@ def _seed_legacy_rows(db):
             title=f"历史任务 {status}",
             status=status,
             priority="P2",
-            category="incident",
+            category_id=_ops_other_id(db),  # docs/22：分类必填（旧 category 列已删除）
             source="manual",
             content_md="历史正文",
             reporter_name="",
@@ -153,7 +167,7 @@ def test_new_column_defaults(db):
         title="默认值",
         status="received",
         priority="P2",
-        category="incident",
+        category_id=_ops_other_id(db),  # docs/22：分类必填（旧 category 列已删除）
         source="manual",
         content_md="",
         owner_id=1,
@@ -168,12 +182,20 @@ def test_new_column_defaults(db):
     assert row.confirmed_by is None
 
 
-def test_template_defaults_to_project(db):
-    """`task_template.task_type` 默认 project（现有模板都面向专项任务）。"""
-    from app.modules.task.models import TaskTemplate
+def test_template_table_removed_by_task_category_refactor(db):
+    """docs/22 §7.3：`TaskTemplate` / `task_template` 已整体删除，改为 `TaskCategory`。
 
-    row = TaskTemplate(code="t_default", name="模板", content_md="{{ title }}")
+    （原用例断言 `task_template.task_type` 默认 project；模板表已删除，改为守"模板类不再存在 +
+    分类表的 `task_type` 默认仍是 ops"这条新口径。）
+    """
+    import app.modules.task.models as task_models
+
+    assert not hasattr(task_models, "TaskTemplate"), "TaskTemplate 应已随 docs/22 删除"
+
+    from app.modules.task.models import TaskCategory
+
+    row = TaskCategory(code="c_newcat", name="新分类")
     db.add(row)
     db.flush()
     db.refresh(row)
-    assert row.task_type == "project"
+    assert row.task_type == "ops"  # 一级默认运维任务（docs/22 §3.1）

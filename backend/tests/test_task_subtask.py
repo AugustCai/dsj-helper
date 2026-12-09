@@ -1,4 +1,4 @@
-"""运维任务子任务 / 实施步骤（docs/19）。
+﻿"""运维任务子任务 / 实施步骤（docs/19）。
 
 覆盖：
 1. **AI 拆解**：接收人一键把「问题描述」拆成步骤；AI 不可用时走规则拆分（degraded=true），**绝不报错**；
@@ -20,7 +20,12 @@ BASE = "/api/v1"
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {"task_type": "ops", "title": "订单表数据未更新", "reporter_name": "张伟", "description": "昨日订单表数据未更新，下游报表缺数"}
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
@@ -279,7 +284,10 @@ def test_non_receiver_cannot_manage_subtasks(b3):
             id=b3.users["bob"]["id"], username="b", display_name="鲍勃", org_id=None,
             is_admin=False, roles=[], permissions={"task:create"}, data_scope="SELF",
         )
-        task = task_service.create_task(db, alice, title="权限测试", task_type="ops", reporter_name="张伟", description="问题")
+        task = task_service.create_task(
+        db, alice, title="权限测试", task_type="ops", reporter_name="张伟", description="问题",
+        category_id=b3.categories["ops_other"],  # docs/22：建单必填任务分类
+    )
         db.flush()
         with pytest.raises(AppError) as exc:
             subtask_service.create_subtask(db, bob, task.id, title="越权添加")
@@ -345,7 +353,7 @@ def test_pending_receive_task_cannot_split(b3):
 
 def test_project_task_has_no_subtasks(b3):
     proj = api_ok(
-        b3.client().post(f"{BASE}/tasks", json={"title": "专项", "task_type": "project", "status": "open"}, headers=b3.headers("alice")), 201
+        b3.client().post(f"{BASE}/tasks", json={"title": "专项", "task_type": "project", "status": "open", "category_id": b3.categories["project_other"]}, headers=b3.headers("alice")), 201
     )
     resp = _split(b3, proj["id"])
     assert resp.status_code == 409, resp.text

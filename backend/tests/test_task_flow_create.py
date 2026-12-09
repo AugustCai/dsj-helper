@@ -1,4 +1,4 @@
-"""「谁创建谁负责」(D5) 与三条建单入口（docs/18 §4.2 / §4.7 / §6.5）。
+﻿"""「谁创建谁负责」(D5) 与三条建单入口（docs/18 §4.2 / §4.7 / §6.5）。
 
 覆盖：
 - 勾选「由我负责」→ `received` 且 `received_by=creator`；
@@ -20,7 +20,12 @@ BASE = "/api/v1"
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {"task_type": "ops", "title": "工单", "reporter_name": "张伟", "description": "问题"}
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 

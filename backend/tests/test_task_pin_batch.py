@@ -37,6 +37,7 @@ def _mk_task(db, *, task_no: str, owner_id: int, priority: str, days: int | None
         status=status,
         priority=priority,
         task_type=TASK_TYPE_OPS,
+        category_id=kw.pop("category_id", None) or _task_category_id(db, TASK_TYPE_OPS),
         owner_id=owner_id,
         created_by=owner_id,
         received_by=kw.pop("received_by", None),
@@ -57,6 +58,30 @@ def _list(db, user, sort: str | None = None):
     params = PageParams(page=1, page_size=100, sort=sort or service.DEFAULT_TASK_SORT)
     res = service.list_tasks(db, _current(db, user), params=params)
     return [r["task_no"] for r in res["items"]]
+
+
+def _task_category_id(db, task_type: str = "ops") -> int:
+    """取某一级的兜底任务分类 id（docs/22 起 `task.category_id` NOT NULL，直接造 `Task` 必须给）。
+
+    优先用种子已写入的内置分类；小库没种分类时**就地建一条**，保证造数不因缺分类失败。
+    """
+    from app.modules.task.categories import get_default_category
+    from app.modules.task.models import TaskCategory
+
+    row = get_default_category(db, task_type)
+    if row is not None:
+        return int(row.id)
+    row = TaskCategory(
+        task_type=task_type,
+        code="project_other" if task_type == "project" else "ops_other",
+        name="其他工作",
+        is_system=True,
+        enabled=True,
+        sort=8,
+    )
+    db.add(row)
+    db.flush()
+    return int(row.id)
 
 
 # ====================================================================== 1. 排序

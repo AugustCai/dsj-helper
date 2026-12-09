@@ -1,25 +1,54 @@
-"""任务模块 Pydantic 入参（出参统一用 service 里的 dict，方便前端直接消费）。"""
+"""任务模块 Pydantic 入参（出参统一用 service 里的 dict，方便前端直接消费）。
+
+⚠️ 编辑类 schema 必须 `model_config = ConfigDict(extra="forbid")`（AGENTS.md §1「权限模型三层化」
+最后一条）：Pydantic 默认 `extra="ignore"` 会把后端不认识的字段静默丢弃，接口照样 200、
+界面提示"保存成功"，实际没改。宁可 422 也不要静默失效；`tests/test_edit_contract.py` 守这条契约。
+"""
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TaskCreateIn(BaseModel):
+    """建任务入参。
+
+    ## 任务类型与分类（docs/22 §4.4）
+
+    **`task_type` 由所选分类的一级决定**：前端选「专项任务 / …」→ `project`，选「运维任务 / …」→ `ops`。
+    `category_id` 必填，且 `category.task_type` 必须与 `task_type` 一致，否则 422 `CATEGORY_TYPE_MISMATCH`
+    （不传 `task_type` 时后端按分类反查，无需前端重复提交）。
+
+    ## `project_id` / `phase_id` 只对「运维任务」有效（docs/20 §3.11）
+
+    不变量 `project_id IS NOT NULL → task_type == ops`：`project`（专项任务）是**任务类型**，
+    与「挂在某个专项下」是两回事。因此：
+
+    - `task_type=ops`（运维分类）+ `project_id`：正常挂进该专项（专项里的运维任务）；
+    - `task_type=project`（专项分类）+ `project_id`：**422 `PROJECT_TASK_TYPE`**，
+      提示改用运维分类。**不会静默丢弃**——否则用户选了专项、界面成功、库里没写。
+    """
+
     title: str | None = Field(default=None, max_length=255, description="标题（转任务时为空则取预警标题）")
     priority: str = Field(default="P2", description="P1/P2/P3")
-    template_code: str = Field(default="inspect_handling")
-    category: str = "incident"
+    # 任务分类（docs/22 §4.4 R5）：**必填**，三处校验之一（另外两处：service 里校验存在/启用，DB 列 NOT NULL）。
+    # 只有 `task_type` 与分类一级一致才允许建单（不一致 → 422 CATEGORY_TYPE_MISMATCH）。
+    category_id: int = Field(description="任务分类 id（必填，来自 GET /task-categories）")
     resource_id: int | None = None
-    project_id: int | None = None
+    project_id: int | None = Field(
+        default=None, description="所属专项（**仅运维任务**可用；project 类型任务传了 → 422 PROJECT_TASK_TYPE）"
+    )
     # 归属的"期"（里程碑，docs/20 §3.2）：在专项里建任务时可直接落进某一期
-    phase_id: int | None = None
+    phase_id: int | None = Field(default=None, description="所属期（**仅运维任务**可用，同 project_id）")
     owner_id: int | None = None
     collaborator_ids: list[int] = Field(default_factory=list)
     due_at: datetime | None = Field(default=None, description="截止时间；运维任务必填，不传默认当日 23:59")
     description: str | None = Field(default=None, description="补充说明 / 运维任务的「问题描述」")
+    # 分类模板的业务变量填空（§4.3 渲染语义）：`{变量名: 值}`，系统变量不允许覆盖。
+    # 不传也不影响建单——模板里没填的业务变量渲染成空占位，用户可在正文里补。
+    template_values: dict[str, Any] | None = Field(default=None, description="分类模板业务变量填空（可选）")
     status: str | None = Field(default=None, description="仅专项任务可指定；运维任务由 receive_by_self 决定")
     from_alert_id: int | None = None
     ai_generate: bool = False
@@ -51,7 +80,8 @@ class ImageTaskCreateIn(BaseModel):
     info: dict[str, Any] = Field(default_factory=dict, description="识别出的 info（reporter/problem/reported_at/detail/...）")
     file_ids: list[int] = Field(default_factory=list, max_length=5)
     priority: str | None = None
-    template_code: str = "inspect_handling"
+    # 任务分类（docs/22 §4.4）：不传则落到「运维任务 / 其他工作」（`ops_other`）
+    category_id: int | None = Field(default=None, description="任务分类 id；不传 = 运维任务/其他工作")
     resource_id: int | None = None
     project_id: int | None = None
     collaborator_ids: list[int] = Field(default_factory=list)
@@ -74,9 +104,17 @@ class TaskUpdateIn(BaseModel):
 
 
 class TaskMetaIn(BaseModel):
+    """元信息局部更新（`PATCH /tasks/{id}`）：只传要改的字段。
+
+    `category_id` 走 `category_service.change_task_category()` 的完整逻辑
+    （单向约束 §4.6 + 状态映射 + 活动 + 审计 + 通知），不是简单 setattr。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
     title: str | None = None
     priority: str | None = None
-    category: str | None = None
+    category_id: int | None = Field(default=None, description="任务分类 id（受单向约束：ops→project 允许，反向 409 仅例外）")
     owner_id: int | None = None
     due_at: datetime | None = None
     resource_id: int | None = None
@@ -230,15 +268,6 @@ class SubtaskBatchAssignIn(BaseModel):
     assignee_ids: list[int] = Field(min_length=1, max_length=10, description="统一指派给这几位实施人")
 
 
-class TemplateCreateIn(BaseModel):
-    code: str = Field(min_length=1, max_length=32, pattern=r"^[a-z0-9_]+$", description="编码（小写字母/数字/下划线，创建后不可改）")
-    name: str = Field(min_length=1, max_length=64)
-    task_type: str = Field(default="project", description="ops/project（模板主要服务专项任务）")
-    content_md: str = Field(default="", description="Jinja2 正文模板")
-    variables_json: list[dict[str, Any]] | None = Field(default=None, description="[{name,label,type,required}]")
-    enabled: bool = True
-
-
 class MembersIn(BaseModel):
     user_ids: list[int]
     role: str = "collaborator"
@@ -269,7 +298,6 @@ class VersionCreateIn(BaseModel):
 
 class AiGenerateIn(BaseModel):
     lock_token: str | None = None
-    template_code: str | None = None
     instruction: str | None = None
     apply: bool = Field(default=True, description="是否把生成结果写入正文（写 edit_log）")
 
@@ -285,16 +313,8 @@ class AiSummaryIn(BaseModel):
     content_md: str | None = None
 
 
-class TemplateUpdateIn(BaseModel):
-    name: str | None = None
-    content_md: str | None = None
-    enabled: bool | None = None
-    task_type: str | None = Field(default=None, description="ops/project")
-    variables_json: list[dict[str, Any]] | None = Field(default=None, description="[{name,label,type,required}]")
-
-
 class ShareVerifyIn(BaseModel):
-    passcode: str | None = None
+    passcode: str | None = Field(default=None, max_length=64)
 
 
 class PublicShareOut(BaseModel):
@@ -311,3 +331,74 @@ class PublicShareOut(BaseModel):
     content_html: str
     watermark: bool
     extra: dict[str, Any] | None = None
+
+
+# ====================================================================== 任务分类（docs/22 §4.2，替代已删除的「任务模板」）
+class CategoryCreateIn(BaseModel):
+    """新建任务分类：**用户只填 3 项**（名称 / 一句话说明 / 正文模板），编码由后端生成 `c_<uuid8>`。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_type: str = Field(default="ops", description="一级分类：ops 运维任务 / project 专项任务")
+    code: str | None = Field(default=None, max_length=32, description="编码（可选；不传自动生成 c_<uuid8>）")
+    name: str = Field(min_length=1, max_length=32, description="二级分类名称，如「数据接入」")
+    description: str = Field(default="", max_length=120, description="一句话说明（新建任务下拉副标题）")
+    content_template: str = Field(default="", description="正文模板（只能 {{变量}}，禁止 {% %}）")
+    variables: list[dict[str, Any]] = Field(default_factory=list, description="业务变量 [{name,label,type,required}]，≤5")
+    enabled: bool = True
+
+
+class CategoryUpdateIn(BaseModel):
+    """整条更新（PUT）：可改名称/编码/一级/说明/模板/变量/启用/排序。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_type: str | None = Field(default=None, description="有任务引用时不可改 → 409 CATEGORY_TYPE_LOCKED")
+    code: str | None = Field(default=None, description="内置分类不可改 code")
+    name: str | None = Field(default=None, min_length=1, max_length=32)
+    description: str | None = Field(default=None, max_length=120)
+    content_template: str | None = None
+    variables: list[dict[str, Any]] | None = None
+    enabled: bool | None = None
+    sort: int | None = None
+
+
+class CategoryPatchIn(BaseModel):
+    """局部更新（PATCH）：启用/停用 + 排序；其余字段传了也生效（与 PUT 同一实现）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    sort: int | None = None
+    task_type: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=32)
+    description: str | None = Field(default=None, max_length=120)
+    content_template: str | None = None
+    variables: list[dict[str, Any]] | None = None
+
+
+class CategoryAiDraftIn(BaseModel):
+    """AI 一键生成分类正文模板（docs/22 §4.7）：**只返回草稿，不落库**。"""
+
+    brief: str = Field(min_length=2, max_length=1000, description="一句话描述想要什么样的任务分类模板")
+    task_type: str = Field(default="ops", description="ops / project，决定语气与写作要点")
+    category_name: str | None = Field(default=None, max_length=32, description="分类名称（可选，作为提示）")
+    current_template: str | None = Field(default=None, description="传入则做「润色/精简」而非从零生成")
+    max_variables: int | None = Field(default=None, ge=0, le=5, description="变量上限（固定钳制到 ≤5）")
+
+
+class TaskAiDraftIn(BaseModel):
+    """建单弹窗里的一句话生成（`POST /tasks/ai-draft`）：返回 `{title, content}`，**不落库**。"""
+
+    brief: str = Field(min_length=2, max_length=1000, description="一句话描述这件事")
+    category_id: int | None = Field(default=None, description="按该分类的模板生成问题描述；不传用通用骨架")
+    task_type: str | None = Field(default=None, description="ops / project（不传则按分类一级或 ops）")
+
+
+class TaskCategoryChangeIn(BaseModel):
+    """变更任务分类（`POST /tasks/{id}/category`，docs/22 §4.6）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category_id: int = Field(description="目标分类 id")
+    note: str | None = Field(default=None, max_length=500, description="变更说明（可选，写进活动流）")

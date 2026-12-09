@@ -1,7 +1,7 @@
 """初始化种子数据（幂等，可重复执行）。
 
-> owner: backend-1（管理员指定范围：**3 角色 + 权限点 + 管理员账号**）。任务模板/规则模板/看板模板由
-> backend-3 提供，root 合并时在 `seed_all()` 之后追加自己的 seed 函数。
+> owner: backend-1（管理员指定范围：**3 角色 + 权限点 + 管理员账号**）。任务分类/规则模板/看板模板
+> 由 backend-3 提供（`app/db/seed_templates.py`），root 合并时在 `seed_all()` 之后追加自己的 seed 函数。
 
 用法：
     from app.db.session import session_scope
@@ -185,7 +185,10 @@ def _ensure_admin_role(db: Session, user) -> None:
 
 
 def seed_templates_bridge(db: Session) -> None:
-    """调用任务/规则/看板模板种子（由 backend-3 提供的 seed_templates 模块）。"""
+    """调用任务分类/规则/看板模板种子（由 backend-3 提供的 seed_templates 模块）。
+
+    任务分类（docs/22）：12 条内置分类的**幂等补写**在这里完成，管理员改过的分类不会被覆盖。
+    """
     try:
         from app.db import seed_templates
     except ImportError:  # pragma: no cover
@@ -197,7 +200,7 @@ def seed_templates_bridge(db: Session) -> None:
         fn(db)
         db.flush()
     except Exception:  # pragma: no cover - 模板种子失败不影响主流程
-        get_logger(__name__).exception("模板种子失败")
+        get_logger(__name__).exception("任务分类/模板种子失败")
 
 
 def seed_calendar_bridge(db: Session) -> None:
@@ -217,7 +220,7 @@ def seed_calendar_bridge(db: Session) -> None:
 
 
 def seed_all(db: Session, *, reset_role_perms: bool = False, with_admin: bool = True) -> dict[str, Any]:
-    """执行全部内置种子（幂等）。root 可在此基础上追加任务/规则/看板模板。"""
+    """执行全部内置种子（幂等）。root 可在此基础上追加任务分类/规则/看板模板。"""
     result: dict[str, Any] = {}
     result["permissions"] = seed_permissions(db)
     result["roles"] = seed_roles(db, reset_role_perms=reset_role_perms)

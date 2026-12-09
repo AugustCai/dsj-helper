@@ -126,10 +126,28 @@
         </el-form-item>
         <el-row :gutter="8">
           <el-col :span="12">
-            <el-form-item label="问题分类">
-              <el-select v-model="form.category" style="width: 100%">
-                <el-option v-for="c in CATEGORIES" :key="c.value" :label="c.label" :value="c.value" />
-              </el-select>
+            <el-form-item label="任务分类" required>
+              <!-- docs/22 §5.2：图片识别建单同样要选任务分类（必填，两级），默认「运维任务 / 其他工作」 -->
+              <el-cascader
+                v-model="form.category_id"
+                :options="categoryCascaderOptions"
+                :props="CASCADER_PROPS"
+                filterable
+                :loading="catLoading"
+                placeholder="运维任务 / 专项任务 → 具体分类"
+                style="width: 100%"
+              >
+                <template #default="{ data }">
+                  <div class="opt-row cascader-opt">
+                    <span>{{ data.label }}</span>
+                    <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+                  </div>
+                </template>
+              </el-cascader>
+              <div class="form-hint term-hint">
+                <el-icon><InfoFilled /></el-icon>
+                <span>识别结果只是辅助，分类决定这条任务按哪套模板与流程走，请确认</span>
+              </div>
             </el-form-item>
           </el-col>
           <el-col :span="12">
@@ -199,11 +217,12 @@
 <script setup lang="ts">
 import { CircleCheck, InfoFilled, Plus } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { computed, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { get, http, post } from '@/api/http'
-import { SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
+import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
+import { SEVERITY_HELP, SEVERITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
 
 /** 单次识别的图片上限（与后端 /tasks/recognize-image 的 5 张限制一致） */
 const MAX_IMAGES = 5
@@ -212,15 +231,6 @@ const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; created: [number] }>()
 const router = useRouter()
 
-const CATEGORIES = [
-  { value: 'data_missing', label: '数据缺失' },
-  { value: 'data_wrong', label: '数据错误' },
-  { value: 'data_delay', label: '数据延迟' },
-  { value: 'job_failed', label: '任务失败' },
-  { value: 'perf', label: '性能问题' },
-  { value: 'permission', label: '权限问题' },
-  { value: 'other', label: '其他' },
-]
 const KIND_LABELS: Record<string, string> = {
   chat: '聊天记录',
   error_screenshot: '报错截图',
@@ -246,6 +256,55 @@ const kindLabel = computed(() => KIND_LABELS[result.value?.info?.kind] || '图�
 const confidence = computed(() => Number(result.value?.info?.confidence || 0))
 /** 是否已达 5 张上限（用于提示文案与视觉反馈） */
 const atLimit = computed(() => fileList.value.length >= MAX_IMAGES)
+
+/* ------------------------------------------------ 任务分类（docs/22 §5.2：必填，替换旧的「问题分类」） */
+const categoryOptions = ref<TaskCategory[]>([])
+const catLoading = ref(false)
+const CASCADER_PROPS = { expandTrigger: 'hover', emitPath: true, checkStrictly: true } as const
+
+const categoryCascaderOptions = computed(() =>
+  TASK_CATEGORY_TYPE_OPTIONS.map((t) => ({
+    value: t.value,
+    label: t.label,
+    description: t.help,
+    children: categoryOptions.value
+      .filter((c) => c.task_type === t.value)
+      .map((c) => ({
+        value: c.id,
+        label: c.name,
+        description: c.description || '',
+        disabled: !c.enabled,
+      })),
+  })),
+)
+
+async function loadCategories() {
+  catLoading.value = true
+  try {
+    const list = await listTaskCategories({ include_disabled: true }).catch(() => [] as TaskCategory[])
+    categoryOptions.value = Array.isArray(list) ? list : ((list as any)?.items || [])
+  } finally {
+    catLoading.value = false
+  }
+}
+
+/** 默认「运维任务 / 其他工作」（没有就取第一个启用的运维分类） */
+function defaultCategoryPath(): (string | number)[] {
+  const ops = categoryOptions.value.filter((c) => c.task_type === 'ops' && c.enabled)
+  const cat = ops.find((c) => c.code === 'ops_other') || ops[0]
+  return cat ? [cat.task_type, cat.id] : []
+}
+
+/** cascader 值 → 具体分类 id（只选到一级时返回 null） */
+function pickCategoryId(v: any): number | null {
+  if (!Array.isArray(v) || v.length < 2) {
+    if (typeof v === 'number') return v
+    if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v)
+    return null
+  }
+  const last = v[v.length - 1]
+  return typeof last === 'number' || /^\d+$/.test(String(last)) ? Number(last) : null
+}
 
 function close() {
   emit('update:modelValue', false)
@@ -283,7 +342,8 @@ function resetFormFromInfo(info: any, title: string) {
     reported_at: info.reported_at || '',
     problem: info.problem || '',
     detail: info.detail || '',
-    category: info.category || 'other',
+    // docs/22 §5.2：图片识别建单默认「运维任务 / 其他工作」，不再有旧的 7 值「问题分类」
+    category_id: defaultCategoryPath(),
     priority: info.priority || 'P2',
     related_tables: [...(info.related_tables || [])],
     expected: info.expected || '',
@@ -294,6 +354,8 @@ function resetFormFromInfo(info: any, title: string) {
 
 async function recognize() {
   if (!uploadedIds.value.length) return ElMessage.warning('请先上传图片')
+  // 分类还没拉到时先补一次（弹窗 destroy-on-close，每次打开都要重新拉）
+  if (!categoryOptions.value.length) await loadCategories()
   recognizing.value = true
   try {
     const res = await post<any>('/tasks/recognize-image', {
@@ -332,10 +394,14 @@ async function searchResources(kw: string) {
 
 async function createTask() {
   if (!form.title?.trim()) return ElMessage.warning('请填写标题')
+  const categoryId = pickCategoryId(form.category_id)
+  if (!categoryId) return ElMessage.warning('请选择任务分类（要到具体分类，一级只是分组）')
   creating.value = true
   try {
     const payload = {
       title: form.title,
+      // docs/22 §4.4：图片识别建单 `category_id` 必填，去掉 `template_code`
+      category_id: categoryId,
       task_type: 'ops',
       receive_by_self: form.receive_by_self,
       reporter_org: form.reporter_org || undefined,
@@ -352,7 +418,7 @@ async function createTask() {
         reported_at: form.reported_at,
         problem: form.problem,
         detail: form.detail,
-        category: form.category,
+        category_id: categoryId,
         priority: form.priority,
         related_tables: form.related_tables,
         expected: form.expected,
@@ -379,6 +445,8 @@ function resetAll() {
   result.value = null
   Object.keys(form).forEach((k) => delete form[k])
 }
+
+onMounted(loadCategories)
 </script>
 
 <style scoped lang="scss">
@@ -474,6 +542,7 @@ function resetAll() {
 
 /* ---------- 识别结果 ---------- */
 .recog-form { margin-top: 4px; }
+.cascader-opt { width: 100%; min-width: 220px; }
 .recognized-bar {
   display: flex;
   align-items: center;

@@ -12,10 +12,9 @@
         <el-option label="与我有关" value="mine" />
         <el-option v-if="canSeeAll" label="全部任务" value="all" />
       </el-select>
-      <!-- docs/18 §3.4：运维/专项的区分放在页面内（下拉筛选），默认「全部」 -->
-      <el-select v-model="typeFilter" placeholder="任务类型" style="width: 140px" @change="onTypeChange">
-        <el-option label="全部类型" value="all" />
-        <el-option v-for="t in TASK_TYPES" :key="t.value" :label="t.label" :value="t.value">
+      <!-- docs/22 §5.2：任务类型不再单独筛（一级=分类的一级，见下方分类筛选）；保留「任务类型」快捷筛选 -->
+      <el-select v-model="categoryTypeQuick" placeholder="任务类型" clearable style="width: 140px" @change="onTypeQuickChange">
+        <el-option v-for="t in TASK_CATEGORY_TYPE_OPTIONS" :key="t.value" :label="t.label" :value="t.value">
           <div class="opt-row">
             <span>{{ t.label }}</span>
             <span class="opt-help">{{ t.help }}</span>
@@ -25,6 +24,25 @@
       <el-select v-model="statusList" multiple collapse-tags clearable placeholder="状态（可多选）" style="width: 220px" @change="reload">
         <el-option v-for="s in TASK_STATUS" :key="s.value" :label="s.label" :value="s.value" />
       </el-select>
+      <!-- 任务分类筛选（docs/22 §5.2 / §5.1）：两级下拉，选到一级即按 task_type 筛，选到二级按 category_id 筛 -->
+      <el-cascader
+        v-model="categoryFilter"
+        :options="categoryCascaderOptions"
+        :props="CASCADER_PROPS"
+        clearable
+        filterable
+        placeholder="任务分类"
+        style="width: 210px"
+        @change="onCategoryFilterChange"
+      >
+        <template #default="{ data }">
+          <div class="opt-row cascader-opt">
+            <span>{{ data.label }}</span>
+            <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+          </div>
+        </template>
+      </el-cascader>
+
       <el-select v-model="query.priority" placeholder="优先级" clearable style="width: 150px" @change="reload">
         <el-option v-for="s in SEVERITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
           <div class="opt-row">
@@ -126,6 +144,66 @@
       </el-tooltip>
     </div>
 
+    <!--
+      分类统计 KPI 条（docs/22 §4.5.2 / §5.1）：按一级分组展示各分类的「任务数 / 未闭环 / 超期」，点分类=直接筛选。
+      对齐（AGENTS.md §4.0 F2）：12 个数字等高——外层 flex + `stretch`，卡片内部纵向 `space-between`、
+      每行都设了最小行高，所以名称长短、有没有徽标都不会让同一排卡片高低不齐。
+      ⚠️ 2026-12-09 用户要求**隐藏**（"没用"）：保留整段实现与 `/task-categories/stats` 接口，
+      只把入口收进 `SHOW_CATEGORY_STATS_KPI` 开关。要恢复时把它改成 true 即可，**不要再重写一套**。
+    -->
+    <div v-if="SHOW_CATEGORY_STATS_KPI && statsReady && !firstLoading" class="cat-kpi card">
+      <div class="cat-kpi-head">
+        <span class="ck-title">
+          按任务分类统计
+          <el-tooltip placement="top" :content="`统计口径：当前筛选条件下各分类的任务数、未闭环数、超期数（由后端统一计算，与列表口径一致）`">
+            <el-icon class="ck-info"><QuestionFilled /></el-icon>
+          </el-tooltip>
+        </span>
+        <span class="ck-total text-3">共 {{ statsTotal }} 个任务 · 点分类卡片可直接筛选</span>
+        <el-button v-if="query.category_id || categoryTypeFilter" size="small" text @click="clearCategoryFilter">清除分类筛选</el-button>
+      </div>
+      <div v-for="group in KPI_GROUPS" :key="group.value" class="cat-kpi-group">
+        <div class="ckg-label">
+          <el-tag size="small" :type="TASK_CATEGORY_TYPE_TAG[group.value]" effect="plain">{{ group.label }}</el-tag>
+          <span class="text-3">{{ group.stats.length }} 个分类</span>
+        </div>
+        <div class="ckg-cards">
+          <el-tooltip
+            v-for="s in group.stats"
+            :key="s.category_id"
+            placement="top"
+            :content="`${s.category_path}｜任务 ${s.total} · 未闭环 ${s.active} · 已关闭 ${s.closed} · 超期 ${s.overdue}`"
+            :show-after="250"
+          >
+            <div
+              class="ck-card"
+              :class="{ active: query.category_id === s.category_id, disabled: !s.enabled }"
+              @click="applyCategoryFilter(s)"
+            >
+              <div class="ck-name">
+                {{ s.category_name || s.category_path }}
+                <el-tag v-if="!s.enabled" size="small" type="info" effect="plain" class="ck-off">已停用</el-tag>
+              </div>
+              <div class="ck-nums">
+                <span class="ck-row">
+                  <span class="ck-k">任务</span>
+                  <span class="ck-v num">{{ s.total }}</span>
+                </span>
+                <span class="ck-row">
+                  <span class="ck-k">未闭环</span>
+                  <span class="ck-v num text-primary">{{ s.active }}</span>
+                </span>
+                <span class="ck-row">
+                  <span class="ck-k">超期</span>
+                  <span class="ck-v num" :class="{ 'text-danger': s.overdue > 0 }">{{ s.overdue }}</span>
+                </span>
+              </div>
+            </div>
+          </el-tooltip>
+        </div>
+      </div>
+    </div>
+
     <!-- 骨架屏 -->
     <div v-if="firstLoading" class="card"><el-skeleton :rows="10" animated /></div>
 
@@ -178,11 +256,15 @@
             <span v-else>{{ row.title }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="任务类型" width="96" align="center">
+        <el-table-column label="任务分类" width="180">
           <template #default="{ row }">
-            <el-tooltip :content="taskTypeHelp(row.task_type)" placement="top">
-              <el-tag size="small" :type="row.task_type === 'project' ? 'warning' : 'primary'" effect="plain">
-                {{ row.task_type === 'project' ? '专项' : '运维' }}
+            <el-tooltip
+              placement="top"
+              :content="`${taskTypeHelp(row.task_type)}；该任务所属分类：${categoryPath(row) || '未设置'}`"
+              :show-after="250"
+            >
+              <el-tag size="small" :type="TASK_CATEGORY_TYPE_TAG[row.task_type || 'ops']" effect="plain" class="cat-cell">
+                {{ categoryPath(row) || '未设置分类' }}
               </el-tag>
             </el-tooltip>
           </template>
@@ -429,35 +511,57 @@
     <el-dialog
       v-model="createVisible"
       :title="createForm.task_type === 'project' ? '新建专项任务' : '新建运维任务'"
-      width="640px"
-      top="6vh"
+      width="680px"
+      top="5vh"
       @closed="resetCreate"
     >
       <!--
-        表单顺序按「填资料时的思考逻辑」排列（docs/18 §13.4 修订）：
-        ① 是什么类型 → ② 要说明什么（标题、优先级：最紧急的先说清楚）
-        → ③ 谁报的问题（提出人、截止日期：来源与时限）→ ④ 问题具体是什么（描述、截图）
-        → ⑤ 我怎么跟进（由我负责/指派、关联资源、协作者）
+        表单顺序（docs/22 §5.2）：**任务分类提到第一位**——用户只多做一个选择，却少写一大段文字。
+        ① 任务分类（一级=任务类型，二级=具体分类；选中即把该分类的正文模板铺进问题描述）
+        ② 标题（带 AI 起稿）→ ③ 优先级 → ④ 提出人/截止日期 → ⑤ 问题描述（+ 分类变量填空 + 附件）
+        ⑥ 由我负责/指派处理人 → ⑦ 关联资源/协作者
+        注意：**不再有「任务类型」单选**——选专项分类就是专项任务，task_type 由分类决定。
       -->
       <el-form ref="formRef" :model="createForm" :rules="rules" label-width="104px" label-position="right">
 
-        <!-- ① 任务类型 -->
-        <el-form-item label="任务类型">
-          <el-radio-group v-model="createForm.task_type">
-            <el-radio-button v-for="t in TASK_TYPES" :key="t.value" :value="t.value" :disabled="t.value === 'project' && projectDisabled">
-              {{ t.label }}
-            </el-radio-button>
-          </el-radio-group>
+        <!-- ① 任务分类（必填，两级级联） -->
+        <el-form-item label="任务分类" prop="category_id">
+          <el-cascader
+            v-model="createForm.category_id"
+            :options="categoryCascaderOptions"
+            :props="CASCADER_PROPS"
+            filterable
+            clearable
+            :loading="catLoading"
+            placeholder="先选一级（运维任务 / 专项任务），再选具体分类"
+            style="width: 100%"
+            @change="onCreateCategoryChange"
+          >
+            <!-- 二级项右侧用小字显示该分类的一句话说明（F1：分类名要能一眼看懂） -->
+            <template #default="{ data }">
+              <div class="opt-row cascader-opt">
+                <span>{{ data.label }}</span>
+                <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+              </div>
+            </template>
+          </el-cascader>
           <div class="form-hint term-hint">
             <el-icon><InfoFilled /></el-icon>
-            <span>{{ TASK_TYPES.find((t) => t.value === createForm.task_type)?.help }}</span>
+            <span>{{ createCategoryHelp }}</span>
+          </div>
+          <div v-if="!catLoading && !categoryOptions.length" class="form-hint">
+            任务分类加载失败，请点右上角「刷新」或稍后重试（没有分类无法建单）
           </div>
         </el-form-item>
 
-        <!-- 需求 4b：「专项任务」必须选归属专项（`filterable` + 必填）。
-             口径见后端 `link_project_tasks`：**只有 task_type=ops 的任务能挂 `project_id`**
-             （`project` 类型会 422 PROJECT_TASK_TYPE），所以这里选「专项任务」时
-             提交的 `task_type` 仍是 `ops`——语义是"属于某个专项的运维任务"，各专项走同一套 7 态闭环。 -->
+        <!--
+          选「专项任务」分类：额外出现「所属专项 / 所属期」（沿用 docs/20 逻辑，必填不变）。
+          口径见后端 `link_project_tasks`：**只有 task_type=ops 的任务能挂 `project_id`**
+          （`project` 类型会 422 PROJECT_TASK_TYPE），所以这里提交的 `task_type` 仍是 `ops`——
+          语义是"属于某个专项的运维任务"，各专项走同一套 7 态闭环。
+          注意：与 docs/22 §5.2 的「分类一级」是两件事——**分类的 project 是「长文档协作」，
+          这里的 project_id 是「挂在哪个专项下」**，两者可以同时存在（专项分类 + 归属专项）。
+        -->
         <template v-if="createForm.task_type === 'project'">
           <el-form-item label="所属专项" prop="project_id">
             <el-select
@@ -465,7 +569,8 @@
               filterable
               clearable
               :loading="projLoading"
-              placeholder="选择这个任务属于哪个专项（必选）"
+              :placeholder="projectOptions.length ? '选择这个任务属于哪个专项（必选）' : '暂无可用专项'"
+              :disabled="!projectOptions.length"
               style="width: 100%"
               @change="onProjectPick"
             >
@@ -478,7 +583,12 @@
             </el-select>
             <div class="form-hint term-hint">
               <el-icon><InfoFilled /></el-icon>
-              <span>专项任务 = 归属某个专项的运维任务，走与运维任务相同的工单闭环；标题在列表/详情里会显示为「【专项名】原标题」</span>
+              <span v-if="projectOptions.length">
+                专项任务 = 归属某个专项的工单，走与运维任务相同的闭环；标题在列表/详情里会显示为「【专项名】原标题」
+              </span>
+              <span v-else>
+                还没有可用的专项：请先在「专项管理」里创建专项，再建专项任务（也可以改选运维任务分类先建单）
+              </span>
             </div>
           </el-form-item>
           <el-form-item v-if="createForm.project_id" label="所属期">
@@ -535,7 +645,73 @@
 
           <!-- ④ 问题具体是什么 -->
           <el-form-item label="问题描述" prop="problem">
-            <el-input v-model="createForm.problem" type="textarea" :rows="4" placeholder="纯文本描述问题现象，不需要写 Markdown" maxlength="5000" show-word-limit />
+            <!--
+              分类变量填空区（docs/22 §5.2 第 3 条）：分类模板里有 {{ 变量 }} 时，
+              在 textarea **上方**渲染 ≤5 个填空控件；填完**实时替换进** textarea 对应位置，
+              不覆盖用户在 textarea 里手写的其它内容（只动变量占位符）。
+            -->
+            <div v-if="createVars.length" class="var-fill">
+              <div class="var-fill-title">
+                该分类需要补充的信息（填完自动填进下方的「问题描述」）
+                <el-tooltip placement="top" content="这些空位由所选分类的正文模板定义；只想手写也可以，不影响提交">
+                  <el-icon><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </div>
+              <div class="var-fill-grid">
+                <div v-for="v in createVars" :key="v.name" class="var-fill-item">
+                  <span class="vf-label">{{ v.label || v.name }}<span v-if="v.required" class="req">*</span></span>
+                  <el-date-picker
+                    v-if="v.type === 'date'"
+                    v-model="createVarValues[v.name]"
+                    type="date"
+                    format="YYYY-MM-DD"
+                    value-format="YYYY-MM-DD"
+                    size="small"
+                    style="width: 100%"
+                    :placeholder="v.placeholder || '选择日期'"
+                    @change="applyVarValues"
+                  />
+                  <el-input
+                    v-else-if="v.type === 'textarea'"
+                    v-model="createVarValues[v.name]"
+                    type="textarea"
+                    :rows="2"
+                    size="small"
+                    :placeholder="v.placeholder || '填写后自动填入问题描述'"
+                    @input="applyVarValues"
+                  />
+                  <el-input
+                    v-else
+                    v-model="createVarValues[v.name]"
+                    size="small"
+                    :placeholder="v.placeholder || '填写后自动填入问题描述'"
+                    @input="applyVarValues"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- AI 起稿入口（docs/22 §5.2 第 7 条）：不会写就先写一句话 -->
+            <div class="ai-draft-row">
+              <el-input
+                v-model="aiBrief"
+                size="small"
+                placeholder="不会写？用一句话说明要办什么事，如：交易库某表今天没更新，需要排查上游任务"
+                @keyup.enter="runCreateAiDraft"
+              />
+              <el-button size="small" type="primary" plain :icon="MagicStick" :loading="aiDrafting" @click="runCreateAiDraft">
+                AI 帮我起稿
+              </el-button>
+            </div>
+
+            <el-input
+              v-model="createForm.problem"
+              type="textarea"
+              :rows="7"
+              placeholder="纯文本描述问题现象，不需要写 Markdown；选中任务分类后这里会按模板自动铺好"
+              maxlength="5000"
+              show-word-limit
+            />
           </el-form-item>
           <!-- 问题描述附件（v1.8）：不再只限图片，图片可预览、其它格式可下载；需求 5：支持拖拽上传 -->
           <el-form-item label="问题描述附件">
@@ -588,7 +764,11 @@
           </el-form-item>
         </template>
 
-        <!-- ============ 专项任务：沿用模板 + Markdown（§15） ============ -->
+        <!--
+          ============ 专项任务：Markdown 正文（§15） ============
+          docs/22 §5.2：**删除「任务模板」下拉与 ai_generate**（模板已并入任务分类），
+          专项任务只保留所属专项 / 所属期（在上方）+ 正文说明。
+        -->
         <template v-else>
           <el-form-item label="截止日期" prop="due_at">
             <el-date-picker
@@ -600,22 +780,8 @@
               style="width: 100%"
             />
           </el-form-item>
-          <el-form-item label="任务模板" prop="template_code">
-            <el-select v-model="createForm.template_code" style="width: 100%">
-              <el-option v-for="t in templates" :key="t.code" :label="t.name || t.label || t.code" :value="t.code">
-                <div class="tpl-opt">
-                  <span>{{ t.name || t.label || t.code }}</span>
-                  <span class="text-3">{{ t.description || '' }}</span>
-                </div>
-              </el-option>
-            </el-select>
-          </el-form-item>
           <el-form-item label="说明">
-            <el-input v-model="createForm.description" type="textarea" :rows="3" placeholder="补充说明（可选，AI 生成初稿时会作为上下文）" />
-          </el-form-item>
-          <el-form-item label="AI 生成初稿">
-            <el-switch v-model="createForm.ai_generate" />
-            <span class="text-3" style="margin-left: 8px">AI 不可用时后端自动降级为定式模板</span>
+            <el-input v-model="createForm.description" type="textarea" :rows="3" placeholder="补充说明（可选）；创建后会进入 Markdown 正文编辑器" />
           </el-form-item>
         </template>
 
@@ -697,13 +863,24 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, Close, Document, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, Close, Document, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { get, post, upload, downloadFile } from '@/api/http'
 import { listAllProjects, listPhases, projectNameMap, taskTitleWithProject, type Project, type ProjectPhase } from '@/api/project'
+import {
+  aiDraftTask,
+  categoryPath,
+  listTaskCategories,
+  renderTaskCategory,
+  taskCategoryStats,
+  type TaskCategory,
+  type TaskCategoryStat,
+  type TaskCategoryType,
+  type TaskCategoryVariable,
+} from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -717,7 +894,14 @@ import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
 import ImageTaskDialog from '@/views/task/ImageTaskDialog.vue'
 
 import { useAuthStore } from '@/stores/auth'
-import { SEVERITY_HELP, SEVERITY_OPTIONS, TASK_ACTIVE_STATUSES, TASK_STATUS, TASK_TYPES } from '@/utils/constants'
+import {
+  SEVERITY_HELP,
+  SEVERITY_OPTIONS,
+  TASK_ACTIVE_STATUSES,
+  TASK_CATEGORY_TYPE_OPTIONS,
+  TASK_CATEGORY_TYPE_TAG,
+  TASK_STATUS,
+} from '@/utils/constants'
 import { dueText, fmtDate, fmtTime, isOverdue } from '@/utils/format'
 
 interface TaskRow {
@@ -741,6 +925,12 @@ interface TaskRow {
   assignee_id?: number | null
   assignee_name?: string | null
   rejected_count?: number
+  /** 任务分类（docs/22 §4.4：列表 join 一次，**不再有旧的 `category` 字段**） */
+  category_id?: number | null
+  category_code?: string | null
+  category_name?: string | null
+  category_type?: string | null
+  category_path?: string | null
   progress_info?: { percent: number; stage: string; subtask_total: number; subtask_done: number }
   last_progress?: { id: number; action: string; action_label: string; actor_name: string; content?: string | null; created_at: string } | null
 }
@@ -821,9 +1011,213 @@ function sortParam(): string {
 const statusList = ref<string[]>([...TASK_ACTIVE_STATUSES, 'resolved'])
 /** 只看「待我处理」（与我的人有关且状态等我推进） */
 const actionableOnly = ref(false)
-const typeFilter = ref<'all' | 'ops' | 'project'>((route.query.type as any) || 'all')
-/** 本期 project 类型无数据时置灰（§3.4）：有数据后自动可点 */
-const projectDisabled = ref(false)
+
+/* ================================================================ 任务分类（docs/22 §5）
+ * 分类是建单的**第一位**（选分类即决定任务类型），列表里也是筛选维度与展示列。
+ * 一级（运维任务 / 专项任务）只做中文展示，代号 `ops/project` 不出现在界面上（F1）。
+ */
+const categoryOptions = ref<TaskCategory[]>([])
+const catLoading = ref(false)
+
+/** 两级分类下拉的选项（`value` 用 id；一级的 value 用 task_type 字符串，见 `onCategoryFilterChange`） */
+const categoryCascaderOptions = computed(() => {
+  return TASK_CATEGORY_TYPE_OPTIONS.map((t) => ({
+    // 一级节点：value 留空，由 `CASCADER_PROPS` 的 `children` 展开
+    value: t.value,
+    label: t.label,
+    description: t.help,
+    children: categoryOptions.value
+      .filter((c) => c.task_type === t.value)
+      .map((c) => ({
+        value: c.id,
+        label: c.name,
+        description: c.description || (c.enabled ? '' : '已停用'),
+        disabled: !c.enabled,
+        task_type: c.task_type,
+        raw: c,
+      })),
+  }))
+})
+
+/** 允许只选到一级（= 按任务类型筛）；叶子允许选到停用分类（存量任务还要看/还要显示） */
+const CASCADER_PROPS = {
+  expandTrigger: 'hover',
+  emitPath: true,
+  checkStrictly: true,
+} as const
+
+/** 筛选用的 cascader 值：`[task_type]` 或 `[task_type, category_id]` */
+const categoryFilter = ref<(string | number)[]>([])
+/** 来自 URL 的纯类型筛选（`?category_type=ops`，工作台/看板链接会带） */
+const categoryTypeFilter = ref<TaskCategoryType | null>(((route.query.category_type as any) || null) as TaskCategoryType | null)
+/** 「任务类型」快捷筛选（只选到一级）：与 `categoryTypeFilter` 同一口径，双向同步 */
+const categoryTypeQuick = computed<TaskCategoryType | null>({
+  get: () => categoryTypeFilter.value,
+  set: (v) => {
+    categoryTypeFilter.value = v || null
+  },
+})
+
+function onTypeQuickChange() {
+  // 快捷筛选只选到一级：清掉二级分类，cascader 同步显示为一级
+  query.category_id = undefined
+  categoryFilter.value = categoryTypeFilter.value ? [categoryTypeFilter.value] : []
+  syncCategoryQuery()
+  reload()
+}
+
+async function loadCategories() {
+  catLoading.value = true
+  try {
+    // 建单下拉 / 筛选都要能看到停用分类（存量任务显示「已停用」，但不允许新选）
+    const list = await listTaskCategories({ include_disabled: true }).catch(() => [] as TaskCategory[])
+    categoryOptions.value = Array.isArray(list) ? list : ((list as any)?.items || [])
+  } finally {
+    catLoading.value = false
+  }
+}
+
+/** 分类名（列表行可能只有 id，兜底用本地分类表；后端已给 `category_name`） */
+function categoryNameOf(row: any): string {
+  if (row?.category_name) return row.category_name
+  if (row?.category_id) return categoryOptions.value.find((c) => c.id === Number(row.category_id))?.name || ''
+  return ''
+}
+
+/** 建单弹窗里当前选中分类的一句话说明（显示在下拉下方，F1：让用户一眼知道选的是哪一类工作） */
+const createCategoryHelp = computed(() => {
+  const id = pickCategoryId(createForm.category_id)
+  const cat = id ? categoryOptions.value.find((c) => c.id === id) : null
+  if (!cat) {
+    const typeOpt = TASK_CATEGORY_TYPE_OPTIONS.find((t) => t.value === createForm.task_type)
+    return typeOpt ? `${typeOpt.label}：${typeOpt.help}。选好具体分类后，问题描述会按该分类的模板自动铺好` : '请选择任务分类'
+  }
+  const typeOpt = TASK_CATEGORY_TYPE_OPTIONS.find((t) => t.value === cat.task_type)
+  const base = cat.description || typeOpt?.help || ''
+  if (!cat.enabled) return `${cat.name}（已停用：存量任务仍保留，但不建议新建）
+${base}`
+  return `${typeOpt?.label || ''} / ${cat.name}${base ? '：' + base : ''}`
+})
+
+/** cascader 的 value：可能是 `[一级, 二级]`、`[二级]`，也可能是直接的数字 id（选中 `checkStrictly` 时） */
+function pickCategoryId(v: any): number | null {
+  if (v == null || v === '') return null
+  if (Array.isArray(v)) {
+    const last = v[v.length - 1]
+    // 只选到一级（值是 task_type 字符串）→ 还没有具体分类
+    return typeof last === 'number' || /^\d+$/.test(String(last)) ? Number(last) : null
+  }
+  return typeof v === 'number' || /^\d+$/.test(String(v)) ? Number(v) : null
+}
+
+function findCategory(id: number | null): TaskCategory | null {
+  return id ? categoryOptions.value.find((c) => c.id === Number(id)) || null : null
+}
+
+/* ------------------------------------------------ 分类统计 KPI 条（docs/22 §4.5.2） */
+/**
+ * 是否显示列表页顶部的「按任务分类统计」KPI 条。
+ *
+ * 2026-12-09 用户明确要求隐藏（"没用"）：**只关入口，不删实现**——
+ * `/task-categories/stats` 接口、KPI_GROUPS、卡片样式全部保留，改回 `true` 即可恢复。
+ * 原需求（docs/22 §4.5.2）本身是"要分类统计"，但真实使用中它占掉首屏一大块；
+ * 分类分布仍可在数据看板里用 `task.category_stats` 组件查看。
+ */
+const SHOW_CATEGORY_STATS_KPI = false
+// ⚠️ `ref` 与后面的 `KPI_GROUPS` / `applyCategoryFilter` 等即使开关关闭也必须保留：
+//   模板里仍有 `v-if` 引用它们，删掉会让 vue-tsc / 运行时一起报错（恢复开关时还得再写一遍）。
+/* eslint-disable @typescript-eslint/no-unused-vars */
+
+const statsRows = ref<TaskCategoryStat[]>([])
+const statsTotal = ref(0)
+const statsReady = ref(false)
+
+async function loadStats() {
+  // 开关关闭时**不再请求** `/task-categories/stats`，避免每次筛选都白跑一次接口
+  if (!SHOW_CATEGORY_STATS_KPI) return
+  try {
+    const res = await taskCategoryStats({
+      status: statusList.value.length ? statusList.value.join(',') : null,
+      category_id: query.category_id || null,
+      keyword: query.keyword || null,
+    }).catch(() => ({ items: [], total: 0 }))
+    statsRows.value = (res?.items || []) as TaskCategoryStat[]
+    statsTotal.value = Number(res?.total || 0)
+    statsReady.value = true
+  } catch {
+    statsReady.value = false
+  }
+}
+
+/** KPI 按一级分组（运维任务 / 专项任务）；没有统计的组不显示 */
+const KPI_GROUPS = computed(() =>
+  TASK_CATEGORY_TYPE_OPTIONS.map((t) => ({
+    ...t,
+    stats: statsRows.value.filter((s) => s.task_type === t.value),
+  })).filter((g) => g.stats.length > 0),
+)
+
+/** 点 KPI 卡片 = 直接按该分类筛选（再点一次取消） */
+function applyCategoryFilter(s: TaskCategoryStat) {
+  if (query.category_id === s.category_id) return clearCategoryFilter()
+  query.category_id = s.category_id
+  categoryTypeFilter.value = null
+  categoryFilter.value = [s.task_type, s.category_id]
+  syncCategoryQuery()
+  reload()
+}
+
+function clearCategoryFilter() {
+  query.category_id = undefined
+  categoryTypeFilter.value = null
+  categoryFilter.value = []
+  syncCategoryQuery()
+  reload()
+}
+
+/** 两级分类筛选变化：选到二级 → `category_id`；只选到一级 → `category_type` */
+function onCategoryFilterChange(val: any) {
+  const arr: (string | number)[] = Array.isArray(val) ? val : val == null ? [] : [val]
+  if (!arr.length) {
+    query.category_id = undefined
+    categoryTypeFilter.value = null
+  } else {
+    // 一级值一定是 task_type 字符串（'ops' / 'project'）
+    const type = arr.find((x) => x === 'ops' || x === 'project') as TaskCategoryType | undefined
+    const id = arr.length > 1 ? pickCategoryId(arr[arr.length - 1]) : null
+    query.category_id = id || undefined
+    categoryTypeFilter.value = id ? null : type || null
+  }
+  syncCategoryQuery()
+  reload()
+}
+
+/** 分类筛选写进 URL：刷新 / 分享链接保持同一视图 */
+function syncCategoryQuery() {
+  router.replace({
+    query: {
+      ...route.query,
+      category_id: query.category_id ? String(query.category_id) : undefined,
+      category_type: categoryTypeFilter.value || undefined,
+    },
+  })
+}
+
+/** 从 URL 恢复分类筛选（首屏 / 浏览器前进后退） */
+function restoreCategoryFilterFromQuery() {
+  const qid = route.query.category_id
+  const qtype = route.query.category_type as string | undefined
+  if (qid) {
+    const id = Number(qid)
+    const cat = findCategory(id)
+    query.category_id = id
+    categoryFilter.value = cat ? [cat.task_type, id] : []
+  } else if (qtype === 'ops' || qtype === 'project') {
+    categoryTypeFilter.value = qtype
+    categoryFilter.value = [qtype]
+  }
+}
+
 const groupFilter = ref<'all' | 'active' | 'overdue'>('all')
 const collapseAll = ref(false)
 const collapsedKeys = ref<Set<string>>(new Set())
@@ -833,7 +1227,6 @@ const userOptionsAll = ref<UserOption[]>([])
 const userLoading = ref(false)
 const resourceOptions = ref<{ id: number; label: string }[]>([])
 const resLoading = ref(false)
-const templates = ref<any[]>([])
 
 const creating = ref(false)
 const createVisible = ref(false)
@@ -879,16 +1272,17 @@ async function loadPhases(projectId?: number | null) {
 
 const formRef = ref()
 const createForm = reactive<any>({
+  /** 当前任务类型（由「所选分类的一级」决定，不再让用户单独选） */
   task_type: 'ops',
+  /** cascader 的值：`[task_type, category_id]` */
+  category_id: [],
   title: '',
-  template_code: '',
   priority: 'P2',
   owner_id: undefined,
   collaborator_ids: [],
   resource_id: undefined,
   due_at: defaultDueAt(),
   description: '',
-  ai_generate: true,
   // docs/18（D5 / D10 / §13.4）
   reporter_name: '',
   receive_by_self: true,
@@ -896,6 +1290,185 @@ const createForm = reactive<any>({
   problem: '',
   file_ids: [] as number[],
 })
+
+/* ------------------------------------------------ 建单：分类模板铺正文（docs/22 §5.2 核心） */
+/**
+ * **上一次由模板带出的正文快照**。
+ *
+ * 用户切分类时，只替换这一段，用户在手写区补充的内容原样保留 —— 否则会出现
+ * "把我写的字冲掉了"（方案里专门点名的坑）。同时在 textarea 里保留这份快照的尾部作为
+ * 高亮范围（`templateRange`），让用户知道哪部分是模板、哪部分是自己写的。
+ */
+const lastTemplate = ref('')
+/** 本次渲染用的分类 id（切换分类判断"是否需要弹确认"用） */
+const renderedCategoryId = ref<number | null>(null)
+/** 分类变量值（key=变量名），随输入实时替换进正文 */
+const createVarValues = reactive<Record<string, string>>({})
+/** 当前分类声明的变量（≤5，按 template 里的出现顺序） */
+const createVars = ref<TaskCategoryVariable[]>([])
+const renderingTemplate = ref(false)
+
+/** 切换分类：调 render 拿正文，按"空则直接铺 / 有内容则确认后只替换上次模板段"处理 */
+async function onCreateCategoryChange(val: any) {
+  const id = pickCategoryId(val)
+  const cat = findCategory(id)
+  if (!cat) {
+    // 只选到一级：收掉变量区，正文不动（用户可能只是想改一级）
+    applyTaskTypeFromCategory(null)
+    return
+  }
+  // 选分类即决定任务类型（专项分类 → 专项任务，出现所属专项/所属期）
+  applyTaskTypeFromCategory(cat)
+  await applyCategoryTemplate(cat)
+}
+
+function applyTaskTypeFromCategory(cat: TaskCategory | null) {
+  const nextType: TaskCategoryType = cat?.task_type || 'ops'
+  if (createForm.task_type !== nextType) {
+    createForm.task_type = nextType
+    // 切到运维任务时清掉专项归属，避免提交了与之矛盾的字段
+    if (nextType === 'ops') {
+      createForm.project_id = undefined
+      createForm.phase_id = undefined
+    }
+  }
+}
+
+/** 把某个分类的模板渲染结果应用进「问题描述」 */
+async function applyCategoryTemplate(cat: TaskCategory) {
+  renderingTemplate.value = true
+  try {
+    const res = await renderTaskCategory(cat.id, {
+      title: createForm.title || null,
+      reporter_name: createForm.reporter_name || null,
+      due_at: createForm.due_at || null,
+    })
+    const next = String(res?.content || '')
+    const current = String(createForm.problem || '')
+    const prevTpl = lastTemplate.value
+
+    // 1) 没有任何内容 → 直接铺（最常见路径）
+    if (!current.trim()) {
+      createForm.problem = next
+    } else {
+      // 2) 已有内容：弹确认；确认后**只替换上次模板带出的那一段**，手写内容保留
+      const ok = await ElMessageBox.confirm(
+        prevTpl
+          ? '切换分类会把「按上一个分类模板带出的正文」换成新模板，你手写的内容会保留。是否继续？'
+          : '切换分类会按新模板重排问题描述，已填写的内容会保留在第 3 步生成的正文之后。是否继续？',
+        '切换分类并重排问题描述？',
+        { type: 'warning', confirmButtonText: '继续（保留我写的内容）', cancelButtonText: '保持现状' },
+      ).catch(() => false)
+      if (!ok) {
+        // 用户选了「保持现状」：分类照切，正文一个字都不动
+        lastTemplate.value = ''
+        renderedCategoryId.value = cat.id
+        setCreateVars(res?.variables, { keepValues: true })
+        return
+      }
+      if (prevTpl && current.includes(prevTpl)) {
+        // 只替换模板段，其余（手写部分）原样保留
+        createForm.problem = current.replace(prevTpl, next)
+      } else {
+        // 找不到模板段（用户全删过 / 手工改过）→ 新模板在前，原内容接在后面，不丢字
+        createForm.problem = next ? `${next}
+
+${current}` : current
+      }
+    }
+
+    lastTemplate.value = next
+    renderedCategoryId.value = cat.id
+    // 变量控件：保留已填的值（同名变量的值在切分类后依然有效），并按新模板重新填充
+    setCreateVars(res?.variables, { keepValues: true })
+    applyVarValues()
+  } catch {
+    // http.ts 已 toast；不清空用户已写内容
+  } finally {
+    renderingTemplate.value = false
+  }
+}
+
+/** 设置变量列表；`keepValues` 时保留同名变量的已填值 */
+function setCreateVars(vars: TaskCategoryVariable[] | undefined, opts: { keepValues?: boolean } = {}) {
+  const list = (vars || []).slice(0, 5)
+  const old = opts.keepValues ? { ...createVarValues } : {}
+  createVars.value = list
+  for (const k of Object.keys(createVarValues)) delete createVarValues[k]
+  for (const v of list) createVarValues[v.name] = old[v.name] ?? ''
+}
+
+/**
+ * 变量值变化 → 实时替换进「问题描述」里的 `{{ name }}` 占位符。
+ * **只动占位符，不动用户其它编辑**：替换在最新内容上做正则替换，而不是"重新渲染整段正文"。
+ */
+const varTouched = ref(false)
+function applyVarValues() {
+  if (!createVars.value.length) return
+  varTouched.value = true
+  let text = String(createForm.problem || '')
+  for (const v of createVars.value) {
+    const value = String(createVarValues[v.name] ?? '').trim()
+    const re = new RegExp(`\\{\\{\\s*${v.name}\\s*\\}\\}`, 'g')
+    text = text.replace(re, value)
+  }
+  // 变量内容更新后，模板快照也同步（否则下次切换分类时"模板段"对不上，会把用户填写的内容再叠一遍）
+  if (lastTemplate.value) {
+    let tpl = lastTemplate.value
+    for (const v of createVars.value) {
+      const value = String(createVarValues[v.name] ?? '').trim()
+      tpl = tpl.replace(new RegExp(`\\{\\{\\s*${v.name}\\s*\\}\\}`, 'g'), value)
+    }
+    lastTemplate.value = tpl
+  }
+  if (text !== createForm.problem) createForm.problem = text
+}
+
+/* ------------------------------------------------ 建单：AI 一句话起稿（docs/22 §5.2 第 7 条） */
+const aiBrief = ref('')
+const aiDrafting = ref(false)
+
+async function runCreateAiDraft() {
+  const brief = aiBrief.value.trim()
+  if (!brief) return ElMessage.warning('先用一句话说明要办什么事')
+  aiDrafting.value = true
+  try {
+    const res = await aiDraftTask({
+      brief,
+      category_id: pickCategoryId(createForm.category_id) || undefined,
+      task_type: createForm.task_type as TaskCategoryType,
+    })
+    if (res?.title) createForm.title = res.title
+    if (res?.content) {
+      /*
+       * AI 起稿写进「问题描述」，遵循与切换分类**完全相同**的替换规则：
+       * 正文里的模板快照段被 AI 草稿替换，用户手写的内容原样保留。
+       * 这样"AI 起稿后再切分类"不会出现两份内容叠在一起。
+       */
+      const tpl = lastTemplate.value
+      const current = String(createForm.problem || '')
+      if (tpl && current.includes(tpl)) {
+        createForm.problem = current.replace(tpl, res.content)
+        lastTemplate.value = res.content
+      } else if (current.trim()) {
+        createForm.problem = `${res.content}\n\n${current}`
+        lastTemplate.value = res.content
+      } else {
+        createForm.problem = res.content
+        lastTemplate.value = res.content
+      }
+    }
+    if (res?.degraded) {
+      ElMessage.warning('AI 不可用，已按该分类的内置骨架生成初稿，请手工补充细节')
+    } else {
+      ElMessage.success('AI 已生成初稿，可直接修改')
+    }
+  } catch {
+    /* http.ts 已 toast */
+  } finally {
+    aiDrafting.value = false
+  }
+}
 
 /** 切换专项 → 清空已选期并重新拉该专项的期列表 */
 function onProjectPick() {
@@ -921,12 +1494,16 @@ function defaultDueAt(): string {
 const rules = computed(() => {
   const isOps = createForm.task_type === 'ops'
   return {
+    // 分类必填（后端 `TaskCreateIn.category_id` 无默认值，缺了直接 422）
+    category_id: [{ required: true, message: '请选择任务分类', trigger: 'change' }],
     title: [{ required: true, message: '请输入标题', trigger: 'blur' }],
     priority: [{ required: true, message: '请选择优先级', trigger: 'change' }],
     // 运维任务结构化字段必填（docs/18 §13.4）
     reporter_name: isOps ? [{ required: true, message: '请填写提出人', trigger: 'blur' }] : [],
     problem: isOps ? [{ required: true, message: '请填写问题描述', trigger: 'blur' }] : [],
     due_at: isOps ? [{ required: true, message: '请选择截止时间', trigger: 'change' }] : [],
+    // 专项分类：必须挂在某个专项下（docs/22 §5.2）
+    project_id: !isOps ? [{ required: true, message: '请选择所属专项（没有专项请先创建）', trigger: 'change' }] : [],
   }
 })
 
@@ -938,6 +1515,8 @@ const query = reactive<any>({
   owner_id: undefined,
   reporter_name: '',
   my_role: undefined,
+  /** 分类筛选（docs/22 §4.4：列表支持 `category_id`；一级用 `category_type`） */
+  category_id: undefined as number | undefined,
 })
 
 /* ------------------------------------------------------------------ 列表 */
@@ -949,7 +1528,9 @@ async function load() {
     if (query.keyword) params.keyword = query.keyword
     if (query.owner_id) params.owner_id = query.owner_id
     if (statusList.value.length) params.status = statusList.value.join(',')
-    if (typeFilter.value !== 'all') params.task_type = typeFilter.value
+    // 分类筛选（docs/22 §4.4）：二级按 category_id、一级按 category_type
+    if (query.category_id) params.category_id = query.category_id
+    else if (categoryTypeFilter.value) params.category_type = categoryTypeFilter.value
     if (query.reporter_name) params.reporter_name = query.reporter_name
     if (query.my_role) params.my_role = query.my_role
     if (scopeMode.value === 'mine') params.mine = true
@@ -957,17 +1538,12 @@ async function load() {
     const res = await get<any>('/tasks', params).catch(() => ({ items: [], total: 0 }))
     rows.value = res.items || []
     total.value = res.total || 0
-    // 本期「专项任务」无数据时置灰（§3.4）；一旦拉到 project 数据就放开
-    if ((res.items || []).some((r: TaskRow) => r.task_type === 'project')) projectDisabled.value = false
+    // KPI 条与列表同口径：筛选一变（状态/关键词/分类）统计也跟着变（静默刷新，不阻塞列表）
+    void loadStats()
   } finally {
     loading.value = false
     firstLoading.value = false
   }
-}
-
-function onTypeChange() {
-  router.replace({ query: { ...route.query, type: typeFilter.value === 'all' ? undefined : typeFilter.value } })
-  reload()
 }
 
 /** 最近进展：后端返回的最后一条处理记录 */
@@ -1541,24 +2117,47 @@ async function searchResources(kw: string) {
 }
 
 /* ------------------------------------------------------------------ 新建 */
+/**
+ * 打开建单弹窗（docs/22 §5.2「默认值」）：默认选中「运维任务 / 其他工作」，
+ * 但**不自动预填正文**（`ops_other` 的模板为空）——避免用户没选分类就被塞一段模板。
+ */
 function openCreate() {
+  if (!categoryOptions.value.length) {
+    // 分类加载失败/还没拉到：先拉一次，避免下拉是空的
+    void loadCategories()
+  }
   createVisible.value = true
-  if (!createForm.template_code && templates.value.length) createForm.template_code = templates.value[0].code
+  const other = defaultCategory()
+  if (other && !pickCategoryId(createForm.category_id)) {
+    createForm.category_id = [other.task_type, other.id]
+    applyTaskTypeFromCategory(other)
+    // 兜底分类正文模板为空：不调 render，保持问题描述为空
+    if (!String(other.content_template || '').trim()) {
+      lastTemplate.value = ''
+      renderedCategoryId.value = other.id
+      setCreateVars([], { keepValues: false })
+    }
+  }
+}
+
+/** 默认分类：运维任务下的「其他工作」（code `ops_other`）；找不到就取第一个启用的运维分类 */
+function defaultCategory(): TaskCategory | null {
+  const ops = categoryOptions.value.filter((c) => c.task_type === 'ops' && c.enabled)
+  return ops.find((c) => c.code === 'ops_other') || ops[0] || null
 }
 
 function resetCreate() {
   formRef.value?.clearValidate?.()
   Object.assign(createForm, {
     task_type: 'ops',
+    category_id: [],
     title: '',
-    template_code: '',
     priority: 'P2',
     owner_id: undefined,
     collaborator_ids: [],
     resource_id: undefined,
     due_at: defaultDueAt(),
     description: '',
-    ai_generate: true,
     reporter_name: '',
     receive_by_self: true,
     assignee_id: undefined,
@@ -1566,6 +2165,15 @@ function resetCreate() {
     file_ids: [],
   })
   problemAttachments.value = []
+  // 模板快照/变量值必须一起清，否则下一次建单会拿上一次的快照去"替换"
+  lastTemplate.value = ''
+  renderedCategoryId.value = null
+  createVars.value = []
+  for (const k of Object.keys(createVarValues)) delete createVarValues[k]
+  aiBrief.value = ''
+  varTouched.value = false
+  createForm.project_id = undefined
+  createForm.phase_id = undefined
 }
 
 /* ------------------------------------------------ 问题描述附件（v1.8）
@@ -1679,12 +2287,19 @@ async function onOpenAttachment(f: Attachment) {
 async function doCreate() {
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid) return
+  // 兜底：cascader 只选到一级时 pickCategoryId 为 null，表单校验已拦，这里再防一次
+  const categoryId = pickCategoryId(createForm.category_id)
+  const cat = findCategory(categoryId)
+  if (!categoryId || !cat) return ElMessage.warning('请选择具体的任务分类（一级只是分组，要选到二级）')
+  if (!cat.enabled) return ElMessage.warning(`分类「${cat.name}」已停用，不能用于新建任务`)
   creating.value = true
   try {
     const isOps = createForm.task_type === 'ops'
     const payload: Record<string, unknown> = {
       title: createForm.title,
-      task_type: createForm.task_type,
+      // docs/22 §4.4：建单 `category_id` 必填，**task_type 取自所选分类**
+      category_id: categoryId,
+      task_type: cat.task_type,
       priority: createForm.priority,
       collaborator_ids: createForm.collaborator_ids?.length ? createForm.collaborator_ids : undefined,
       resource_id: createForm.resource_id || undefined,
@@ -1701,15 +2316,16 @@ async function doCreate() {
       payload.assignee_id = createForm.receive_by_self ? createForm.assignee_id || undefined : undefined
       payload.file_ids = createForm.file_ids
     } else {
-      payload.template_code = createForm.template_code || undefined
-      payload.ai_generate = createForm.ai_generate
+      // docs/22 §5.2：专项任务**删除 template_code / ai_generate**（模板已并入分类）
       payload.description = createForm.description || undefined
+      payload.content_md = createForm.description || undefined
     }
     const res = await post<any>('/tasks', payload)
     createVisible.value = false
-    ElMessage.success(res?.ai_generated ? '任务已创建，AI 初稿已生成' : '任务已创建')
+    ElMessage.success('任务已创建')
     if (res?.id) router.push(`/task/${res.id}`)
     else load()
+    void loadStats()
   } catch {
     /* 拦截器已提示 */
   } finally {
@@ -1717,18 +2333,45 @@ async function doCreate() {
   }
 }
 
+/** 用户改标题/提出人/截止日期后，重新按分类渲染模板（只影响"还没手写任何内容"的场景） */
+function refreshTemplateIfUntouched() {
+  if (!renderedCategoryId.value || varTouched.value) return
+  const cat = findCategory(renderedCategoryId.value)
+  if (!cat || !String(cat.content_template || '').trim()) return
+  void applyCategoryTemplate(cat)
+}
+
+/**
+ * 标题 / 提出人 / 截止日期变化 → 重新渲染模板，让 `{{title}}`、`{{reporter}}`、`{{due_date}}`
+ * 这些**系统变量**在建单弹窗里就能看到真实值（用户填了标题，"问题描述"顶部不再是空标题）。
+ * 用户已经动过变量或手写过内容时不动（避免冲掉他写的东西）。
+ */
+watch(
+  () => [createForm.title, createForm.reporter_name, createForm.due_at, createVisible.value],
+  ([title, reporter, due, visible], old) => {
+    if (!visible) return
+    const o = (old || []) as any[]
+    if (o[3] === false) {
+      // 刚打开弹窗：默认分类已经铺过，不需要再渲染
+      return
+    }
+    void title
+    void reporter
+    void due
+    refreshTemplateIfUntouched()
+  },
+)
+
 onMounted(async () => {
   void loadProjects() // 需求 4c：一次拉全量专项，填标题前缀映射 + 建单下拉
   if (route.query.view === 'group') viewMode.value = 'group'
   if (route.query.status) statusList.value = String(route.query.status).split(',')
+  // 分类先拉：URL 里的分类筛选要靠它还原 cascader 的级联路径
+  await loadCategories()
+  restoreCategoryFilterFromQuery()
   await Promise.all([
     load(),
-    (async () => {
-      templates.value = await get<any>('/task-templates', undefined, true)
-        .then((r: any) => (Array.isArray(r) ? r : r?.items || []))
-        .catch(() => [])
-      createForm.template_code = templates.value[0]?.code || 'inspect_handling'
-    })(),
+    loadStats(),
     (async () => {
       userOptionsAll.value = await fetchUserOptions()
       userOptions.value = userOptionsAll.value
@@ -1797,6 +2440,160 @@ onMounted(async () => {
 .ai-flag { color: var(--dsj-success); vertical-align: -2px; margin-right: 4px; }
 :deep(.row-overdue td) { background: #fffafa; }
 .tpl-opt { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+/* 分类级联项：名称 + 右侧小字说明（F1） */
+.cascader-opt { width: 100%; min-width: 220px; }
+/* 列表「任务分类」列：标签不换行、超长省略（分类路径可能较长） */
+.cat-cell {
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+/* ---------------- 分类统计 KPI 条（docs/22 §4.5.2） ----------------
+ * F2 对齐铁律：这是「同一排的卡片」——卡片等高、文字基线对齐。
+ *   · 外层 `.ckg-cards` 用 flex + `align-items: stretch`；
+ *   · `.ck-card` 自己 `height:100%` + 纵向 `space-between`；
+ *   · 名称行与每个数字行都给了最小行高，所以名称一行/两行都不会让同一排高低不齐。
+ * 间距只靠 `gap`，卡片上不要再加 margin（否则第 2 张起会被 `.card + .card` 推下去）。
+ */
+.cat-kpi {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+}
+.cat-kpi-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  .ck-title { font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+  .ck-info { color: var(--dsj-text-3); cursor: help; }
+  .ck-total { font-size: 12px; margin-left: auto; white-space: nowrap; }
+}
+.cat-kpi-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  & + & { margin-top: 10px; }
+}
+.ckg-label {
+  flex: 0 0 auto;
+  width: 96px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  font-size: 12px;
+}
+.ckg-cards {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  /* 固定 6 列：12 个分类正好两排，每排等高（不用 auto-fit 避免宽度变化时忽高忽低） */
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  align-items: stretch;
+}
+.ck-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+  min-height: 84px;
+  padding: 8px 10px;
+  border: 1px solid var(--dsj-border-soft);
+  border-radius: var(--dsj-radius-sm);
+  background: #fbfcfe;
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+  &:hover { border-color: var(--dsj-primary); background: #fff; box-shadow: var(--dsj-shadow); }
+  &.active { border-color: var(--dsj-primary); background: var(--dsj-primary-soft, #eef3ff); }
+  /* 停用分类：灰显但照常统计（历史数据要能看见） */
+  &.disabled { opacity: 0.72; background: #fafafa; }
+}
+.ck-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsj-text-1);
+  line-height: 18px;
+  min-height: 18px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  .ck-off { flex: 0 0 auto; transform: scale(0.9); transform-origin: left center; }
+}
+.ck-nums {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+}
+.ck-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 18px;
+  .ck-k { font-size: 11px; color: var(--dsj-text-3); }
+  .ck-v { font-size: 14px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; }
+}
+@media (max-width: 1280px) {
+  .ckg-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .cat-kpi-group { flex-direction: column; }
+  .ckg-label { width: auto; flex-direction: row; align-items: center; padding-top: 0; }
+  .ckg-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
+}
+
+/* ---------------- 建单：分类变量填空区（docs/22 §5.2 第 3 条） ---------------- */
+.var-fill {
+  width: 100%;
+  margin-bottom: 6px;
+  padding: 8px 10px;
+  border: 1px dashed #c7d6ff;
+  border-radius: var(--dsj-radius-sm);
+  background: #f7f9ff;
+}
+.var-fill-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsj-text-2);
+  margin-bottom: 6px;
+  .el-icon { color: var(--dsj-text-3); cursor: help; }
+}
+.var-fill-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.var-fill-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.vf-label {
+  font-size: 12px;
+  color: var(--dsj-text-2);
+  line-height: 16px;
+  .req { color: var(--dsj-danger); margin-left: 2px; }
+}
+
+/* 建单：AI 起稿一行 */
+.ai-draft-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 6px;
+  .el-button { flex: 0 0 auto; }
+}
 
 /* 按人分组 */
 .person-card { padding: 0; margin-bottom: 12px; overflow: hidden; }

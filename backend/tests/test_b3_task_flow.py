@@ -26,7 +26,16 @@ BASE = "/api/v1"
 
 def _create_task(ctx, who="alice", **payload):
     # docs/18 D13：本文件覆盖 Markdown 正文 + 编辑锁链路（专项任务），显式指定 task_type=project
-    body = {"title": "华东区订单表更新延迟", "priority": "P1", "template_code": "inspect_handling", "task_type": "project"}
+    # docs/22（任务分类改造）：建单**必填 category_id**，这里用「专项任务 / 其他工作」兜底分类；
+    # `template_code` 入参已删除（降级为审计快照，由分类 code 自动写入）
+    body = {
+        "title": "华东区订单表更新延迟",
+        "priority": "P1",
+        "task_type": "project",
+        # 用「专项任务 / 专项治理」：**有正文模板**的分类，覆盖"渲染初稿"链路
+        # （「其他工作」兜底分类刻意不预填正文，docs/22 §3.2）
+        "category_id": ctx.categories["project_governance"],
+    }
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
@@ -42,9 +51,13 @@ def test_create_task_renders_template_and_owner_member(b3):
     assert out["task_no"].startswith("TSK-")
     assert out["status"] == "open"
     assert out["content_version"] == 0
-    # 模板渲染初稿：章节齐全、无未替换变量
-    assert "## 一、概述" in out["content_md"] and "## 四、结果" in out["content_md"]
+    # 分类正文模板渲染初稿（docs/22 §3.4「专项治理」四段式）：章节齐全、无未替换变量
+    assert "#### 背景" in out["content_md"] and "#### 治理范围" in out["content_md"]
     assert "{{" not in out["content_md"]
+    # 分类信息随任务返回（§4.4 的 5 个 category_* 字段）
+    assert out["category_id"] == b3.categories["project_governance"]
+    assert out["category_path"] == "专项任务 / 专项治理"
+    assert out["category_type"] == "project"
     # 主责人自动进成员表
     assert [m["user_id"] for m in out["members"]] == [b3.users["alice"]["id"]]
     assert out["edit_lock"] is None
@@ -222,15 +235,15 @@ def test_save_version_diff_and_restore(b3):
     token = api_ok(b3.client().post(f"{BASE}/tasks/{tid}/lock", headers=b3.headers("alice")))["lock_token"]
     h = b3.headers("alice")
 
-    # v1：正文追加经过
-    md1 = task["content_md"].replace("## 三、经过", "## 三、经过\n\n- 09:10 发现延迟，已通知上游", 1)
+    # v1：正文追加经过（docs/22 起专项任务正文来自**分类模板**：治理范围/推进计划/风险与结论）
+    md1 = task["content_md"].replace("#### 治理范围", "#### 治理范围\n\n- 09:10 发现延迟，已通知上游", 1)
     v1 = api_ok(
         b3.client().put(f"{BASE}/tasks/{tid}", json={"content_md": md1, "lock_token": token, "base_version": 0, "summary": "补充经过"}, headers=h)
     )
     assert v1["content_version"] == 1 and v1["edit_log_id"]
 
     # v2
-    md2 = md1.replace("## 四、结果", "## 四、结果\n\n- 09:40 重跑补数完成，延迟恢复", 1)
+    md2 = md1.replace("#### 风险与结论", "#### 风险与结论\n\n- 09:40 重跑补数完成，延迟恢复", 1)
     v2 = api_ok(
         b3.client().put(f"{BASE}/tasks/{tid}", json={"content_md": md2, "lock_token": token, "base_version": 1, "summary": "补充结果"}, headers=h)
     )
@@ -296,7 +309,7 @@ def test_status_flow_requires_note_on_resolve(b3):
 
     ok = api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "resolved", "note": "重跑补数完成"}, headers=h))
     assert ok["status"] == "resolved" and ok["resolved_at"]
-    # 处理结论写进"四、结果"章节
+    # 处理结论写进「## 处理结果」章节（docs/22 §4.8：append_to_result_section 迁到 categories.py）
     detail = api_ok(b3.client().get(f"{BASE}/tasks/{tid}", headers=h))
     assert "重跑补数完成" in detail["content_md"]
 
@@ -377,13 +390,26 @@ def test_create_task_from_alert_service_entry(b3):
         )
 
         # docs/18 D13：Markdown 正文属于专项任务；ops 任务改结构化字段
-        task = create_task_from_alert(db, alert, alice, collaborator_ids=[b3.users["alice"]["id"]], task_type="project")
+        # docs/22 §4.4：预警类别 → 默认任务分类（NO_UPDATE → 运维任务/运维巡检 ops_inspection）；
+        # 这里显式传「专项任务 / 其他工作」以继续覆盖 Markdown 正文链路
+        task = create_task_from_alert(
+            db,
+            alert,
+            alice,
+            collaborator_ids=[b3.users["alice"]["id"]],
+            category_id=b3.categories["project_governance"],
+            task_type="project",
+        )
         db.commit()
         assert task.source == "alert"
         assert task.owner_id == b3.users["bob"]["id"]  # 预警处理人 → 任务主责人
         assert task.priority == "P1"  # 预警级别 → 优先级
         assert task.title == "order_detail 表 24h 未更新"
-        assert "## 一、概述" in task.content_md and "## 四、结果" in task.content_md
+        assert task.category_id == b3.categories["project_governance"]
+        assert task.template_code == "project_governance"  # 分类 code 快照（docs/22 §3.3）
+        # 分类正文模板已铺进 content_md（专项任务：渲染初稿即正文）
+        assert "#### 背景" in task.content_md and "#### 治理范围" in task.content_md
+        assert "{{" not in task.content_md
         assert task.resource_id == 101
 
         # task_alert 关联 + 活动流
@@ -402,7 +428,9 @@ def test_create_task_from_alert_service_entry(b3):
         )
         t2 = create_task_from_alert(db, alert2, None)
         db.commit()
-        assert t2.template_code == "data_repair"
+        # docs/22 §4.4：template_code 降级为**分类 code 快照**（旧「模板」已删除）；
+        # VOLUME_ABNORMAL 预警 → 默认任务分类「运维任务 / 数据治理」（ops_governance）
+        assert t2.template_code == "ops_governance"
         assert t2.owner_id == b3.users["bob"]["id"]
 
         # 未指定主责人且调用方也没传用户 → 校验错误（不静默建单）
@@ -433,10 +461,23 @@ def test_task_flow_on_mysql(mysql_db):
         id=1, username="u1", display_name="测试员", org_id=None, is_admin=True, roles=["admin"], permissions={"*"}, data_scope="ALL"
     )
     # docs/18：ops 任务不再生成 Markdown 正文（D13），编辑器链路属于专项任务 → 显式建 project 任务
-    task = task_service.create_task(db, user, title="MySQL 环境任务", priority="P2", task_type="project")
+    # docs/22：建单必填任务分类。`mysql_engine` fixture 是 `drop_all + create_all(模型)` 重建的**空库**，
+    # 不跑迁移也不跑种子，所以这里显式种 12 条内置分类（幂等），再取「专项任务 / 其他工作」
+    from app.db.seed_templates import seed_task_categories
+    from app.modules.task.categories import get_category_by_code
+
+    seed_task_categories(db)
+    db.flush()
+    # 用「专项任务 / 专项治理」：**有正文模板**的分类（下面的断言要检查渲染出的章节）；
+    # 「其他工作」兜底分类刻意不预填正文（docs/22 §3.2）
+    cat_row = get_category_by_code(db, "project", "project_governance")
+    assert cat_row is not None, "测试库缺少内置任务分类种子"
+    task = task_service.create_task(
+        db, user, title="MySQL 环境任务", priority="P2", task_type="project", category_id=int(cat_row.id)
+    )
     db.commit()
     assert task.task_no.startswith("TSK-")
-    assert "## 一、概述" in task.content_md
+    assert "#### 背景" in task.content_md
 
     lock = task_service.acquire_lock(db, user, task.id)
     db.commit()

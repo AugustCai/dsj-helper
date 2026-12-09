@@ -81,9 +81,11 @@ def test_datasource_resource_task_flow(api):
 
     # 3. 任务 + 编辑锁 + 编辑记录
     # docs/18 D13：冒烟覆盖的是 Markdown 正文 + 编辑锁链路（专项任务）
+    # docs/22：建单必填任务分类（seed_all 已写入 12 条内置分类），取一个「专项任务」分类
+    cat = api.get("/api/v1/task-categories", params={"task_type": "project"}).json()["items"][0]
     r = api.post(
         "/api/v1/tasks",
-        json={"title": "IT 冒烟任务", "template_code": "inspect_handling", "priority": "P2", "task_type": "project"},
+        json={"title": "IT 冒烟任务", "priority": "P2", "task_type": "project", "category_id": cat["id"]},
     )
     assert r.status_code in (200, 201), r.text
     task = r.json()

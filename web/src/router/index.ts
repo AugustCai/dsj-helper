@@ -44,7 +44,10 @@ const routes: RouteRecordRaw[] = [
       { path: 'board/mine', name: 'board-mine', component: () => import('@/views/board/BoardView.vue'), meta: { title: '我的看板', page_key: 'board.mine' } },
       { path: 'board/projects', name: 'board-projects', component: () => import('@/views/board/ProjectBoardView.vue'), meta: { title: '专项看板', page_key: 'board.project' } },
       { path: 'board/global', name: 'board-global', component: () => import('@/views/board/GlobalBoardView.vue'), meta: { title: '全体大板', page_key: 'board.global' } },
-      { path: 'task/templates', name: 'task-templates', component: () => import('@/views/task/TemplateView.vue'), meta: { title: '任务模板', parent: '/task/list', page_key: 'task.template' } },
+      // 任务分类（docs/22 §5.1：原「任务模板」页升级而来；页面码 task.category）
+      // 旧路径 /task/templates 保留重定向，避免收藏/旧链接 404
+      { path: 'task/categories', name: 'task-categories', component: () => import('@/views/task/CategoryView.vue'), meta: { title: '任务分类', parent: '/task/list', page_key: 'task.category' } },
+      { path: 'task/templates', redirect: (to: any) => ({ path: '/task/categories', query: to.query }) },
       { path: 'report', name: 'report', component: () => import('@/views/report/ReportView.vue'), meta: { title: '报告中心', parent: '/task/list', page_key: 'report' } },
       // ---- 运维日历与排班（docs/17）----
       { path: 'ops/calendar', name: 'ops-calendar', component: () => import('@/views/ops/CalendarView.vue'), meta: { title: '日历总览', page_key: 'ops.calendar' } },

@@ -272,7 +272,7 @@ def alert_event_to_task(db: Session, batch_id: int, user: CurrentUser, payload: 
             db,
             rep,
             user,
-            template_code=payload.get("template_code"),
+            category_id=payload.get("category_id"),
             priority=(payload.get("priority") or row.severity or "P2"),
             collaborator_ids=[int(i) for i in (payload.get("collaborator_ids") or []) if i],
             due_at=alert_service._parse_dt(payload.get("due_at")),

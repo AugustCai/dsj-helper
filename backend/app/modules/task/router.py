@@ -1,6 +1,9 @@
-"""运维任务路由（docs/10 §8）：`/api/v1/tasks*`、`/shares/{id}`、`/task-templates`、`/public/shares/*`。
+"""运维任务路由（docs/10 §8）：`/api/v1/tasks*`、`/shares/{id}`、`/task-categories*`、`/public/shares/*`。
 
-router 只做参数校验/鉴权；业务在 `service.py`，AI 在 `app.modules.ai.service`。
+router 只做参数校验/鉴权；业务在 `service.py` / `category_service.py`，AI 在 `app.modules.ai.service`。
+
+**路由顺序铁律**（AGENTS.md）：`/task-categories/stats`、`/task-categories/ai-draft` 这类静态子路径
+必须定义在 `/task-categories/{category_id}` 之前，否则 `stats` 会被当成 category_id 解析 → 422。
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from app.core.pagination import parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_action, require_admin, require_page
 from app.core.timeutil import to_utc
 from app.db.session import get_db
+from app.modules.task import category_service
 from app.modules.task import flow as flow_service
 from app.modules.task import problem_review as review_service
 from app.modules.task import subtasks as subtask_service
@@ -27,6 +31,10 @@ from app.modules.task.schemas import (
     AiSummaryIn,
     AutosaveIn,
     BatchFlowIn,
+    CategoryAiDraftIn,
+    CategoryCreateIn,
+    CategoryPatchIn,
+    CategoryUpdateIn,
     FlowAssignIn,
     FlowCancelIn,
     FlowContentIn,
@@ -52,12 +60,12 @@ from app.modules.task.schemas import (
     SubtaskBatchAssignIn,
     SubtaskSplitIn,
     SubtaskUpdateIn,
+    TaskAiDraftIn,
+    TaskCategoryChangeIn,
     TaskCreateIn,
     TaskMetaIn,
     TaskPinIn,
     TaskUpdateIn,
-    TemplateCreateIn,
-    TemplateUpdateIn,
     VersionCreateIn,
 )
 
@@ -74,6 +82,40 @@ def _aware(dt: datetime | None) -> datetime | None:
     return to_utc(dt) if dt is not None else None
 
 
+def _category_type_or_none(db: Session, category_id: int | None) -> str | None:
+    """按分类 id 反查一级（`task_type`）。
+
+    建单时「选分类即决定一级」（docs/22 §4.4）：前端不再单独提交「任务类型」radio，
+    它由所选分类的一级决定。分类不存在/查不到时返回 None，交给 `service.create_task()`
+    报 422 `CATEGORY_NOT_FOUND`（这里**不抛错**，否则会掩盖"分类不存在"这个更准确的错误）。
+    """
+    if not category_id:
+        return None
+    try:
+        row = category_service.get_category(db, int(category_id))
+    except AppError:
+        return None
+    return row.get("task_type")
+
+
+def _create_error(exc: AppError) -> AppError:
+    """把建单链路的分类错误子码**提升为顶层 `code`**（docs/22 §4.4 R5 / §4.2 错误码约定）。
+
+    `category_service.resolve_category_for_create()` 抛的是
+    `validation_error(msg, {"error": "CATEGORY_NOT_FOUND"})`，全局 handler 输出的 `code` 恒为
+    `VALIDATION_ERROR`。建单弹窗需要直接区分「分类被停用（`CATEGORY_DISABLED`，换个分类即可）」
+    与「分类不存在 / 与任务类型不一致（`CATEGORY_TYPE_MISMATCH`，前端表单有 bug）」，
+    否则只能钻进 `detail.error` 里判——与分类 CRUD 接口（`_as_category_error`）也不一致。
+    这里**只在建单入口做一次转换**，不改 `category_service`（它同时被内部调用方使用）。
+    """
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, dict):
+        code = detail.get("error")
+        if code:
+            return AppError(str(code), exc.message, exc.status_code, detail)
+    return exc
+
+
 # ====================================================================== 列表 / 创建
 @router.get("/tasks")
 def list_tasks(
@@ -85,7 +127,8 @@ def list_tasks(
     project_id: int | None = None,
     resource_id: int | None = None,
     keyword: str | None = None,
-    category: str | None = None,
+    category_id: int | None = Query(default=None, description="任务分类 id（二级分类）"),
+    category_type: str | None = Query(default=None, description="按分类一级过滤：ops / project / all"),
     task_type: str | None = Query(default=None, description="ops/project/all（默认全部）"),
     reporter_org: str | None = Query(default=None, description="反馈人所属（模糊）"),
     reporter_name: str | None = Query(default=None, description="反馈人姓名（模糊）"),
@@ -118,7 +161,8 @@ def list_tasks(
         project_id=project_id,
         resource_id=resource_id,
         keyword=keyword,
-        category=category,
+        category_id=category_id,
+        category_type=category_type,
         task_type=task_type,
         reporter_org=reporter_org,
         reporter_name=reporter_name,
@@ -145,6 +189,28 @@ def flow_meta(_: CurrentUser = Depends(require_page("task.list"))):
 
 
 
+@router.post("/tasks/ai-draft")
+async def task_ai_draft(
+    payload: TaskAiDraftIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("task.list.create")),
+):
+    """一句话 → `{title, content}`，**不落库**（建单弹窗「AI 生成」按钮，docs/22 §4.7）。
+
+    - 有 `category_id` 时按该分类模板渲染（系统变量已填、业务变量留空）；
+    - AI 不可用 → `degraded=true` + 规则骨架，**绝不阻塞建单**；
+    - 必须定义在 `/tasks/{task_id}` 之前（静态路径优先，AGENTS.md 路由约定）。
+    """
+    try:
+        out = await category_service.ai_task_draft(
+            db, current, brief=payload.brief, category_id=payload.category_id, task_type=payload.task_type
+        )
+    except AppError as exc:
+        # 分类不存在等子码提升为顶层 code（与建单接口同一口径）
+        raise _create_error(exc) from exc
+    db.commit()
+    return out
+
 @router.get("/tasks/batch/precheck")
 def batch_precheck(
     task_ids: str = Query(description="逗号分隔的任务 id（勾选的那些）"),
@@ -166,42 +232,55 @@ async def create_task(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_action("task.list.create")),
 ):
-    row = service.create_task(
-        db,
-        current,
-        title=payload.title or "",
-        priority=payload.priority,
-        template_code=payload.template_code,
-        resource_id=payload.resource_id,
-        project_id=payload.project_id,
-        phase_id=payload.phase_id,
-        owner_id=payload.owner_id,
-        collaborator_ids=payload.collaborator_ids,
-        due_at=_aware(payload.due_at),
-        category=payload.category,
-        source="alert" if payload.from_alert_id else payload.source,
-        from_alert_id=payload.from_alert_id,
-        description=payload.description,
-        status=payload.status,
-        content_md=payload.content_md,
-        ai_generate=payload.ai_generate,
-        task_type=payload.task_type,
-        reporter_name=payload.reporter_name,
-        reporter_org=payload.reporter_org,
-        reporter_contact=payload.reporter_contact,
-        reporter_user_id=payload.reporter_user_id,
-        receive_by_self=payload.receive_by_self,
-        assignee_id=payload.assignee_id,
-        file_ids=payload.file_ids,
-    )
+    row = None
+    try:
+        row = service.create_task(
+            db,
+            current,
+            title=payload.title or "",
+            priority=payload.priority,
+            category_id=payload.category_id,
+            resource_id=payload.resource_id,
+            project_id=payload.project_id,
+            phase_id=payload.phase_id,
+            owner_id=payload.owner_id,
+            collaborator_ids=payload.collaborator_ids,
+            due_at=_aware(payload.due_at),
+            source="alert" if payload.from_alert_id else payload.source,
+            from_alert_id=payload.from_alert_id,
+            description=payload.description,
+            status=payload.status,
+            content_md=payload.content_md,
+            ai_generate=payload.ai_generate,
+            # 任务类型**由分类的一级决定**（docs/22 §4.4 建单一致性）：请求体里**没传** `task_type`
+            # （Pydantic `model_fields_set` 不含它）时直接取分类一级——不能用 `payload.task_type or ...`，
+            # 那样 schema 默认值 "ops" 会占位，选专项分类却不传 task_type 会被误判成 CATEGORY_TYPE_MISMATCH。
+            # 传了则必须与分类一级一致（不一致 → 422 `CATEGORY_TYPE_MISMATCH`，由 service 校验）。
+            task_type=(
+                payload.task_type
+                if "task_type" in payload.model_fields_set
+                else (_category_type_or_none(db, payload.category_id) or "ops")
+            ),
+            reporter_name=payload.reporter_name,
+            reporter_org=payload.reporter_org,
+            reporter_contact=payload.reporter_contact,
+            reporter_user_id=payload.reporter_user_id,
+            receive_by_self=payload.receive_by_self,
+            assignee_id=payload.assignee_id,
+            file_ids=payload.file_ids,
+            category_template_values=payload.template_values,
+            allow_default_category=False,
+        )
+    except AppError as exc:
+        # 分类三项校验的子码提升为顶层 code（`CATEGORY_NOT_FOUND` / `CATEGORY_DISABLED` /
+        # `CATEGORY_TYPE_MISMATCH`），见 `_create_error()`
+        raise _create_error(exc) from exc
 
     ai_result: dict[str, Any] | None = None
     if payload.ai_generate and (row.task_type or "ops") == "project":
         from app.modules.ai import service as ai_service
 
-        ai_result = await ai_service.generate_task_draft(
-            db, row, template_code=row.template_code, user_id=current.id
-        )
+        ai_result = await ai_service.generate_task_draft(db, row, user_id=current.id)
         old_md = row.content_md or ""
         new_md = ai_result["content_md"]
         if new_md and new_md != old_md:
@@ -280,12 +359,13 @@ async def create_task_from_image(
         info=info,
         file_ids=payload.file_ids,
         priority=payload.priority or (ai_result or {}).get("priority"),
-        template_code=payload.template_code,
+        category_id=payload.category_id,
         resource_id=payload.resource_id,
         project_id=payload.project_id,
         collaborator_ids=payload.collaborator_ids,
         due_at=_aware(payload.due_at),
-        task_type=payload.task_type,
+        # 图片识别建任务默认仍是运维任务；传了分类则以其一级为准
+        task_type=payload.task_type or _category_type_or_none(db, payload.category_id) or "ops",
         receive_by_self=payload.receive_by_self,
     )
     # 反馈人所属 / 联系方式（§4.6）
@@ -990,7 +1070,7 @@ async def ai_generate(
 
     row = service.get_task_or_404(db, task_id, current)
     payload = payload or AiGenerateIn()
-    result = await ai_service.generate_task_draft(db, row, template_code=payload.template_code or row.template_code, user_id=current.id)
+    result = await ai_service.generate_task_draft(db, row, user_id=current.id)
     if payload.apply:
         old_md = row.content_md or ""
         new_md = result["content_md"]
@@ -1116,78 +1196,232 @@ def public_share_verify(token: str, payload: ShareVerifyIn, request: Request, re
     return out
 
 
-# ====================================================================== 模板
-@router.get("/task-templates")
-def list_templates(
+
+# ====================================================================== 任务分类（docs/22 §4.2）
+# ⚠️ 路由顺序：`/task-categories` 下的**静态子路径**（`stats` / `ai-draft`）必须写在
+# `/task-categories/{category_id}` 之前，否则 FastAPI 会把 "stats" 当成 category_id 解析 → 422。
+# 这与 AGENTS.md 的"静态子路径必须定义在 {id} 动态路由之前"是同一条约定（`/resources/export` 踩过）。
+#
+# 权限（docs/22 §5.5）：读接口（列表/详情/render/stats）**只要登录** —— 新建任务下拉与详情页都要用；
+# 写接口用 `task.category.write`；删除单独用 `task.category.delete`；AI 草稿单独用 `task.category.ai_draft`。
+_CATEGORY_READ = Depends(get_current_user)
+_CATEGORY_WRITE = Depends(require_action("task.category.write"))
+
+
+@router.get("/task-categories")
+def list_task_categories(
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(get_current_user),
-    include_disabled: bool = Query(default=False, description="任务模板维护页需要看到停用模板"),
-    task_type: str | None = Query(default=None, description="ops/project"),
+    _: CurrentUser = _CATEGORY_READ,
+    task_type: str | None = Query(default=None, description="一级过滤：ops / project / all"),
+    include_disabled: bool = Query(default=False, description="是否包含停用分类（维护页要看到）"),
+    keyword: str | None = Query(default=None, description="名称/编码/说明模糊搜索"),
+    grouped: bool = Query(default=False, description="true=返回按一级分组的结构（前端级联选择器用）"),
 ):
-    return service.list_templates(db, include_disabled=include_disabled, task_type=task_type)
+    """任务分类列表（新建任务下拉 / 维护页共用）。
+
+    - 默认只返回启用项（`include_disabled=false`）；
+    - 带 `task_count`（一次 GROUP BY 算出，不逐行查）；
+    - 老库迁移转出的 `custom_*` 分类是「已停用的自定义分类」（`is_system=false, enabled=false`），
+      维护页用 `include_disabled=true` 才能看到并启用它们。
+    """
+    if grouped:
+        return {"groups": category_service.grouped_categories(db, include_disabled=include_disabled)}
+    return category_service.list_categories(
+        db, task_type=task_type, include_disabled=include_disabled, keyword=keyword
+    )
 
 
-@router.get("/task-templates/{code}")
-def get_template(code: str, db: Session = Depends(get_db), _: CurrentUser = Depends(get_current_user)):
-    return service.get_template(db, code)
-
-
-@router.post("/task-templates", status_code=201)
-def create_template(
-    payload: TemplateCreateIn,
+@router.get("/task-categories/stats")
+def task_category_stats(
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_admin),
+    current: CurrentUser = _CATEGORY_READ,
+    status: str | None = Query(default=None, description="状态过滤（逗号分隔），默认全部"),
+    task_type: str | None = Query(default=None, description="按分类一级过滤：ops / project"),
+    keyword: str | None = Query(default=None, description="分类名称模糊搜索"),
+    from_: str | None = Query(default=None, alias="from", description="任务创建时间 >= from（ISO8601）"),
+    to: str | None = Query(default=None, description="任务创建时间 <= to（ISO8601）"),
 ):
-    """新建自定义模板（docs/18 §15.3）。"""
-    out = service.create_template(
+    """按分类统计（docs/22 §4.5.1）：任务数 / 未闭环 / 已关闭 / 超期 / 平均处理时长。
+
+    - 12 个内置分类**全部返回**（含 0 任务，LEFT JOIN 保证）；
+    - 数据范围走 `scope_clause`，运维人员看不到别人的任务分布；
+    - 停用分类照常统计（`enabled=false` 供前端灰显）。
+    """
+    return category_service.category_stats(
         db,
         current,
+        status=status,
+        task_type=task_type,
+        keyword=keyword,
+        from_=_aware(_parse_iso(from_)),
+        to=_aware(_parse_iso(to)),
+    )
+
+
+@router.post("/task-categories/ai-draft")
+async def task_category_ai_draft(
+    payload: CategoryAiDraftIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("task.category.ai_draft")),
+):
+    """AI 一键生成分类正文模板草稿（docs/22 §4.7）：**不落库**，前端填进编辑器由用户确认。
+
+    AI 不可用 / 未配置 / 熔断 → 规则骨架（`degraded=true`），**绝不报错阻塞**。
+    """
+    out = await category_service.ai_draft(
+        db,
+        current,
+        brief=payload.brief,
+        task_type=payload.task_type,
+        category_name=payload.category_name,
+        current_template=payload.current_template,
+        max_variables=payload.max_variables,
+    )
+    db.commit()
+    return out
+
+
+@router.get("/task-categories/{category_id}")
+def get_task_category(category_id: int, db: Session = Depends(get_db), _: CurrentUser = _CATEGORY_READ):
+    return category_service.get_category(db, category_id)
+
+
+@router.get("/task-categories/{category_id}/render")
+def render_task_category(
+    category_id: int,
+    db: Session = Depends(get_db),
+    _: CurrentUser = _CATEGORY_READ,
+    title: str = Query(default="", description="任务标题（填进 {{title}}）"),
+    reporter_name: str = Query(default="", description="提出人（填进 {{reporter}}）"),
+    due_at: str | None = Query(default=None, description="截止时间（填进 {{due_date}}，ISO8601）"),
+):
+    """渲染分类正文（§4.3）：系统变量已填、业务变量留空占位，前端据此铺进「问题描述」。"""
+    return category_service.render_for_task(
+        db, category_id, title=title, reporter_name=reporter_name, due_at=_aware(_parse_iso(due_at))
+    )
+
+
+@router.post("/task-categories", status_code=201)
+def create_task_category(
+    payload: CategoryCreateIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = _CATEGORY_WRITE,
+):
+    """新建任务分类（不传 code 自动生成 `c_<uuid8>`）。"""
+    out = category_service.create_category(
+        db,
+        current,
+        name=payload.name,
+        task_type=payload.task_type,
+        description=payload.description,
+        content_template=payload.content_template,
+        variables=payload.variables,
         code=payload.code,
-        name=payload.name,
-        task_type=payload.task_type,
-        content_md=payload.content_md,
-        variables_json=payload.variables_json,
         enabled=payload.enabled,
     )
     db.commit()
     return out
 
 
-@router.put("/task-templates/{code}")
-def update_template(
-    code: str,
-    payload: TemplateUpdateIn,
+@router.put("/task-categories/{category_id}")
+def update_task_category(
+    category_id: int,
+    payload: CategoryUpdateIn,
     db: Session = Depends(get_db),
-    current: CurrentUser = Depends(require_admin),
+    current: CurrentUser = _CATEGORY_WRITE,
 ):
-    out = service.upsert_template(
+    """整条更新（内置分类 code 不可改；有任务引用时一级不可改 → 409 `CATEGORY_TYPE_LOCKED`）。"""
+    out = category_service.update_category(
         db,
         current,
-        code,
+        category_id,
         name=payload.name,
-        content_md=payload.content_md,
-        enabled=payload.enabled,
+        description=payload.description,
+        content_template=payload.content_template,
+        variables=payload.variables,
         task_type=payload.task_type,
-        variables_json=payload.variables_json,
+        code=payload.code,
+        enabled=payload.enabled,
+        sort=payload.sort,
     )
     db.commit()
     return out
 
 
-@router.post("/task-templates/{code}/reset")
-def reset_template(code: str, db: Session = Depends(get_db), current: CurrentUser = Depends(require_admin)):
-    """恢复默认（内置模板一键还原种子内容）。"""
-    out = service.reset_template(db, current, code)
+@router.patch("/task-categories/{category_id}")
+def patch_task_category(
+    category_id: int,
+    payload: CategoryPatchIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = _CATEGORY_WRITE,
+):
+    """局部更新：启用/停用 + 排序（其余字段传了也生效，与 PUT 同一实现）。"""
+    out = category_service.update_category(
+        db,
+        current,
+        category_id,
+        name=payload.name,
+        description=payload.description,
+        content_template=payload.content_template,
+        variables=payload.variables,
+        task_type=payload.task_type,
+        enabled=payload.enabled,
+        sort=payload.sort,
+    )
     db.commit()
     return out
 
 
-@router.delete("/task-templates/{code}")
-def delete_template(code: str, db: Session = Depends(get_db), current: CurrentUser = Depends(require_admin)):
-    """删除自定义模板；内置模板 → 409。"""
-    out = service.delete_template(db, current, code)
+@router.post("/task-categories/{category_id}/reset")
+def reset_task_category(category_id: int, db: Session = Depends(get_db), current: CurrentUser = _CATEGORY_WRITE):
+    """内置分类恢复默认正文/变量/名称/说明（不动 enabled / sort）。"""
+    out = category_service.reset_category(db, current, category_id)
     db.commit()
     return out
+
+
+@router.delete("/task-categories/{category_id}")
+def delete_task_category(category_id: int, db: Session = Depends(get_db), current: CurrentUser = Depends(require_action("task.category.delete"))):
+    """删除自定义分类；内置 → 409 `SYSTEM_CATEGORY`，有任务引用 → 409 `CATEGORY_IN_USE`。"""
+    out = category_service.delete_category(db, current, category_id)
+    db.commit()
+    return out
+
+
+# ====================================================================== 建单弹窗 AI 起稿（docs/22 §4.7）
+# 见文件上方 `/tasks/flow-meta` 附近的同名路由（静态路径区）。
+
+
+# ====================================================================== 变更任务分类（docs/22 §4.6）
+# 权限：与「列表内快捷改属性」同一个码（`task.meta_edit`），与今天改优先级/截止一致。
+# 单向约束、状态映射、活动流、审计、通知全在 `category_service.change_task_category()`。
+@router.post("/tasks/{task_id}/category")
+def change_task_category(
+    task_id: int,
+    payload: TaskCategoryChangeIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("task.list.meta_edit")),
+):
+    """变更任务分类（`ops → project` 允许，反向 409 `CATEGORY_TYPE_DOWNGRADE` 仅例外；正文不重排）。"""
+    try:
+        out = category_service.change_task_category(db, current, task_id, payload.category_id, note=payload.note)
+    except AppError as exc:
+        # 目标分类不存在 / 已停用等子码提升为顶层 code（与建单接口同一口径）
+        raise _create_error(exc) from exc
+    db.commit()
+    return out
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    """解析 ISO8601（容忍 `Z`）；空值返回 None，格式错 → 422（不静默忽略参数）。"""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        from app.core.errors import validation_error
+
+        raise validation_error(f"时间格式不正确：{value}") from exc
 
 
 __all__ = ["router", "AppError"]

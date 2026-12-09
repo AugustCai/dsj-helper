@@ -1,4 +1,4 @@
-"""截止时间必填（docs/18 §18 / D10）。
+﻿"""截止时间必填（docs/18 §18 / D10）。
 
 规则：
 - 建任务表单 `due_at` **必填**，默认值 = **当日 23:59**（按 Asia/Shanghai）；
@@ -14,11 +14,34 @@ from app.core.timeutil import now_utc, to_local
 from app.modules.task.service import default_due_at
 from tests.test_b3_sample import api_ok, b3  # noqa: F401  - fixture
 
+
+def _ops_other_id(db) -> int:
+    """取「运维任务 / 其他工作」分类 id（docs/22 起 `task.category_id` NOT NULL）。
+
+    直接构造 `Task(...)` 的测试夹具必须显式给分类；这里查一次拿 id，
+    取不到时**建一条**（极少数不走 `seed_task_categories` 的小库），保证造数不因缺分类失败。
+    """
+    from app.modules.task.categories import get_default_category
+    from app.modules.task.models import TaskCategory
+
+    row = get_default_category(db, "ops")
+    if row is not None:
+        return int(row.id)
+    row = TaskCategory(task_type="ops", code="ops_other", name="其他工作", is_system=True, enabled=True, sort=8)
+    db.add(row)
+    db.flush()
+    return int(row.id)
+
 BASE = "/api/v1"
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {"task_type": "ops", "title": "截止时间测试", "reporter_name": "张伟", "description": "问题"}
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 
@@ -60,7 +83,7 @@ def test_legacy_null_due_at_does_not_break_reads(b3):
             task_type="ops",
             status="processing",
             priority="P2",
-            category="incident",
+            category_id=_ops_other_id(db),
             source="manual",
             content_md="",
             reporter_name="张伟",

@@ -68,6 +68,13 @@ def alert_env(db):
     except Exception:  # noqa: BLE001 - ops 未就绪时无需清理
         pass
 
+    # docs/22：预警转任务需要任务分类（`task.category_id` NOT NULL）；事件转任务走的是
+    # `create_task_from_alert` 的「按预警类别映射默认分类」路径，所以 12 条内置分类必须先落库
+    from app.db.seed_templates import seed_task_categories
+
+    seed_task_categories(db)
+    db.flush()
+
     org = SysOrganization(name="运维一组", sort=1)
     db.add(org)
     db.flush()

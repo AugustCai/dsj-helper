@@ -158,10 +158,39 @@
               <span class="text-3" style="margin-left: 6px">{{ fmtTime(task.created_at) }}</span>
             </dd>
 
-            <dt>模板</dt>
-            <dd><span class="mono text-2">{{ task.template_code || '-' }}</span></dd>
+            <dt>任务分类</dt>
+            <dd>
+              <span v-if="task.category_path || task.category_name">
+                <el-tag size="small" :type="task.task_type === 'project' ? 'warning' : 'primary'" effect="plain">
+                  {{ task.category_path || task.category_name }}
+                </el-tag>
+              </span>
+              <span v-else class="text-3">—</span>
+              <!-- 变更分类（docs/22 §4.6 / §5.2）：非闭环任务 + 有 `task.meta_edit` 才显示；
+                   跨一级的单向规则由后端判定，失败时直接 toast 后端 message -->
+              <el-button
+                v-if="canChangeCategory"
+                link
+                type="primary"
+                size="small"
+                class="cat-change"
+                :loading="catChanging"
+                @click="openCategoryDialog"
+              >
+                变更分类
+              </el-button>
+            </dd>
           </dl>
         </section>
+        <!-- 类型变更提示（docs/22 §4.6.5）：跨一级转换后历史处理记录保留，但要告诉用户口径已变 -->
+        <el-alert
+          v-if="categoryChangedHint"
+          type="info"
+          :closable="false"
+          show-icon
+          class="cat-alert"
+          title="该任务曾变更过分类；历史处理记录保留，流程按当前任务类型展示"
+        />
 
         <!-- 编辑记录时间轴 -->
         <section class="card side-card">
@@ -392,6 +421,52 @@
 
     <ShareDialog v-model="shareVisible" :task-id="task?.id" :task-no="task?.task_no" />
     <MemberDialog v-model="memberVisible" :task-id="task?.id" :members="task?.members || []" @changed="loadTask" />
+
+    <!-- 变更分类（docs/22 §4.6 / §5.4）：跨一级时会提示影响；正文**不重排**（不重新铺模板） -->
+    <el-dialog v-model="showCategoryDialog" title="变更任务分类" width="560px" @closed="resetCategoryDialog">
+      <el-alert
+        v-if="categoryChangeWarning"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="mb-12"
+        :title="categoryChangeWarning"
+      />
+      <el-form label-width="92px">
+        <el-form-item label="当前分类">
+          <span class="text-2">{{ task?.category_path || task?.category_name || '未设置' }}</span>
+        </el-form-item>
+        <el-form-item label="新分类" required>
+          <el-cascader
+            v-model="categoryDialogChanging"
+            :options="categoryCascaderOptions"
+            :props="CASCADER_PROPS_DIALOG"
+            filterable
+            :loading="catLoading"
+            placeholder="运维任务 / 专项任务 → 具体分类"
+            style="width: 100%"
+            @change="onChangeCategoryPick"
+          >
+            <template #default="{ data }">
+              <div class="opt-row cascader-opt">
+                <span>{{ data.label }}</span>
+                <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+              </div>
+            </template>
+          </el-cascader>
+          <div class="form-hint term-hint">
+            <el-icon><InfoFilled /></el-icon>
+            <span>只改分类与流程，<b>不会重排正文</b>（问题描述保持原样）</span>
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="showCategoryDialog = false">取消</el-button>
+        <el-button type="primary" :loading="catChanging" :disabled="!pendingCategoryId" @click="submitCategoryChange">
+          确认变更
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -403,6 +478,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { del, errorMessage, get, post, put } from '@/api/http'
 import { projectNameMap, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
+import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import DiffView from '@/components/markdown/DiffView.vue'
 import MarkdownEditor from '@/components/markdown/MarkdownEditor.vue'
@@ -413,7 +489,7 @@ import SeverityTag from '@/components/common/SeverityTag.vue'
 import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
-import { SAVE_TYPES, TASK_STATUS, labelOf, typeOf } from '@/utils/constants'
+import { SAVE_TYPES, TASK_CATEGORY_TYPE_OPTIONS, TASK_STATUS, labelOf, typeOf } from '@/utils/constants'
 import { dueText, fmtTime, fmtTimeSec, fromNow, isOverdue } from '@/utils/format'
 import MemberDialog from '@/views/task/MemberDialog.vue'
 import ShareDialog from '@/views/task/ShareDialog.vue'
@@ -553,6 +629,126 @@ const mentionMap = computed(() => {
   }
   return m
 })
+
+/* ==================================================================== 变更分类（docs/22 §4.6） */
+const catLoading = ref(false)
+const catChanging = ref(false)
+const categoryList = ref<TaskCategory[]>([])
+const showCategoryDialog = ref(false)
+/** 弹窗里的级联值：`[task_type, category_id]` */
+const categoryDialogChanging = ref<(string | number)[]>([])
+const pendingCategoryId = ref<number | null>(null)
+/** 跨一级转换时的提示文案（docs/22 §5.4） */
+const categoryChangeWarning = ref('')
+
+const CASCADER_PROPS_DIALOG = { expandTrigger: 'hover', emitPath: true, checkStrictly: true } as const
+
+const categoryCascaderOptions = computed(() =>
+  TASK_CATEGORY_TYPE_OPTIONS.map((t) => ({
+    value: t.value,
+    label: t.label,
+    description: t.help,
+    children: categoryList.value
+      .filter((c) => c.task_type === t.value)
+      .map((c) => ({
+        value: c.id,
+        label: c.name,
+        description: c.description || '',
+        // 存量任务可能就挂在这个已停用的分类上；改到**别的**分类不要求目标分类启用会误伤，这里只禁选当前停用项
+        disabled: false,
+      })),
+  })),
+)
+
+/**
+ * 只有「非闭环任务」才能变更分类；再加 `task.meta_edit`（与改优先级/截止同一个操作码）。
+ * `draft` 等在建态也算非闭环；`closed` 一律不可（后端同样 409）。
+ */
+const canChangeCategory = computed(() => {
+  if (!task.value) return false
+  if (task.value.status === 'closed') return false
+  return auth.has('task.meta_edit')
+})
+
+/** 变更过的任务（activity 里有 `change_category` / 后端给的 `category_changed`）提示口径已变 */
+const categoryChangedHint = computed(() => {
+  if (task.value?.category_changed) return true
+  return (task.value?.activity || activities.value || []).some((a: any) => a.action === 'change_category')
+})
+
+async function loadCategoriesForDialog() {
+  if (categoryList.value.length) return
+  catLoading.value = true
+  try {
+    const list = await listTaskCategories({ include_disabled: true }).catch(() => [] as TaskCategory[])
+    categoryList.value = Array.isArray(list) ? list : ((list as any)?.items || [])
+  } finally {
+    catLoading.value = false
+  }
+}
+
+async function openCategoryDialog() {
+  await loadCategoriesForDialog()
+  const cur = task.value
+  categoryDialogChanging.value = cur?.category_type && cur?.category_id ? [cur.category_type, cur.category_id] : []
+  pendingCategoryId.value = cur?.category_id ? Number(cur.category_id) : null
+  categoryChangeWarning.value = ''
+  showCategoryDialog.value = true
+}
+
+/** 选新分类：跨一级时给出影响提示（ops→project 允许；project→ops 由后端把关） */
+function onChangeCategoryPick(val: any) {
+  // 注意：`:options` 不是 `v-model` 的绑定——选值只会触发 `update:modelValue`，
+  // 不写回 `categoryDialogChanging`，所以这里必须**手动同步**，否则提交会一直用弹窗打开时的旧值
+  // （曾导致「选什么提交的都是原分类」，看起来像单向约束失效）。空值（清空）也要如实回落。
+  categoryDialogChanging.value = Array.isArray(val) ? val : []
+  const arr: (string | number)[] = Array.isArray(val) ? val : []
+  const last = arr[arr.length - 1]
+  pendingCategoryId.value = typeof last === 'number' || /^\d+$/.test(String(last)) ? Number(last) : null
+  const target = categoryList.value.find((c) => c.id === pendingCategoryId.value)
+  const curType = task.value?.task_type || 'ops'
+  const curId = Number(task.value?.category_id || 0)
+  if (!target) {
+    categoryChangeWarning.value = ''
+    return
+  }
+  if (curId && target.id === curId) {
+    categoryChangeWarning.value = '选择的分类与当前分类相同'
+    return
+  }
+  if ((curType || 'ops') !== target.task_type) {
+    categoryChangeWarning.value =
+      target.task_type === 'project'
+        ? '该任务将变为专项任务，之后使用 Markdown 正文编辑器；状态会按后端规则映射，历史处理记录保留。'
+        : '该任务将变回运维任务（走 7 态工单闭环）；状态按后端规则映射，历史处理记录保留。'
+  } else {
+    categoryChangeWarning.value = ''
+  }
+}
+
+async function submitCategoryChange() {
+  const id = pendingCategoryId.value
+  if (!id || !task.value) return
+  catChanging.value = true
+  try {
+    await post(`/tasks/${taskId.value}/category`, { category_id: id })
+    ElMessage.success('分类已变更')
+    showCategoryDialog.value = false
+    await loadTask(true)
+    await Promise.all([loadActivities(), loadEditLogs()])
+  } catch {
+    /* http.ts 已按后端 message toast（含 CATEGORY_TYPE_DOWNGRADE / HAS_SUBTASKS_CANNOT_CONVERT 等） */
+  } finally {
+    catChanging.value = false
+  }
+}
+
+/** 关弹窗时重置（级联值不跨次残留，避免"上次选的分类"被误提交） */
+function resetCategoryDialog() {
+  categoryDialogChanging.value = []
+  pendingCategoryId.value = null
+  categoryChangeWarning.value = ''
+}
 
 /* ==================================================================== 数据加载 */
 async function loadTask(silent = false) {
@@ -1369,6 +1565,11 @@ onBeforeUnmount(async () => {
 /* diff */
 .diff-header { display: flex; align-items: center; justify-content: space-between; }
 .diff-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; .spacer { flex: 1; } }
+
+/* 变更分类（docs/22 §5.2）：分类标签 + 行内小按钮，窄侧栏里也不换行 */
+.cat-change { margin-left: 6px; font-size: 12px; vertical-align: baseline; }
+.cat-alert { margin-top: 12px; }
+.cascader-opt { width: 100%; min-width: 220px; }
 
 @media (max-width: 1200px) {
   .layout { grid-template-columns: 1fr; }

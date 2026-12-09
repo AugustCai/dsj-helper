@@ -273,6 +273,7 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
         "task_open": 0,
         "task_overdue": 0,
         "task_by_status": [],
+        "by_category": [],
         "contributors": [],
         "task_list": [],
         "ops_task": {},
@@ -350,6 +351,8 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
             "task_overdue": overdue,
             "task_total_involved": len(tasks),
             "task_by_status": [{"name": STATUS_LABELS.get(k, k), "value": v} for k, v in by_status.items()],
+            # 按任务分类分布（docs/22 §4.5.2「三个落点」之二：报告中心）
+            "by_category": _stats_tasks_by_category(db, tasks, closed_ids),
             "contributors": contrib_list[:10],
             "task_list": task_list,
             "ops_task": _stats_ops_tasks(db, tasks, created_ids, closed_ids),
@@ -357,6 +360,78 @@ def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int 
     except Exception as exc:  # noqa: BLE001
         logger.debug("report task stats failed: %s", exc)
         return empty
+
+
+def _stats_tasks_by_category(db: Session, tasks: list[Any], closed_ids: set[int]) -> list[dict[str, Any]]:
+    """报告「按任务分类分布」章节（docs/22 §4.5.2）。
+
+    **口径与 §4.5.1 一致**，且必须建立在 `_stats_tasks()` 已经算好的「本期新建 ∪ 本期关闭 ∪
+    本期有处理动作」任务集合上（传入的 `tasks` 就是这个**去重后**的集合），
+    不能自己再按 `created_at` 查一遍——否则会退化成"只统计本期新建"，
+    跨期关闭的任务在分布里消失，与 `test_report_task_scope.py` 守的口径打架。
+
+    每行::
+
+        {category_path, category_name, task_type, total, active, closed, overdue, ratio, avg_hours}
+
+    | 字段 | 口径 |
+    |---|---|
+    | `total` | 该分类在集合里的任务数 |
+    | `active` | `status != 'closed'`（`resolved` 待确认也算未闭环，与列表 KPI 一致） |
+    | `closed` | `status == 'closed'` |
+    | `overdue` | `closed_at IS NULL AND due_at < now` |
+    | `ratio` | `total / 集合总任务数`，保留 3 位 |
+    | `avg_hours` | 已关闭任务的 `AVG(closed_at - created_at)`，保留 1 位；无已关闭任务时 null |
+
+    **分类信息一次批量查**（`_category_map`），不逐任务查库；分类被删/脏数据落到「未分类」桶。
+    """
+    if not tasks:
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        from app.modules.task.service import _category_map
+
+        cat_map = _category_map(db, [getattr(t, "category_id", None) for t in tasks])
+        now = now_utc()
+        buckets: dict[Any, dict[str, Any]] = {}
+        for t in tasks:
+            cid = getattr(t, "category_id", None)
+            key = int(cid) if cid else None
+            info = cat_map.get(key) or {}
+            bucket = buckets.setdefault(
+                key,
+                {
+                    "category_path": info.get("category_path") or "未分类",
+                    "category_name": info.get("category_name") or "未分类",
+                    "task_type": info.get("category_type"),
+                    "total": 0,
+                    "active": 0,
+                    "closed": 0,
+                    "overdue": 0,
+                    "_hours": [],
+                },
+            )
+            bucket["total"] += 1
+            if t.status == "closed":
+                bucket["closed"] += 1
+                if getattr(t, "closed_at", None) and getattr(t, "created_at", None):
+                    bucket["_hours"].append((t.closed_at - t.created_at).total_seconds() / 3600.0)
+            else:
+                bucket["active"] += 1
+                if getattr(t, "closed_at", None) is None and getattr(t, "due_at", None) is not None and t.due_at < now:
+                    bucket["overdue"] += 1
+        total_all = len(tasks) or 1
+        for bucket in buckets.values():
+            hours = bucket.pop("_hours")
+            bucket["avg_hours"] = round(sum(hours) / len(hours), 1) if hours else None
+            bucket["ratio"] = round(bucket["total"] / total_all, 3)
+            out.append(bucket)
+        # 任务数多的在前；同数量按分类路径保证顺序稳定（报告每次生成结果可复现）
+        out.sort(key=lambda x: (-x["total"], x["category_path"]))
+    except Exception as exc:  # noqa: BLE001 - 分布算不出来不应让整份报告失败
+        logger.debug("report task by_category failed: %s", exc)
+        return []
+    return out
 
 
 def _stats_ops_tasks(db: Session, tasks: list[Any], created_ids: set[int], closed_ids: set[int]) -> dict[str, Any]:
@@ -507,6 +582,22 @@ def render_stats_md(stats: dict[str, Any], title: str) -> str:
         lines += [f"| {i['name']} | {i['value']} |" for i in stats["task_by_status"]]
     else:
         lines.append("- 本期无新建任务")
+    # 按任务分类分布（docs/22 §4.5.2）：口径同 §4.5.1，任务集合 = 本期新建 ∪ 本期关闭 ∪ 有处理动作
+    by_category = stats.get("by_category") or []
+    if by_category:
+        lines += [
+            "",
+            "### 按任务分类分布",
+            "",
+            "| 任务分类 | 任务数 | 占比 | 未闭环 | 已关闭 | 超期 | 平均处理时长(h) |",
+            "|----------|-------:|-----:|-------:|-------:|-----:|----------------:|",
+        ]
+        for item in by_category:
+            lines.append(
+                f"| {item.get('category_path') or '-'} | {item.get('total', 0)} | {pct(item.get('ratio'))} | "
+                f"{item.get('active', 0)} | {item.get('closed', 0)} | {item.get('overdue', 0)} | "
+                f"{_fmt_hours(item.get('avg_hours'))} |"
+            )
     if stats.get("contributors"):
         lines += ["", "### 协作者贡献", "", "| 成员 | 完成 | 总计 |", "|------|------|------|"]
         lines += [f"| {c['name']} | {c['done']} | {c['total']} |" for c in stats["contributors"]]

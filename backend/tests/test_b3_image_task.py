@@ -110,8 +110,18 @@ def test_create_task_from_recognized(db):
         "expected": "10 点前恢复",
     }
     # docs/18 D13：运维任务不再生成 Markdown 正文，编辑器/正文链路属于专项任务
+    # docs/22：建单必填分类，且分类一级必须与 task_type 一致（project → 专项分类）。
+    # 本用例用 `db` 夹具（不像 b3 系列会种分类），所以这里显式种一次内置分类
+    from app.db.seed_templates import seed_task_categories
+    from app.modules.task.categories import get_default_category
+
+    seed_task_categories(db)
+    db.flush()
+    project_cat = get_default_category(db, "project")
+    assert project_cat is not None, "内置任务分类种子缺失"
     row = task_service.create_task_from_recognized(
-        db, user, title="【图片反馈】订单表没数据", info=info, file_ids=[f["id"]], task_type="project"
+        db, user, title="【图片反馈】订单表没数据", info=info, file_ids=[f["id"]],
+        task_type="project", category_id=int(project_cat.id),
     )
     db.commit()
 

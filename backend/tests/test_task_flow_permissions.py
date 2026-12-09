@@ -1,4 +1,4 @@
-"""三方反馈人（无系统账号）全流程可用 + 反馈人筛选统计（docs/18 §4.6 / §4.7 / §6.4）。
+﻿"""三方反馈人（无系统账号）全流程可用 + 反馈人筛选统计（docs/18 §4.6 / §4.7 / §6.4）。
 
 核心：`reporter_user_id` 为 NULL 的三方人员，必须能走完 提出 → 接收 → 处理 → 确认 → 关闭 全流程，
 且不因"没有账号"而报错；不存在的用户 id 不能被塞进 `reporter_user_id`。
@@ -13,6 +13,7 @@ BASE = "/api/v1"
 
 
 def _create(ctx, who="alice", **payload):
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {
         "task_type": "ops",
         "title": "三方反馈的数据问题",
@@ -22,6 +23,10 @@ def _create(ctx, who="alice", **payload):
         "reporter_contact": "企微群：数据支持群",
         "description": "我方报表缺数",
     }
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 

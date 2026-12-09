@@ -67,6 +67,7 @@ def ai_off(monkeypatch):
 
 def _create(ctx, who="alice", **payload):
     """alice 创建并**由自己接收**（received_by=alice），保证她有评审权限。"""
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）
     body = {
         "task_type": "ops",
         "title": "订单表数据未更新",
@@ -74,6 +75,10 @@ def _create(ctx, who="alice", **payload):
         "description": "昨日订单表数据未更新",
         "receive_by_self": True,
     }
+    # docs/22：建单必填任务分类（夹具已种 12 条内置分类）；
+    # **分类一级必须与 task_type 一致**（project 任务要配专项分类，否则 422 CATEGORY_TYPE_MISMATCH）
+    _tt = payload.get("task_type") or body.get("task_type") or "ops"
+    body.setdefault("category_id", ctx.categories["project_other" if _tt == "project" else "ops_other"])
     body.update(payload)
     return api_ok(ctx.client().post(f"{BASE}/tasks", json=body, headers=ctx.headers(who)), 201)
 

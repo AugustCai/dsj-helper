@@ -18,6 +18,24 @@ from types import SimpleNamespace
 from app.core.permissions import CurrentUser
 from tests.test_b3_sample import api_ok, b3  # noqa: F401  - fixture
 
+
+def _ops_other_id(db) -> int:
+    """取「运维任务 / 其他工作」分类 id（docs/22 起 `task.category_id` NOT NULL）。
+
+    直接构造 `Task(...)` 的测试夹具必须显式给分类；这里查一次拿 id，
+    取不到时**建一条**（极少数不走 `seed_task_categories` 的小库），保证造数不因缺分类失败。
+    """
+    from app.modules.task.categories import get_default_category
+    from app.modules.task.models import TaskCategory
+
+    row = get_default_category(db, "ops")
+    if row is not None:
+        return int(row.id)
+    row = TaskCategory(task_type="ops", code="ops_other", name="其他工作", is_system=True, enabled=True, sort=8)
+    db.add(row)
+    db.flush()
+    return int(row.id)
+
 BASE = "/api/v1"
 
 
@@ -39,7 +57,7 @@ def _mk_task(db, **kw):
         task_type="ops",
         status="processing",
         priority="P2",
-        category="incident",
+        category_id=_ops_other_id(db),
         source="manual",
         content_md="",
         reporter_name="张伟",
@@ -166,7 +184,11 @@ def test_report_api_includes_ops_stats(b3):
     db = b3.fresh()
     try:
         user = _ctx_user(b3.users["admin"]["id"])
-        task = task_service.create_task(db, user, title="报告口径任务", task_type="ops", reporter_name="张伟", description="问题", receive_by_self=False)
+        cat_id = b3.categories["ops_other"]  # docs/22：建单必填任务分类
+        task = task_service.create_task(
+            db, user, title="报告口径任务", task_type="ops", reporter_name="张伟", description="问题", receive_by_self=False,
+            category_id=cat_id,
+        )
         from app.modules.task import flow as flow_service
 
         flow_service.flow_receive(db, user, task.id)
