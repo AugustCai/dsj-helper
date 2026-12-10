@@ -25,6 +25,12 @@ _MODELS = [
     "app.modules.notify.channels",   # sys_notify_config（通知渠道配置）
     "app.modules.ops.models",        # ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner
     "app.modules.importer.models",   # import_job（异步导入）
+    # 台账平台（docs/23a）：框架基类在本文件（抽象，无表）；**具体台账表在各 specs/<code>.py**，
+    # 装台账时在 `app/modules/ledger/specs/__init__.py` 的 `_SPEC_LIST` 登记后，
+    # 需要把对应模块路径追加到此列表（或直接在此补一行 `app.modules.ledger.specs.<code>`）。
+    # 本期（S1 框架阶段）`SPECS` 为空 → 无台账表，`create_all` / Alembic 看不到任何 ledger_* 表，符合预期。
+    "app.modules.ledger.models_base",  # LedgerBase（abstract，登记它只为集中导入顺序可读）
+    "app.modules.ledger.specs",        # 目前为空；装台账后其 models 随之被导入
 ]
 
 

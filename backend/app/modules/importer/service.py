@@ -37,6 +37,7 @@ from app.core.storage import (
     validate_upload,
 )
 from app.core.timeutil import as_iso, now_utc
+from app.modules.importer.adapters import SUPPORTED_BIZ_TYPES, action_code_for, get_adapter
 from app.modules.importer.models import (
     ACTIVE_IMPORT_STATUSES,
     BIZ_HOLIDAY,
@@ -95,12 +96,12 @@ def create_job(
     """建一条 queued 记录（上传文件已由调用方流式落盘）。
 
     - 校验扩展名（`.xlsx/.xlsm/.csv`）与大小（≤ `MAX_IMPORT_BYTES`）；
-    - **不允许在请求里解析**：这里只建记录，解析由 worker 的 importer 线程完成。
+    - **不允许在请求里解析**：这里只建记录，解析由 worker 的 importer 线程完成；
+    - `biz_type` 白名单 = `adapters.ADAPTERS` 的 key（docs/23a §4.4，新增台账只加一行注册）。
     """
-    _check_perm(user)
-    if biz_type != BIZ_RESOURCE:
-        # 节假日导入（task-4 ops 模块）暂未接入本路由；占位明确失败，避免插错数据
-        raise AppError("NOT_SUPPORTED", f"暂不支持的导入类型：{biz_type}", 422)
+    # 白名单先于鉴权：未注册的类型明确 422，不走"缺权限"误导
+    adapter = get_adapter(biz_type)
+    _check_perm(user, biz_type)
     ext = _check_ext(file_name)
     validate_upload(file_name, mime, size, kind=KIND_IMPORT)
     assert_can_submit(db, biz_type)
@@ -127,9 +128,11 @@ def create_job(
     return job
 
 
-def _check_perm(user: CurrentUser) -> None:
-    if not user.has("resource:import"):
-        raise forbidden("缺少权限：resource:import")
+def _check_perm(user: CurrentUser, biz_type: str = BIZ_RESOURCE) -> None:
+    """按 `biz_type` 取鉴权码（`adapters.ADAPTERS[biz_type].action_code`）；resource 仍是 `resource:import`。"""
+    code = action_code_for(biz_type)
+    if not user.has(code):
+        raise forbidden(f"缺少权限：{code}")
 
 
 def _check_ext(file_name: str) -> str:
@@ -157,7 +160,9 @@ def create_job_from_stream(
 
     `fp` 是 `UploadFile.file`（同步文件对象）；**边收边写 1MB 分块**，不整体读内存。
     """
-    _check_perm(user)
+    # 白名单先于鉴权（与 `create_job` 同口径，避免不支持的 biz_type 被落盘成孤儿对象）
+    get_adapter(biz_type)
+    _check_perm(user, biz_type)
     _check_ext(file_name)
     validate_upload(file_name, mime, size, kind=KIND_IMPORT)
     assert_can_submit(db, biz_type)
@@ -319,8 +324,11 @@ def run_job(
 def _run_claimed(
     db: Session, job: ImportJob, *, file_stream: Any = None, on_tick: Any = None
 ) -> dict[str, Any]:
-    from app.modules.resource import service as resource_service
+    """执行已认领的任务。
 
+    **本函数只负责调度**（进度 flush / 取消检查 / 失败明细 / 状态收尾），业务解析一律经
+    `adapters.get_adapter(job.biz_type)` 分派（docs/23a §4.4）——改造前这里硬绑定 resource_service。
+    """
     job_id = job.id
     batch_rows = max(1, int(getattr(settings, "IMPORT_BATCH_ROWS", 500) or 500))
     user = _job_user(db, job)
@@ -335,9 +343,11 @@ def _run_claimed(
     wb = None
     opened = None
     try:
+        # 未注册的 biz_type：在认领环节就失败（走下方 except → job=FAILED），不静默去跑资源导入
+        adapter = get_adapter(job.biz_type)
+        _reset_adapter(adapter)
         opened = file_stream or _open_job_file(job)
-        ws, col_index, wb = resource_service.open_import_rows(stream=opened)
-        ctx = resource_service._ImportCtx(db, col_index)  # noqa: SLF001 - 同仓复用导入上下文
+        ws, col_index, wb = adapter.open(opened)
         errors: list[dict[str, Any]] = []
         success = failed = processed = 0
         truncated = False
@@ -349,7 +359,7 @@ def _run_claimed(
             job.total_rows = max(int(job.total_rows or 0), processed)
             db.commit()
 
-        for row_no, row in resource_service.iter_import_rows(ws, col_index):
+        for row_no, row in adapter.iter_rows(ws, col_index):
             if on_tick is not None:
                 on_tick("row", {"row": row_no, "processed": processed})
             if processed % PROGRESS_FLUSH_ROWS == 0:
@@ -361,7 +371,7 @@ def _run_claimed(
                         status=ST_CANCELLED, processed_rows=processed, success_rows=success, failed_rows=failed
                     )
                     return stats
-            result = resource_service.parse_row_safe(db, row, ctx, user)
+            result = adapter.parse_row(db, row, col_index, user)
             if result["ok"]:
                 success += 1
             else:
@@ -439,6 +449,8 @@ def _job_user(db: Session, job: ImportJob) -> CurrentUser:
 
     user = _load_user(db, job.created_by) if job.created_by else None
     if user is None:
+        # 鉴权码按 biz_type 取（resource → resource:import，与改造前一致）
+        code = action_code_for(job.biz_type)
         user = CurrentUser(
             id=int(job.created_by or 0),
             username="importer",
@@ -446,9 +458,16 @@ def _job_user(db: Session, job: ImportJob) -> CurrentUser:
             org_id=None,
             is_admin=False,
             roles=[],
-            permissions={"resource:import"},
+            permissions={code},
         )
     return user
+
+
+def _reset_adapter(adapter: Any) -> None:
+    """任务开始时重置 adapter 内部缓存（目前只有 `ResourceAdapter` 有任务级上下文）。"""
+    reset = getattr(adapter, "reset", None)
+    if callable(reset):
+        reset()
 
 
 def _open_job_file(job: ImportJob) -> Any:
@@ -589,6 +608,7 @@ __all__ = [
     "active_count",
     "assert_can_submit",
     "purge_old_jobs",
+    "SUPPORTED_BIZ_TYPES",
     "MAX_ERROR_ROWS",
     "ERRORS_RETENTION_DAYS",
     "TMP_FILE_RETENTION_DAYS",

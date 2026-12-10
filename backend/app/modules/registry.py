@@ -33,6 +33,12 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     ("app.modules.ops.router_directory", "router", "/api/v1", "ops-directory"),
     # ---- 异步导入（docs/10 §14）----
     ("app.modules.importer.router", "router", "/api/v1", "importer"),
+    # ---- 台账平台框架（docs/23a）----
+    # `ledger.router` 内部按 `specs.SPECS` 循环 `include_router(build_router(spec))`：
+    # 每张台账的全部 12 个接口 + `GET /ledger/meta/{code}` 都由工厂生成，
+    # **静态子路径（template/import/export/task-options/bulk-link）由工厂保证先于 `{id}`**，
+    # 因此新增台账**无需改本文件**（AGENTS.md 路由约定在框架层一次性解决）。
+    ("app.modules.ledger.router", "router", "/api/v1", "ledger"),
     # ---- 告警事件（批次层，docs/06 §4.0）----
     ("app.modules.alert.event_router", "router", "/api/v1", "alert-event"),
 ]
