@@ -106,7 +106,7 @@
             </div>
           </el-popover>
           <el-tooltip
-            :content="unreadFailed ? '通知未读数加载失败，点击查看详情' : '未读通知'"
+            :content="unreadFailed ? '通知未读数加载失败，点击查看详情' : '站内通知（点击查看）'"
             placement="bottom"
           >
             <el-badge
@@ -118,6 +118,17 @@
             >
               <el-button text :icon="Bell" @click="openNotify" />
             </el-badge>
+          </el-tooltip>
+          <!-- 浏览器桌面通知（第 11 轮）：站内信只有铃铛红点，人不在页面上就看不到 -->
+          <el-tooltip :content="deskNotifyTip" placement="bottom">
+            <el-button
+              text
+              class="desk-notify-btn"
+              :class="{ on: deskNotifyOn }"
+              @click="onDeskNotifyButton"
+            >
+              <el-icon><BellFilled /></el-icon>
+            </el-button>
           </el-tooltip>
           <!-- 请假待审角标（点铃铛旁独立入口，避免与通知未读混淆） -->
           <el-tooltip v-if="leaveToApprove > 0" :content="`有 ${leaveToApprove} 条请假待你审核`" placement="bottom">
@@ -170,15 +181,51 @@
         <EmptyState v-else description="暂无通知" />
       </div>
       <template #footer>
-        <el-button :disabled="!unread" @click="markAllRead">全部标记已读</el-button>
-        <el-button type="primary" @click="router.push('/alert/list')">查看预警</el-button>
+        <div class="notify-foot">
+          <!-- 浏览器桌面通知开关（第 11 轮）：不点开这个抽屉也常驻生效 -->
+          <div class="bn-row" :class="{ warn: !!deskNotifyProblem, on: deskNotifyOn }">
+            <el-switch
+              v-model="deskNotifyOn"
+              size="small"
+              :disabled="!deskNotifySupported && deskNotifyPerm === 'unsupported' && !!deskNotifyProblem"
+              @change="onDeskNotifySwitch"
+            />
+            <div class="bn-text">
+              <span class="bn-title">
+                <el-icon><BellFilled /></el-icon>
+                新通知弹到桌面（浏览器通知）
+              </span>
+              <span class="bn-help">{{ deskNotifyProblem || deskNotifyHelp }}</span>
+            </div>
+          </div>
+          <div class="bn-quiet">
+            <span class="text-3 text-12">免打扰时段（不弹桌面通知，站内信照常记录）</span>
+            <el-time-picker
+              v-model="quietRange"
+              is-range
+              size="small"
+              format="HH:mm"
+              value-format="HH:mm"
+              :clearable="false"
+              range-separator="至"
+              start-placeholder="开始"
+              end-placeholder="结束"
+              style="width: 180px"
+              @change="onQuietChange"
+            />
+          </div>
+          <div class="bn-actions">
+            <el-button :disabled="!unread" @click="markAllRead">全部标记已读</el-button>
+            <el-button type="primary" @click="router.push('/alert/list')">查看预警</el-button>
+          </div>
+        </div>
       </template>
     </el-drawer>
   </div>
 </template>
 
 <script setup lang="ts">
-import { Bell, CaretBottom, Document, Expand, Fold, Grid, Search, WarningFilled } from '@element-plus/icons-vue'
+import { Bell, BellFilled, CaretBottom, Document, Expand, Fold, Grid, Search, WarningFilled } from '@element-plus/icons-vue'
 import * as Icons from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
@@ -189,6 +236,19 @@ import { getLeavePendingCount, getTrialMode, setTrialMode, type TrialMode } from
 import EmptyState from '@/components/common/EmptyState.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useMenuStore } from '@/stores/menu'
+import {
+  explainUnavailable,
+  inQuietHours,
+  isEnabled,
+  isSupported,
+  permission,
+  pollOnce,
+  quietHours,
+  requestPermission,
+  setEnabled,
+  setQuietHours,
+  type PermissionState,
+} from '@/utils/browserNotify'
 import { fmtTime, fromNow } from '@/utils/format'
 import { useBreadcrumb } from '@/utils/useBreadcrumb'
 
@@ -437,8 +497,133 @@ function stopUnreadPolling() {
   }
 }
 
+/* ================================================================== 浏览器桌面通知（第 11 轮）
+ * 背景：站内信只有铃铛红点，且只在页面可见时轮询 —— 运维同事在做别的事时根本收不到。
+ * 运行时状态在 `utils/browserNotify.ts`（权限/去重/免打扰），这里只管 UI 与生命周期。
+ */
+const deskNotifyOn = ref(isEnabled())
+const deskNotifyPerm = ref<PermissionState>(permission())
+const quietRange = ref<[string, string] | null>(quietHours())
+
+const deskNotifySupported = computed(() => isSupported())
+const deskNotifyTip = computed(() => {
+  if (!isEnabled()) return '浏览器桌面通知：已关闭（点开通知抽屉可开启）'
+  if (deskNotifyPerm.value === 'granted') return '浏览器桌面通知：已开启，新通知会弹到桌面'
+  return '浏览器桌面通知：需要先允许通知权限（点开通知抽屉）'
+})
+/** 不可用原因（HTTP 内网 / 被拒绝）：null 表示没毛病 */
+const deskNotifyProblem = computed<string | null>(() => {
+  if (!deskNotifySupported.value) return explainUnavailable()
+  if (deskNotifyPerm.value === 'denied') return explainUnavailable()
+  if (deskNotifyPerm.value === 'default' && deskNotifyOn.value) {
+    return '还差一步：点上面的开关允许浏览器通知'
+  }
+  return null
+})
+const deskNotifyHelp = computed(() =>
+  deskNotifyOn.value
+    ? '已开启：新通知会弹到桌面，点通知卡片可直接打开对应页面'
+    : '开启后，不盯着这个标签页也能收到新预警 / 派单提醒（浏览器需允许通知）',
+)
+
+/** 切换开关：**必须在这个点击事件里申请权限**（非用户手势的 requestPermission 会被 Chrome 忽略） */
+async function onDeskNotifySwitch(on: boolean | string | number) {
+  const want = !!on
+  if (!want) {
+    setEnabled(false)
+    ElMessage.info('已关闭浏览器桌面通知')
+    return
+  }
+  if (!isSupported()) {
+    deskNotifyOn.value = false
+    setEnabled(false)
+    ElMessageBox.alert(explainUnavailable() || '当前浏览器不支持系统通知', '浏览器通知不可用', {
+      type: 'warning',
+      confirmButtonText: '知道了',
+    }).catch(() => {})
+    return
+  }
+  const perm = await requestPermission()
+  deskNotifyPerm.value = perm
+  if (perm !== 'granted') {
+    deskNotifyOn.value = false
+    setEnabled(false)
+    ElMessageBox.alert(
+      explainUnavailable() ||
+        '浏览器没有授予通知权限。请点击地址栏左侧的站点图标 → 通知 → 允许，然后重新开启。',
+      perm === 'denied' ? '通知被拒绝' : '需要通知权限',
+      { type: 'warning', confirmButtonText: '知道了' },
+    ).catch(() => {})
+    return
+  }
+  setEnabled(true)
+  // ⚠️ 这里必须用 `.value` 赋值：`deskNotifyOn` 是 ref，模板里自动解包、脚本里**不会**。
+  // 漏了 `.value` 会直接覆盖掉这个 ref（后续所有读写都变成对普通属性的操作），
+  // 表现为"开关点了、localStorage 也存了，但按钮不亮、再点一次关不掉"（真实踩到）。
+  deskNotifyOn.value = true
+  // 首次开启：把当前未读全部记为"已见"，之后**新增**的才弹（否则一开就刷屏几十张卡片）
+  await pollBrowserNotify({ baseline: true })
+  ElMessage.success('浏览器通知已开启，新通知会弹到桌面')
+}
+
+function onQuietChange(v: any) {
+  const next = Array.isArray(v) && v.length === 2 ? ([v[0], v[1]] as [string, string]) : null
+  quietRange.value = next
+  setQuietHours(next)
+}
+
+/**
+ * 顶栏那个小铃铛按钮：开 → 关，关 → 开（走同一条权限申请路径）。
+ * 这里**不能直接改 `deskNotifyOn`**：开关的值由浏览器权限最终决定，先申请再回填。
+ */
+function onDeskNotifyButton() {
+  void onDeskNotifySwitch(!deskNotifyOn.value)
+}
+
+/**
+ * 拉一次未读并按需弹桌面通知（不回填铃铛：铃铛走 `refreshUnread`，口径是 `unread-count`）。
+ *
+ * 两个触发点：
+ * - 常规 60s 轮询：**页面隐藏时也跑**（这正是浏览器通知的意义所在）；
+ * - 页面重新可见：立刻补一次，避免"切回来才看到角标变了"。
+ */
+async function pollBrowserNotify(opts?: { baseline?: boolean }) {
+  try {
+    const res = await pollOnce({
+      baseline: opts?.baseline,
+      visible: document.visibilityState === 'visible',
+      onClick: (link) => {
+        // link 是后端给的内部路径（`/task/12`），hash 路由下用 router.push 即可
+        if (link && link.startsWith('/')) router.push(link)
+      },
+    })
+    if (res.unread !== undefined) await refreshUnread()
+  } catch {
+    /* 通知轮询失败不影响页面（铃铛自己的失败态由 refreshUnread 处理） */
+  }
+}
+
+let notifyTimer: ReturnType<typeof setInterval> | null = null
+
+function startNotifyPolling() {
+  stopNotifyPolling()
+  // 60s 一次：比未读数轮询慢一倍，够及时又不至于把接口压满
+  notifyTimer = setInterval(() => void pollBrowserNotify(), 60_000)
+}
+
+function stopNotifyPolling() {
+  if (notifyTimer) {
+    clearInterval(notifyTimer)
+    notifyTimer = null
+  }
+}
+
 function onVisibilityChange() {
-  if (document.visibilityState === 'visible') void refreshUnread()
+  if (document.visibilityState === 'visible') {
+    void refreshUnread()
+    // 切回页面时补一次：隐藏期间到达的通知已经弹过桌面通知，这里只同步角标/去重表
+    void pollBrowserNotify()
+  }
 }
 
 /** 菜单加载失败时的「重新加载」：成功则清掉 degraded 标记 */
@@ -472,6 +657,8 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   // 未读数轮询：30s 拉一次，页面隐藏时暂停（看 NotifyView 的界面文案也是这么写的）
   startUnreadPolling()
+  // 桌面通知轮询：60s 一次，页面隐藏时**照跑**（这正是浏览器通知存在的意义）
+  startNotifyPolling()
   document.addEventListener('visibilitychange', onVisibilityChange)
   loadShell()
 })
@@ -489,6 +676,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopUnreadPolling()
+  stopNotifyPolling()
 })
 
 // 供 keep-alive 用（占位：后续可由路由 meta.keepAlive 控制）
@@ -612,6 +800,42 @@ void keepAliveNames
 .leave-badge :deep(.el-badge__content) { top: 6px; }
 .app-pop { .app-list { display: flex; flex-wrap: wrap; gap: 8px; } }
 .bell :deep(.el-badge__content) { top: 6px; }
+/* 浏览器桌面通知按钮：开启时实心高亮，一眼看出「我在盯着」 */
+.desk-notify-btn {
+  color: var(--dsj-text-3);
+  &.on { color: var(--dsj-primary, #2f6bff); }
+}
+/* 通知抽屉底部：桌面通知开关 + 免打扰时段 + 操作按钮 */
+.notify-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+  .bn-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: #fafbfc;
+    border: 1px solid var(--dsj-border-soft);
+    &.on { background: #eef4ff; border-color: #d6e2ff; }
+    &.warn { background: #fffbeb; border-color: #fcd34d; }
+    .bn-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+    .bn-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--dsj-text-1);
+    }
+    .bn-help { font-size: 12px; line-height: 17px; color: var(--dsj-text-3); }
+    &.warn .bn-help { color: #b45309; }
+  }
+  .bn-quiet { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .bn-actions { display: flex; justify-content: flex-end; gap: 8px; }
+}
 .notify-list { display: flex; flex-direction: column; gap: 10px; }
 .notify-item {
   padding: 10px 12px; border-radius: 8px; background: #fafbfc; border: 1px solid var(--dsj-border-soft);

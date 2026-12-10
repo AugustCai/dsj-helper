@@ -66,8 +66,17 @@
 
       <!-- ② 谁报的、什么时候要 -->
       <el-form-item label="提出人" prop="reporter_name">
-        <el-input v-model="form.reporter_name" placeholder="任意输入，如「张伟」；三方人员无需系统账号" maxlength="64" />
-        <div class="form-hint term-hint">反馈人可以是系统外人员（业务方 / 供应商），直接填写姓名即可</div>
+        <!-- 第 11 轮：「可以选可以填」——与任务列表建单同一套控件（历史候选 + 手输） -->
+        <ReporterPicker
+          v-model="form.reporter_name"
+          v-model:org="form.reporter_org"
+          v-model:contact="form.reporter_contact"
+          placeholder="选择此前填过的提出人，或直接输入姓名（如「张伟」）"
+          :can-see-all="canSeeAllTasks"
+        />
+        <div class="form-hint term-hint">
+          点右侧「历史」可选之前填过的提出人（自动带出所属/联系方式）；新名字直接输入即可，三方人员无需系统账号
+        </div>
       </el-form-item>
       <el-form-item label="截止日期" prop="due_at">
         <el-date-picker
@@ -171,6 +180,8 @@ import { downloadFile, post, upload } from '@/api/http'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
+import ReporterPicker from '@/components/task/ReporterPicker.vue'
+import { useAuthStore } from '@/stores/auth'
 import { SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
 
 const props = defineProps<{
@@ -230,11 +241,19 @@ const form = reactive({
   title: '',
   priority: 'P2',
   reporter_name: '',
+  /** 第 11 轮：从历史提出人选中的「所属 / 联系方式」（可手改） */
+  reporter_org: '',
+  reporter_contact: '',
+  reporter_user_id: undefined as number | undefined,
   due_at: todayStr(),
   description: '',
   receive_by_self: true,
   assignee_id: undefined as number | undefined,
 })
+
+/** 「看全员历史提出人」是否可用（与后端 `can_see_all_tasks()` 同口径，不用 `task:edit` 判断） */
+const auth = useAuthStore()
+const canSeeAllTasks = computed(() => auth.isAdmin || ['TEAM', 'ALL'].includes(auth.dataScope))
 
 const rules = computed(() => ({
   category_id: [{ required: true, message: '请选择任务分类', trigger: 'change' }],
@@ -384,6 +403,9 @@ function reset() {
     title: '',
     priority: 'P2',
     reporter_name: '',
+    reporter_org: '',
+    reporter_contact: '',
+    reporter_user_id: undefined,
     due_at: todayStr(),
     description: '',
     receive_by_self: true,
@@ -408,6 +430,10 @@ async function submit() {
       // 任务分类（必填）：后端缺分类 → 422 CATEGORY_REQUIRED（v1.13 修复：之前这里漏了）
       category_id: form.category_id,
       reporter_name: form.reporter_name.trim(),
+      // 第 11 轮：从历史提出人带出的所属/联系方式（可手改），一起落库
+      reporter_org: form.reporter_org.trim() || undefined,
+      reporter_contact: form.reporter_contact.trim() || undefined,
+      reporter_user_id: form.reporter_user_id || undefined,
       description: form.description.trim() || undefined,
       receive_by_self: form.receive_by_self,
       assignee_id: form.receive_by_self ? form.assignee_id || undefined : undefined,

@@ -459,6 +459,75 @@ def _assign_side_effects(
     _auto_advance_main(db, user, main, sub, reason="assigned")
 
 
+#: 子任务状态的中文名（写处理记录用；F1：不把 done/doing 这种代号甩给用户）
+_SUBTASK_STATUS_LABELS = {
+    SUBTASK_STATUS_TODO: "待处理",
+    SUBTASK_STATUS_DOING: "进行中",
+    SUBTASK_STATUS_DONE: "已完成",
+    SUBTASK_STATUS_CANCELED: "已取消",
+}
+
+
+def _diff_note(old: str | None, new: str | None) -> str:
+    """备注变更的一句话描述：简短直接把内容贴出来，太长只标"已修改"。"""
+    new = (new or "").strip()
+    if not new:
+        return "清空了备注"
+    if not (old or "").strip():
+        return f"补充了备注「{new if len(new) <= 40 else new[:40] + '…'}」"
+    return f"修改了备注「{new if len(new) <= 40 else new[:40] + '…'}」"
+
+
+def _write_subtask_change(
+    db: Session,
+    user: CurrentUser,
+    main: Task,
+    sub: TaskSubtask,
+    parts: list[str],
+    *,
+    file_ids: list[int] | None = None,
+    notify_uids: list[int] | None = None,
+) -> TaskProgress | None:
+    """把**子任务上的变更**记进主任务处理记录（第 12 轮）。
+
+    用户反馈：子任务里上传的附件、改的状态/备注在「处理记录」里看不到，等于干完没痕迹。
+    口径（每一项都对应用户诉求）：
+    - **一条子任务操作 = 一条 `task_progress`**，`action='process'`（沿用「补记」的语义，不推进状态机）；
+    - `from_status == to_status == 主任务当前状态`：这不是主任务流转，时间线里显示为"补记"；
+    - **附件进 `file_ids`**：所以记录里能直接预览图片、下载其它文件（与流转记录的附件同一套渲染）；
+    - `content` 以「【实施步骤】」开头并用书名号包住步骤，前端/日志一眼能分清是步骤级的动作；
+    - **没东西可记就什么都不写**（`parts` 为空），避免状态与备注都没变时刷一条空记录。
+    """
+    if not parts:
+        return None
+    rec = TaskProgress(
+        task_id=main.id,
+        actor_id=user.id,
+        action="process",
+        from_status=main.status,
+        to_status=main.status,
+        content=f"【实施步骤】「{sub.title}」" + "；".join(parts),
+        # 与流转记录同口径：最多 5 个附件
+        file_ids=[int(f) for f in (file_ids or []) if f][:5] or None,
+        created_at=now_utc(),
+    )
+    db.add(rec)
+    db.flush()
+    # 有附件或状态变化时通知相关人（纯备注修改不打扰别人，与"补记"口径一致）
+    if notify_uids:
+        uids = sorted({int(u) for u in notify_uids if u and int(u) != int(user.id)})
+        if uids:
+            task_service._notify(
+                db,
+                user_ids=uids,
+                title=f"任务步骤有更新：{main.task_no}",
+                content=f"{user.display_name} 在「{main.title}」里更新了步骤「{sub.title}」：" + "；".join(parts),
+                biz_id=main.id,
+                link=f"/task/{main.id}",
+            )
+    return rec
+
+
 # ====================================================================== 增删改
 def create_subtask(
     db: Session,
@@ -546,6 +615,19 @@ def update_subtask(
     elif not (is_step_assignee or _can_manage_subtasks(db, user, main)):
         raise forbidden("仅该步骤的处理人、接收人、组长或管理员可更新状态、备注与附件")
 
+    # ---------------- 变更留痕（第 12 轮）：收集"这次到底改了什么"，最后写**一条**处理记录
+    # 为什么要在改之前取旧值：备注/附件/状态都是覆盖式赋值，改完就分不清"变没变"了。
+    change_parts: list[str] = []
+    added_files: list[int] = []
+    if files_provided:
+        old_files = [int(f) for f in (row.file_ids or []) if f]
+        new_files = [int(f) for f in (_clean_files(db, file_ids) or []) if f]
+        added_files = [f for f in new_files if f not in old_files]
+        removed = [f for f in old_files if f not in new_files]
+        if added_files:
+            change_parts.append(f"上传了 {len(added_files)} 个附件")
+        if removed:
+            change_parts.append(f"移除了 {len(removed)} 个附件")
     if title is not None:
         clean = _clean_text(title, field="步骤标题", limit=MAX_TITLE)
         if len(clean) < MIN_TITLE:  # type: ignore[arg-type]
@@ -554,7 +636,10 @@ def update_subtask(
     if detail is not None:
         row.detail = _clean_text(detail, field="步骤说明", limit=MAX_DETAIL, required=False)
     if note_provided:
+        old_note = row.note
         row.note = _clean_text(note, field="备注", limit=MAX_NOTE, required=False)
+        if (old_note or "").strip() != (row.note or "").strip():
+            change_parts.append(_diff_note(old_note, row.note))
     if files_provided:
         row.file_ids = _clean_files(db, file_ids)
     status_became_doing = False
@@ -562,6 +647,7 @@ def update_subtask(
         if status not in SUBTASK_STATUSES:
             raise validation_error(f"非法步骤状态：{status}")
         if status != row.status:
+            change_parts.append(f"步骤状态 {_SUBTASK_STATUS_LABELS.get(row.status, row.status)} → {_SUBTASK_STATUS_LABELS.get(status, status)}")
             row.status = status
             row.finished_at = now_utc() if status == SUBTASK_STATUS_DONE else None
             status_became_doing = status == SUBTASK_STATUS_DOING
@@ -582,6 +668,16 @@ def update_subtask(
     _sync_main_assignees(db, main)
     _touch_task(main)
     db.flush()
+    # 变更留痕：状态/备注/附件的变化写进主任务处理记录（附件一并挂上，时间线里可预览可下载）。
+    # 通知对象 = 主任务相关人（接收人/处理人/协作者），**排除操作人自己**（`_write_subtask_change` 内已过滤）。
+    # 只有"上传附件 / 改状态"才通知；纯备注修改留痕但**不打扰别人**（与「补记」口径一致）。
+    try:
+        from app.modules.task.flow import _flow_notify_targets
+
+        notify_uids = _flow_notify_targets(db, main, {int(user.id)}) if (added_files or status is not None) else None
+    except Exception:  # noqa: BLE001 - 通知对象解析失败不能影响保存
+        notify_uids = None
+    _write_subtask_change(db, user, main, row, change_parts, file_ids=added_files, notify_uids=notify_uids)
     # 子任务开始处理 → 主任务自动进入「处理中」
     if status_became_doing:
         _auto_advance_main(db, user, main, row, reason="doing")

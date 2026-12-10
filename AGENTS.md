@@ -674,6 +674,72 @@ dsj-helper/
     - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
       G1 不过说明抽象不到位，不许合入。
 
+24. **浏览器桌面通知（第 12 轮，无迁移）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
+    人不在这个标签页就完全收不到预警/派单。现补一层 **Web Notifications**，前端实现 `web/src/utils/browserNotify.ts` + `DefaultLayout.vue`。
+    - **纯前端能力，后端零改动**：数据源就是已有的 `GET /notifications?unread_only=true`，**不新增表、不加推送通道**（内网 HTTP 无 Service Worker 推送条件）。
+    - **权限只能由用户手势申请**：`Notification.requestPermission()` 在非点击调用里会被 Chrome 静默忽略（返回 `default` 且不弹框）。
+      因此**只有**顶栏「桌面通知」按钮 / 抽屉里的开关能触发申请（`requestPermission()`），轮询里拿到 `default` **不申请**、只显示提示。
+    - **内网 HTTP 不是安全上下文**：`'Notification' in window` 在 `http://10.x.x.x` 下可能为 false。
+      这不是 bug，必须用 `explainUnavailable()` 明确告诉用户原因（改用 Chrome/Edge 或把地址加进「允许的不安全来源」），
+      **禁止**只弹一句"请开启权限"。
+    - **首次开启不刷屏**：`pollOnce({baseline:true})` 先把当前未读全部写进"已见"表（localStorage `dsj_browser_notify_seen`，只留最近 300 条），
+      之后**新增**的才弹；否则一开开关就是几十张桌面卡片。
+    - **去重是硬要求**：轮询 60s 一次，同一条通知只弹一次；点开卡片走 `router.push(link)`（`link` 是后端给的 `/task/12` 这类站内路径）。
+    - **两种轮询行为不同，不要合并**：未读数仍是 **30s 且页面可见时才跑**；桌面通知 **60s 且页面隐藏时照跑**（这正是它的意义）。
+      页面重新可见时补跑一次同步角标。
+    - **免打扰**：本地时间窗口（默认 22:00–08:00，`QUIET_HOURS_KEY` 可改/关闭），夜间不弹桌面通知但站内信照常记录，避免半夜把人吵醒。
+    - **页面在前台时不弹系统通知**（用户已能看到铃铛），只刷新角标。
+    - ⚠️ **`ref` 赋值必须写 `.value`**：`deskNotifyOn.value = true` 漏掉 `.value` 会**直接覆盖整个 ref**，
+      表现为"开关点了、localStorage 存了，但按钮不亮、再点也关不掉"（本轮真实踩到）。
+    - 验证限制：开发机 Chromium 的通知权限被策略锁死（headless 下 `Browser.grantPermissions`/`setPermission` 均被忽略），
+      因此端到端只能验证到「申请→开启→基线不刷屏→隐藏时新通知弹桌面→同一条不重弹」这条链路（用受控 `Notification` 替身），
+      **系统横幅本身需在真实桌面环境复核**。
+
+25. **建单「提出人」可选可填（第 12 轮，无迁移）**：用户反馈每次新建任务都要重新敲反馈人姓名。
+    接口 **`GET /tasks/reporter-candidates?keyword=&limit=&scope=mine|all`**（实现在 `task/service.py: reporter_history()`，
+    **必须排在 `/tasks/{task_id}` 之前**）。
+    - **聚合键是 `reporter_name`**（三方人员没有 `reporter_user_id`，只能按姓名去重）；同一姓名取**最新一次**任务的
+      `reporter_org` / `reporter_contact` / `reporter_user_id` 作为推荐值，所以「选中后所属/联系方式一起带出来」。
+    - **`scope=mine` 是默认**：只统计"我建过的任务"的提出人。`scope=all` 需要 `map_service.can_see_all_tasks()`，
+      不满足时 **403 且不静默降级**（与 `/tasks/map` 同一口径，**不要用 `task:edit` 判断**）。
+    - **永不抛异常**：候选只是辅助，查询失败返回空列表，**不能阻止建单**（`try/except` 只用 warning 记日志）。
+    - **前端不一定用 `el-select` 的 `allow-create`**：`filterable + allow-create` 在"手输了文字却没回车"时会**把输入框清空**
+      （value 仍是旧字符串），用户以为填的字被吞了。现实现 `components/task/ReporterPicker.vue`：
+      左侧普通 `el-input`（写什么就是什么、永不丢字）+ 右侧独立「历史」下拉按钮；选中后才出现「所属 / 联系方式」两个可改的补充框，
+      **随建单一起提交** `reporter_org` / `reporter_contact` / `reporter_user_id`。
+    - 两个建单入口**必须用同一控件**：`views/task/TaskListView.vue`（建单弹窗）与 `components/task/CreateTaskDialog.vue`（专项内建单）。
+    - `ReporterPicker` 不是 `el-*` 表单控件，拿不到 Element 自动加的 `is-error` 类：红框由 `el-form` 的 `@validate` 事件回调
+      `onFormValidate()` 翻成 `:invalid`（`prop` 可能是字符串或数组）。
+    - 回归：`tests/test_task_reporter_candidates.py`（11 例：路由不被 `{task_id}` 抢占、按姓名聚合取最新联系方式、
+      空提出人不入候选、`mine` 隔离、`all` 越权 403、关键字、limit、选中值落库后下次仍是候选）。
+
+26. **处理记录的附件与子任务动作留痕（第 12 轮，无迁移）**：用户反馈「处理记录把子任务上传附件、修改操作记录下来，
+    显示出来，附件要可以预览下载」。改成两件事：
+    - **`progress[].files[]` 由后端一次给出**（`task/service.py: list_progress()` → `_progress_file_meta()`，
+      复用 `subtasks.file_brief()` 的字段口径）：`id/name/size/is_image/mime/download_url`。
+      历史实现只给 `file_ids`，前端要**逐个**请求 `GET /files/{id}/meta`（N 条记录 × M 个附件），
+      拿不到文件名时界面只剩「附件 #123」。**新增任何"列表里带附件"的接口都照此办理，不要让前端 N+1 查元信息。**
+      元信息查询失败**只降级为少附件、不抛异常**（时间线必须照常返回，`files=[]`、`file_ids` 保留）。
+    - **子任务上的动作要进主任务处理记录**：`subtasks.update_subtask()` 收集本次"到底改了什么"
+      （上传/移除附件、步骤状态变化、备注变化），最后调 `_write_subtask_change()` **写一条** `task_progress`：
+      `action='process'`（= 补记语义，**不推进状态机**，`from_status == to_status`）、内容以「【实施步骤】「步骤名」…」开头、
+      **新上传的附件进 `file_ids`**（所以记录里能直接预览图片、下载其它文件）。
+      - **"没变化就不写"**：重复保存同一备注、空 `file_ids` 都不产生记录（否则时间线被刷屏）；
+      - 状态用**中文名**（待处理/进行中/已完成/已取消），不把 `done/doing` 代号甩给用户（§4.0 F1）；
+      - **通知口径**：上传附件/改状态 → 通知主任务相关人（`flow._flow_notify_targets`，**排除操作人自己**，
+        标题「任务步骤有更新」）；**纯备注修改只留痕不通知**（与「补记」一致，避免打扰）。
+      - ⚠️ **务必在 `_auto_advance_main()` 之前写**：那个函数可能把主任务从 received/assigned 推进到
+        processing，先写能让记录的 `from_status/to_status` 与"操作发生时"一致；且**它之后**还可能有别的 flush，
+        顺序写反会导致"步骤状态已变、记录里的状态却是新状态"的自相矛盾。
+    - **前端 `TaskProgressList.vue`**：直接用 `rec.files[]` 渲染 —— 图片走 `AuthImage`（鉴权 blob → 缩略图 →
+      点击 `el-image-viewer` 大图，左右可切同一条记录里的其它图）；非图片显示「文件名 + 大小 + 下载」，
+      下载走 `downloadFile(id, name)`（**带 Bearer 的 blob**，`/api/v1/files/{id}?download=1` 返回 200）。
+      `file_ids` 仍在，老数据（只有 id 没有元信息）按图片兜底渲染，不会显示成"加载失败"。
+    - ⚠️ **改完后端必须重启 API 进程**：本轮验证时后端逻辑已改好，但 8000 端口上跑的还是旧进程，
+      表现为"接口 200、记录就是不出现"——排查花了很久。**任何后端改动验证前先确认进程是新起的**。
+    - 回归：`tests/test_task_progress_files.py`（9 例：`files[]` 元信息、无附件为空数组、元信息失败不拖垮时间线、
+      子任务传附件写记录并挂附件、状态变化用中文名、备注变化留痕、**无变化不写记录**、移除附件留痕、变更通知相关人）。
+
 ---
 
 ## 6. 部署（内网离线）

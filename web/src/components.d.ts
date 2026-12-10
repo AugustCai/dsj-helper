@@ -94,6 +94,7 @@ declare module 'vue' {
     PermMatrix: typeof import('./components/common/PermMatrix.vue')['default']
     PinIcon: typeof import('./components/common/PinIcon.vue')['default']
     RelativeTime: typeof import('./components/common/RelativeTime.vue')['default']
+    ReporterPicker: typeof import('./components/task/ReporterPicker.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     SeverityTag: typeof import('./components/common/SeverityTag.vue')['default']

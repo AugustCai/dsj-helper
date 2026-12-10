@@ -532,7 +532,7 @@
         ⑥ 由我负责/指派处理人 → ⑦ 关联资源/协作者
         注意：**不再有「任务类型」单选**——选专项分类就是专项任务，task_type 由分类决定。
       -->
-      <el-form ref="formRef" :model="createForm" :rules="rules" label-width="104px" label-position="right">
+      <el-form ref="formRef" :model="createForm" :rules="rules" label-width="104px" label-position="right" @validate="onFormValidate">
 
         <!-- ① 任务分类（必填，两级级联） -->
         <el-form-item label="任务分类" prop="category_id">
@@ -635,8 +635,19 @@
         <template v-if="createForm.task_type === 'ops'">
           <!-- ③ 谁报的问题 + 什么时候要 -->
           <el-form-item label="提出人" prop="reporter_name">
-            <el-input v-model="createForm.reporter_name" placeholder="任意输入，如「张伟」；三方人员无需系统账号" maxlength="64" />
-            <div class="form-hint term-hint">反馈人可以是系统外人员（业务方/供应商），直接填写姓名即可</div>
+            <!-- 第 11 轮：「可以选可以填」——历史填过的反馈人做下拉候选，新名字直接手输 -->
+            <ReporterPicker
+              v-model="createForm.reporter_name"
+              v-model:org="createForm.reporter_org"
+              v-model:contact="createForm.reporter_contact"
+              placeholder="选择此前填过的提出人，或直接输入姓名（如「张伟」）"
+              :can-see-all="canSeeAllTasks"
+              :invalid="!!reporterInvalid"
+              @pick="onReporterPick"
+            />
+            <div class="form-hint term-hint">
+              点右侧「历史」可选之前填过的提出人（自动带出所属/联系方式）；新名字直接输入即可，三方人员无需系统账号
+            </div>
           </el-form-item>
           <el-form-item label="截止日期" prop="due_at">
             <el-date-picker
@@ -902,6 +913,7 @@ import SeverityTag from '@/components/common/SeverityTag.vue'
 import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
+import ReporterPicker from '@/components/task/ReporterPicker.vue'
 import ImageTaskDialog from '@/views/task/ImageTaskDialog.vue'
 
 import { useAuthStore } from '@/stores/auth'
@@ -965,6 +977,26 @@ const auth = useAuthStore()
 //    会出现"能编辑但 data_scope=SELF 的角色，列表能切全部、任务导图 403"。
 //    「能编辑任务」≠「能看全部任务」，不要再改回去。
 const canSeeAll = computed(() => auth.isAdmin || auth.dataScope !== 'SELF')
+
+/* ------------------------------------------------ 提出人历史候选（第 11 轮） */
+/**
+ * 「看全员历史提出人」是否可用。
+ *
+ * 与后端 `can_see_all_tasks()`（docs/21 §5.5）同口径：管理员或 data_scope=TEAM/ALL。
+ * **不能**用 `task:edit` 判断（能编辑任务 ≠ 能看全部任务，后台会 403）。
+ */
+const canSeeAllTasks = computed(() => auth.isAdmin || ['TEAM', 'ALL'].includes(auth.dataScope))
+/** 提出人校验失败态：`<el-form-item>` 一直包着这个控件，错误文案仍由 `el-form` 渲染；
+ *  这里只用来给输入框加红框（ReporterPicker 是普通组件，拿不到 Element 的 `is-error` 类）。 */
+const reporterInvalid = ref(false)
+
+/** 从历史里选了某个提出人：带走所属/联系方式/关联用户；输入框后续再手改则清空这些 */
+function onReporterPick(it: { name: string; user_id?: number | null }) {
+  createForm.reporter_user_id = it.user_id || undefined
+  reporterInvalid.value = false
+  // 提出人变了 → 模板里的 `{{reporter}}` 要跟着变（用户没动过正文时才重渲染，见 watch）
+  void refreshTemplateIfUntouched()
+}
 function initialScope(): 'mine' | 'all' {
   if (!canSeeAll.value) return 'mine'
   const q = route.query.scope as string | undefined
@@ -1303,6 +1335,21 @@ async function loadPhases(projectId?: number | null) {
 }
 
 const formRef = ref()
+
+/**
+ * 提出人红框跟随校验结果。
+ *
+ * `ReporterPicker` 是普通组件（不是 `el-*` 表单控件），拿不到 Element 自动加的 `is-error` 类，
+ * 所以用 `validate` 事件把当前校验结果翻成 `:invalid`。
+ * ⚠️ 捕获阶段监听：Element 的 `validate` 事件是 `emit` 出来的，冒泡阶段也能到；
+ * 这里只关心 `reporter_name` 一个字段，其它字段的错误不影响红框。
+ */
+function onFormValidate(prop: string | string[], isValid: boolean) {
+  // `el-form` 的 validate 事件：prop 可能是数组（级联/嵌套字段），这里只认提出人
+  const props = Array.isArray(prop) ? prop : [prop]
+  if (!props.includes('reporter_name')) return
+  reporterInvalid.value = !isValid && !String(createForm.reporter_name || '').trim()
+}
 const createForm = reactive<any>({
   /** 当前任务类型（由「所选分类的一级」决定，不再让用户单独选） */
   task_type: 'ops',
@@ -1317,6 +1364,10 @@ const createForm = reactive<any>({
   description: '',
   // docs/18（D5 / D10 / §13.4）
   reporter_name: '',
+  /** 第 11 轮：从历史提出人选中的「所属 / 联系方式」（可手改；手输新名字时为空） */
+  reporter_org: '',
+  reporter_contact: '',
+  reporter_user_id: undefined as number | undefined,
   receive_by_self: true,
   assignee_id: undefined,
   problem: '',
@@ -1531,7 +1582,7 @@ const rules = computed(() => {
     title: [{ required: true, message: '请输入标题', trigger: 'blur' }],
     priority: [{ required: true, message: '请选择优先级', trigger: 'change' }],
     // 运维任务结构化字段必填（docs/18 §13.4）
-    reporter_name: isOps ? [{ required: true, message: '请填写提出人', trigger: 'blur' }] : [],
+    reporter_name: isOps ? [{ required: true, message: '请填写提出人（可选历史或直接输入）', trigger: ['blur', 'change'] }] : [],
     problem: isOps ? [{ required: true, message: '请填写问题描述', trigger: 'blur' }] : [],
     due_at: isOps ? [{ required: true, message: '请选择截止时间', trigger: 'change' }] : [],
     // 专项分类：必须挂在某个专项下（docs/22 §5.2）
@@ -2211,6 +2262,9 @@ function resetCreate() {
     due_at: defaultDueAt(),
     description: '',
     reporter_name: '',
+    reporter_org: '',
+    reporter_contact: '',
+    reporter_user_id: undefined,
     receive_by_self: true,
     assignee_id: undefined,
     problem: '',
@@ -2224,6 +2278,7 @@ function resetCreate() {
   for (const k of Object.keys(createVarValues)) delete createVarValues[k]
   aiBrief.value = ''
   varTouched.value = false
+  reporterInvalid.value = false
   createForm.project_id = undefined
   createForm.phase_id = undefined
 }
@@ -2338,6 +2393,7 @@ async function onOpenAttachment(f: Attachment) {
 
 async function doCreate() {
   const valid = await formRef.value?.validate().catch(() => false)
+  reporterInvalid.value = !valid && !String(createForm.reporter_name || '').trim()
   if (!valid) return
   // 兜底：cascader 只选到一级时 pickCategoryId 为 null，表单校验已拦，这里再防一次
   const categoryId = pickCategoryId(createForm.category_id)
@@ -2363,6 +2419,10 @@ async function doCreate() {
     if (isOps) {
       // docs/18 §13.4：运维任务结构化字段（无 Markdown）
       payload.reporter_name = createForm.reporter_name?.trim() || ''
+      // 第 11 轮：从历史提出人带出的所属/联系方式（可手改），一起落库
+      payload.reporter_org = createForm.reporter_org?.trim() || undefined
+      payload.reporter_contact = createForm.reporter_contact?.trim() || undefined
+      payload.reporter_user_id = createForm.reporter_user_id || undefined
       payload.description = createForm.problem?.trim() || undefined
       payload.receive_by_self = createForm.receive_by_self
       payload.assignee_id = createForm.receive_by_self ? createForm.assignee_id || undefined : undefined

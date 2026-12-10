@@ -474,6 +474,80 @@ def _resource_names(db: Session, ids: Iterable[int | None]) -> dict[int, str]:
     return {r[0]: (r[3] or f"{r[1] + '.' if r[1] else ''}{r[2]}") for r in rows}
 
 
+# ------------------------------------------------------------------ 提出人历史候选（建单复用）
+def reporter_history(
+    db: Session,
+    user: CurrentUser | None = None,
+    *,
+    keyword: str | None = None,
+    limit: int = 20,
+    scope: str = "mine",
+) -> list[dict[str, Any]]:
+    """建单时「提出人」的历史候选（第 11 轮）：按 `reporter_name` 聚合**最近用过**的反馈人。
+
+    产品口径（用户原话）：「任务的提出人优化，加载之前任务填过的反馈人，可以选可以填」——
+    支持自由输入，但把历史填过的名字列成下拉候选，减少每次重新敲字。
+
+    - 聚合键是 `reporter_name`（三方人员没有 `reporter_user_id`，只能按姓名去重）；
+    - 同一姓名取**最新一次**的 `reporter_org` / `reporter_contact` / `reporter_user_id` 作为推荐值，
+      这样选了「张伟（交易组）」之后联系方式也能一起带出来；
+    - `scope=mine`（默认）：只统计当前用户**创建过**的任务（提出人通常就是自己团队对接的人）；
+      `scope=all`：全量历史（需要能看全部任务的 `data_scope`，由路由层用 `can_see_all_tasks` 把闸）；
+    - `keyword` 关键字过滤（姓名/所属/联系方式 模糊），供 `el-select` 的 `remote` 搜索用；
+    - **永不抛异常**：历史候选只是辅助，挂了也不该阻止建单（返回空列表）。
+    """
+    try:
+        name_col = func.coalesce(Task.reporter_name, "")
+        stmt = (
+            select(
+                name_col.label("name"),
+                func.max(Task.id).label("last_id"),
+                func.count().label("times"),
+            )
+            .where(name_col != "")
+            .group_by(name_col)
+        )
+        if scope != "all" and user is not None:
+            stmt = stmt.where(Task.created_by == int(user.id))
+        kw = (keyword or "").strip()
+        if kw:
+            like = f"%{kw}%"
+            conds = [Task.reporter_name.like(like), Task.reporter_org.like(like), Task.reporter_contact.like(like)]
+            if kw.isdigit():
+                conds.append(Task.reporter_user_id == int(kw))
+            stmt = stmt.where(or_(*conds))
+        # 最近的在前：按"该姓名最近一次出现的任务 id"倒序，次数作为第二排序
+        stmt = stmt.order_by(func.max(Task.id).desc()).limit(min(max(int(limit or 20), 1), 100))
+        rows = db.execute(stmt).all()
+        if not rows:
+            return []
+        last_ids = [int(r[1]) for r in rows if r[1]]
+        latest: dict[int, Task] = {}
+        if last_ids:
+            for row in db.execute(select(Task).where(Task.id.in_(last_ids))).scalars().all():
+                latest[int(row.id)] = row
+        out: list[dict[str, Any]] = []
+        for name, last_id, times in rows:
+            src = latest.get(int(last_id or 0))
+            if src is None:
+                continue
+            out.append(
+                {
+                    "name": name,
+                    "org": getattr(src, "reporter_org", None),
+                    "contact": getattr(src, "reporter_contact", None),
+                    "user_id": getattr(src, "reporter_user_id", None),
+                    "times": int(times or 0),
+                    "last_used_at": as_iso(getattr(src, "created_at", None)),
+                    "last_task_id": int(last_id or 0),
+                }
+            )
+        return out
+    except Exception as exc:  # noqa: BLE001 - 候选只是辅助，绝不阻塞建单
+        logger.warning("提出人历史候选查询失败：%s", type(exc).__name__)
+        return []
+
+
 def _reporter_dict(row: Task) -> dict[str, Any]:
     """反馈人结构化对象（docs/18 §4.6）：三方人员无 reporter_user_id，仍可完整使用。"""
     return {
@@ -600,7 +674,14 @@ def _task_alerts(db: Session, task_id: int) -> list[dict[str, Any]]:
 
 # ====================================================================== 处理记录与流程图（docs/18 §5 / §13.3）
 def list_progress(db: Session, task_id: int) -> list[dict[str, Any]]:
-    """节点处理记录时间线（按时间正序）。"""
+    """节点处理记录时间线（按时间正序）。
+
+    **附件必须带元信息**（第 12 轮）：每条记录除了 `file_ids`，还返回 `files[]`
+    （`id/name/size/is_image/mime/download_url`）。历史实现只给 `file_ids`，前端只能
+    逐个再请求 `GET /files/{id}/meta`（N 条记录 × M 个附件 = N×M 个请求，且任一个失败整块渲染异常），
+    而且拿不到文件名时界面上只剩 `附件 #123`。这里一次性 join 出来，前端直接渲染
+    「图片预览 / 文件下载」，**处理记录里的附件（含子任务里上传的）都能预览与下载**。
+    """
     try:
         rows = (
             db.execute(
@@ -612,22 +693,59 @@ def list_progress(db: Session, task_id: int) -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001 - 表不存在时退化为空
         return []
     names = user_name_map(db, [r.actor_id for r in rows])
-    return [
-        {
-            "id": r.id,
-            "action": r.action,
-            "action_label": ACTION_LABELS.get(r.action, r.action),
-            "actor_id": r.actor_id,
-            "actor_name": names.get(r.actor_id) or f"#{r.actor_id}",
-            "from_status": r.from_status,
-            "to_status": r.to_status,
-            "content": r.content,
-            "file_ids": r.file_ids or [],
-            "rejected_from": r.rejected_from,
-            "created_at": as_iso(r.created_at),
+    # 一次性把整条时间线上出现过的附件都查出来（同一个附件可被多条记录引用）
+    meta = _progress_file_meta(db, [fid for r in rows for fid in (r.file_ids or [])])
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        file_ids = [int(f) for f in (r.file_ids or []) if f]
+        out.append(
+            {
+                "id": r.id,
+                "action": r.action,
+                "action_label": ACTION_LABELS.get(r.action, r.action),
+                "actor_id": r.actor_id,
+                "actor_name": names.get(r.actor_id) or f"#{r.actor_id}",
+                "from_status": r.from_status,
+                "to_status": r.to_status,
+                "content": r.content,
+                "file_ids": file_ids,
+                # 附件元信息（缺失的文件自动跳过，不出现 `附件 #id` 这种空壳）
+                "files": [meta[f] for f in file_ids if f in meta],
+                "rejected_from": r.rejected_from,
+                "created_at": as_iso(r.created_at),
+            }
+        )
+    return out
+
+
+def _progress_file_meta(db: Session, file_ids: list[int | None]) -> dict[int, dict[str, Any]]:
+    """处理记录附件的元信息（id → {id,name,size,is_image,mime,download_url}）。
+
+    **永不抛异常**：文件表不可用时返回空字典，记录本身照常返回（附件退化为只有 id）。
+    统一复用 `subtasks.file_brief()` 的字段口径，前端只需要一套渲染逻辑。
+    """
+    wanted = sorted({int(f) for f in file_ids if f})
+    if not wanted:
+        return {}
+    try:
+        from app.modules.task.subtasks import file_brief
+
+        items = file_brief(db, wanted)
+    except Exception as exc:  # noqa: BLE001 - 附件元信息缺失不能拖垮时间线
+        logger.warning("处理记录附件元信息查询失败：%s", type(exc).__name__)
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for it in items:
+        out[int(it["id"])] = {
+            "id": int(it["id"]),
+            "name": it.get("name") or f"#{it['id']}",
+            "size": it.get("size"),
+            "is_image": bool(it.get("is_image")),
+            "mime": it.get("mime"),
+            # 前端下载统一走 `downloadFile(id)`（要带 Bearer），这里给的是**接口路径**仅供参考
+            "download_url": f"/api/v1/files/{it['id']}",
         }
-        for r in rows
-    ]
+    return out
 
 
 def _first_progress(progress: list[dict[str, Any]], action: str) -> dict[str, Any] | None:

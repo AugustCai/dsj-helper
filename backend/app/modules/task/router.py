@@ -174,6 +174,32 @@ def list_tasks(
     )
 
 
+@router.get("/tasks/reporter-candidates")
+def reporter_candidates(
+    keyword: str | None = Query(default=None, description="关键字（姓名/所属/联系方式 模糊）"),
+    limit: int = Query(default=20, description="最多返回条数（硬上限 100）"),
+    scope: str = Query(default="mine", description="mine=我建过的任务（默认）/ all=全量历史（需能看全部任务）"),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """建单「提出人」历史候选：之前任务里填过的反馈人，可选可填（第 11 轮）。
+
+    ⚠️ **必须定义在 `/tasks/{task_id}` 之前**（静态子路径优先，AGENTS.md 路由约定）。
+
+    `scope=all` 需要 `can_see_all_tasks()`（`data_scope` 为组内/全部）——不满足时**不静默降级**，
+    明确 403，否则运维人员会以为"系统里没人报过单"。
+    """
+    scope = (scope or "mine").lower()
+    if scope not in ("mine", "all"):
+        raise AppError("INVALID_SCOPE", "scope 只能是 mine 或 all", 422)
+    if scope == "all" and not map_service.can_see_all_tasks(current):
+        raise AppError("FORBIDDEN", "无权查看全量提出人历史（需要组内或全部数据范围）", 403)
+    return {
+        "items": service.reporter_history(db, current, keyword=keyword, limit=limit, scope=scope),
+        "scope": scope,
+    }
+
+
 @router.get("/tasks/map")
 def task_map(
     scope: str = Query("mine", description="mine=与我有关（默认）/ all=全部（需 data_scope 为组内或全部）"),
