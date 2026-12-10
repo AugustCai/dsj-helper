@@ -26,7 +26,18 @@ export type LeaderPolicyValue = 'supervise' | 'assist'
 export type ProjectMemberRole = 'owner' | 'manager' | 'member' | 'viewer'
 export type ProjectMemberStatus = 'active' | 'pending' | 'left'
 export type DocKind = 'editable' | 'preview' | 'legacy' | 'binary'
-export type DocRenderMode = 'native' | 'editable' | 'server_html' | 'client_mammoth' | 'none'
+/**
+ * 渲染方式（后端 `GET /projects/doc-kinds` 的 `render` 字段，**唯一事实来源**）。
+ *
+ * - `server_html`：服务端渲染成 HTML（xlsx / csv / docx），前端只负责排版；
+ * - `client_pptx`：**前端**自己解析（`PptxViewer.vue` / pptx-preview），服务端没有 PPT 渲染器；
+ * - `native`：浏览器原生（图片 / PDF / HTML）；
+ * - `editable`：纯文本（只读 `<pre>` 或编辑器）；
+ * - `none`：没有可用的渲染路径，只下载。
+ *
+ * ⚠️ `client_mammoth` 是**历史值**（v1 计划用 mammoth 渲染 docx，最终没用），保留只为兼容老字典缓存。
+ */
+export type DocRenderMode = 'native' | 'editable' | 'server_html' | 'client_mammoth' | 'client_pptx' | 'none'
 export type PhaseStatusValue = 'planned' | 'active' | 'achieved' | 'closed'
 export type PhaseKindValue = 'phase' | 'maintenance'
 export type LockEol = 'lf' | 'crlf'
@@ -1009,7 +1020,22 @@ export interface DocKindsPayload {
   version_keep: number
   trash_days: number
   lock: DocLockConfig
-  features: { html_preview: boolean; lo_convert: boolean }
+  /**
+   * 前端渲染**能力位**（docs/20a §4）：前端按能力位决定用哪个渲染器，**不要按扩展名硬编码**。
+   * 后端加一个渲染器时只翻这里，前端无需发版即可感知。
+   */
+  features: {
+    html_preview: boolean
+    lo_convert: boolean
+    /** `PdfViewer.vue`（pdfjs-dist）是否可用 */
+    pdf_js?: boolean
+    /** 预留：客户端 docx 渲染器（当前 docx 走服务端） */
+    docx_client?: boolean
+    /** `PptxViewer.vue`（pptx-preview）是否可用 */
+    pptx_client?: boolean
+    /** `ExcelViewer.vue`（exceljs 高保真）是否可用 */
+    xlsx_client?: boolean
+  }
 }
 
 /** 文件类型三档字典（页面一般通过 `useDocKindStore()` 取缓存，不必直接调） */

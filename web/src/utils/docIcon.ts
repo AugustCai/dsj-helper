@@ -167,12 +167,14 @@ export type AttachKind = 'image' | 'pdf' | 'docx' | 'sheet' | 'text' | 'ppt' | '
  *
  * ⚠️ **只能返回"真的能看"的档位**（A8：绝不出现按钮能点、点了弹报错）。
  *
- * 2026-12-10 补：`docx` / `xlsx` 现在**真能预览** —— 后端新增 `GET /files/{id}/render/html`
- * （复用文档库的 docx/xlsx 渲染器，鉴权走 `file.can_read`），前端 `DocPreviewDialog`
- * 的 `source='file'` 直接用它，所以这两档不再落到 `download`。
- * `csv` 归 `text`（当纯文本读比表格 HTML 更好用）。
+ * 演进（每一步都是"原本只能下载 → 现在能看"，不要退回）：
+ * - `docx` / `xlsx`：后端 `GET /files/{id}/render/html`（复用文档库渲染器，鉴权 `file.can_read`）；
+ * - `csv` 归 `text`：当纯文本读比表格 HTML 更好用；
+ * - **`pptx`（docs/20a P2）**：前端 `PptxViewer.vue`（`pptx-preview`）自己解析，**不需要后端接口**。
+ *   它体积大、可能解析失败，所以它是"尽力而为"的一档：失败必须降级下载（`DocPreviewDialog` 负责）。
  *
- * 仍然只能下载的：`pptx`（无渲染器）、`doc/xls/ppt` 老格式、压缩包、含宏容器。
+ * **仍然只能下载的**：`.doc/.xls/.ppt` 老格式（二进制私有格式，无任何 JS 渲染器）、
+ * 压缩包、含宏容器。这些**不假装能预览**。
  */
 export function attachKind(doc: DocLike | null | undefined): AttachKind {
   const e = extOfDoc(doc)
@@ -180,6 +182,7 @@ export function attachKind(doc: DocLike | null | undefined): AttachKind {
   if (e === 'pdf') return 'pdf'
   if (e === 'xlsx') return 'sheet'
   if (e === 'docx') return 'docx'
+  if (e === 'pptx') return 'ppt'
   if (isTextExt(e)) return 'text'
   return 'download'
 }

@@ -32,3 +32,8 @@ dist/
 dist.zip
 *.tgz
 *.tar.gz
+
+# pdfjs 运行时资源（cmaps/标准字体/wasm，约 192 文件 2.6MB）：
+# 由 `web/scripts/copy-pdfjs-assets.mjs` 在 `npm run dev|build` 前从 node_modules 拷入，
+# **不入库**（升级 pdfjs-dist 后自动重拷，提交进仓库只会制造巨大的无意义 diff）。
+web/public/pdfjs/

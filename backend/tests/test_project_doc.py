@@ -239,7 +239,9 @@ class TestClassify:
         ("a.dotm", "binary", "dotm"),
         ("a.xltm", "binary", "xltm"),
         ("a.potm", "binary", "potm"),
-        ("a.pptx", "binary", "pptx"),
+        # ⚠️ 2026-12-11：`pptx` 从 `binary` 移到 `preview` 档（docs/20a P2 落地前端 `PptxViewer.vue`）。
+        # 它**不再是"只下载"**，改这一条是需求变更，不是放宽断言。
+        ("a.pptx", "preview", "pptx"),
         ("a.odt", "binary", "odt"),
         ("a.ods", "binary", "ods"),
         ("a.odp", "binary", "odp"),

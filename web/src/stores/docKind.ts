@@ -29,9 +29,9 @@ const CACHE_TTL_MS = 60 * 60 * 1000 // 1 小时（后端字典是静态常量，
 //: 缓存键。**改版时必须升这个号**：后端改了「某扩展名的渲染方式」后，
 //: 浏览器里残留的旧字典会让前端按旧口径判定（真实踩坑：docx 后端已改成 server_html，
 //: 但前端缓存里还是 client_mammoth → 界面上 docx 一直显示"不支持在线预览"）。
-const CACHE_KEY = 'dsj_doc_kinds_v2'
+const CACHE_KEY = 'dsj_doc_kinds_v3'
 /** 历史缓存键：升级后主动清掉，避免占着 localStorage 且让人误以为"还有旧数据" */
-const LEGACY_CACHE_KEYS = ['dsj_doc_kinds_v1']
+const LEGACY_CACHE_KEYS = ['dsj_doc_kinds_v1', 'dsj_doc_kinds_v2']
 
 /** 拉取失败/未加载时的兜底（**不是扩展名清单**，只是一份中性的空字典，避免页面白屏） */
 const EMPTY: DocKindsPayload = {
@@ -48,7 +48,7 @@ const EMPTY: DocKindsPayload = {
   version_keep: 50,
   trash_days: 30,
   lock: { ttl_seconds: 90, heartbeat_seconds: 30 },
-  features: { html_preview: false, lo_convert: false },
+  features: { html_preview: false, lo_convert: false, pdf_js: false, docx_client: false, pptx_client: false, xlsx_client: false },
 }
 
 interface Persisted {

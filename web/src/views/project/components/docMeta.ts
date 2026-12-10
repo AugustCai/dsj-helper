@@ -59,7 +59,7 @@ export function isTextKind(doc: MaybeDoc): boolean {
 export function renderOfDoc(doc: MaybeDoc): DocRenderMode {
   if (!doc) return 'none'
   const r = doc?.render as DocRenderMode | undefined
-  if (r && ['native', 'editable', 'server_html', 'client_mammoth', 'none'].includes(r)) return r
+  if (r && ['native', 'editable', 'server_html', 'client_mammoth', 'client_pptx', 'none'].includes(r)) return r
   return (useDocKindStore().renderOf(doc?.ext) as DocRenderMode) || 'none'
 }
 
@@ -144,14 +144,14 @@ export function canPreviewDoc(doc: MaybeDoc): boolean {
   if (!doc || doc.in_trash === true) return false
   const ext = extNorm(doc.ext)
   const render = renderOfDoc(doc)
-  // ① 需要特殊渲染的（xlsx/csv）→ 服务端 HTML
-  if (render === 'server_html') return true
-  // ② 明确"不渲染"的（docx 未接 mammoth、pptx/odt/含宏容器）→ 只有下载
+  // ① 服务端 HTML（xlsx / csv / docx）与前端客户端渲染（pptx，docs/20a P2）→ 都能预览
+  if (render === 'server_html' || render === 'client_pptx') return true
+  // ② 明确"不渲染"的（odt/ods/odp、含宏容器等）→ 只有下载
   if (render === 'client_mammoth' || render === 'none') {
     // 但 `none` 也可能只是"默认渲染"（文本/图片/PDF 在字典里没有条目），继续往下判
     if (!(isTextKind(doc) || isImageDoc(doc) || ext === 'pdf')) return false
   }
-  // ③ 文本（editable 档）→ 只读渲染；图片 / PDF → 鉴权 blob + 浏览器内置
+  // ③ 文本（editable 档）→ 只读渲染；图片 / PDF → 鉴权 blob + 浏览器内置（pdf 另有 pdfjs 兜底）
   return isTextKind(doc) || isImageDoc(doc) || ext === 'pdf'
 }
 
