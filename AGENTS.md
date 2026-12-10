@@ -528,6 +528,17 @@ dsj-helper/
       **安全**：所有文本与属性值 `html.escape(quote=True)`，标签全部自拼，**绝不透传原始 XML**；
       **不输出 `href`/`on*`/`<script>`**。损坏/超 20MB → `supported=false`（**绝不 500**），前端降级下载。
       `xlsx/csv` 的 openpyxl 分支保持不变，`render_html()` 按 ext 分派。
+      **⚠️ 能力边界（v2，2026-12-10 用户实测反馈，见 docs/20a §3.2）**：这套渲染器是"**内容级**"的，
+      **`styles.xml` 整张忽略** → 没有字体字号颜色、没有分页/页眉页脚、没有 `numbering.xml` 编号规则。
+      **目标方向（P2，尚未实施）**：前端 `docx-preview@0.4.x` 做"样式/分页模式"，**服务端渲染器保留为降级路径**（"内容模式"），
+      `RENDER["docx"]` 届时改为 `client_docx` 并升 `stores/docKind.ts` 缓存键。**mammoth 方案已作废**（丢样式、保语义，与诉求相反）。
+    - **PDF 预览现状是坏的（v2 待修）**：`/documents/{id}/raw` 同时给 `Content-Disposition: inline; filename="…"` 与
+      `Content-Security-Policy: sandbox`，浏览器内置阅读器会把它当附件**触发下载/白框**。P0 = 只发 `filename*=UTF-8''` 并去掉沙箱 CSP
+      （**同步改 `tests/test_project_doc.py::test_raw_inline_headers`**）；P1 = 不足时引 `pdfjs-dist@5.4.x`。
+    - **`/raw` 的 CSP 与附件名不是可选装饰**：任何"给预览用的字节端点"都要保证 ① 文件名可被阅读器识别；② CSP 不把文档丢进不透明源。
+    - **`xlsx` 预览的样式同样全丢**（`read_only=True` 不提供 `merged_cells`，`values_only` 丢掉字体/填充/对齐/列宽）：
+      P0 = 后端补"合并/列宽/行高/粗体/字号/颜色/对齐/数字格式"，**样式属性只出白名单值，绝不把 `number_format` 等字符串拼进 `style`**（XSS）；
+      P2 可选才引 `exceljs`。`pptx` 目前归 `binary` 只下载，P2 评估 `pptx-preview`（**`pptxjs` 是空壳包，不可用**）。
     - **"能预览"≠"能编辑"（第 9 轮踩坑）**：`DocPreviewDialog` 的编辑按钮必须 `canEdit && docEditable`——
       `canEdit` 只是"这个人在本专项有 edit 权限位"，不代表"这个**文件类型**可编辑"。
       只用前者会让 xlsx/csv（可预览档）在预览窗出现「编辑」按钮，点进去编辑器又打不开（用户实测反馈）。
@@ -641,6 +652,27 @@ dsj-helper/
     - **菜单与权限**：页面 `task.map`（图标 `Connection`，**不要用 `Share`**——那是任务分享语义），菜单 sort 23，
       `report` 23→24、`proj.list` 24→25；操作码 `task_map:view` / `task_map:export` 均只读、**默认授予 leader + operator**；
       别名 `task_map:view/export → menu:task.map` **只对未迁移老角色生效**。
+
+23. **台账一律走平台化框架（docs/23 / docs/23a，约定，强制）**：后续**任何**新台账（报障 / 勘误 / 接入 / …）
+    **禁止复制粘贴**现有台账的 CRUD/导入/导出代码，必须按 `docs/23a` §13 的 **7 步 SOP** 填空实现：
+    `LedgerSpec`（字段/校验/列/hint 一份声明）+ 只声明业务列的 model + 一次建表迁移 + 注册两行
+    （`specs/__init__.py` 的 `SPECS` 与 `importer/adapters.py` 的 `ADAPTERS`）+ `permission_def.py` 生成式登记 + **一行前端路由** + 一份业务断言测试。
+    - **`LedgerSpec` 只做声明**：CRUD / 筛选 / 排序 / 分页 / 导入 / 导出 / 权限 / 审计 / 路由顺序全部由框架提供；
+      在 spec 里写业务逻辑、或复制 `router_base`/`excel.py` 再改，**视为框架缺扩展点 → 先补框架 + 补通用测试，再装台账**。
+    - **字段类型只允许 7 种 `kind`**（`str/int/date/datetime/choice/bool/text`，见 23a §13.4）；要新类型先扩框架、扩表格、扩测试。
+      `choice` 字段**必须有中文适配 + `hint`**（§4.0 F1）；`date` 一律经 `core/timeutil.py` 的 `local_day_start_utc()` 归零时点，
+      **禁止另写时区换算**；`str`/`text` 导出**一律 `str()`**（防 `12-3`、`/2026/12` 被 Excel 转换）。
+    - **`importer` 已解耦为 `ImportAdapter` 协议**：`_run_claimed` 只做调度（进度/取消/失败明细），解析交给按 `biz_type` 注册的适配器。
+      新增台账**只加一行 `ADAPTERS` 注册**，禁止再在 `importer` 里写 `if biz_type == ...` 分支；`worker/importer.py` **不改**。
+    - **路由顺序由 `router_base` 工厂保证**：`template / import / export / task-options / bulk-link` 恒定先于 `{id}` 注册，
+      新台账不会重演"静态路由被 `{id}` 抢占 → 422"。**禁止手工把这些接口写回业务 router**。
+    - **权限一律生成式**：每台账 5 个操作码（`read/write/delete/import/export`）由 `actions_of(spec)` 推导，
+      **禁止手写操作码或往 `ROLE_DEFAULT_CODES` 里加码**；`ledger:import` 不给任何内置角色、`operator` 不给 `ledger:delete`（口径见 docs/23 §4.2）。
+      改动 `permission_def.py` 的生成式必须回归 `test_access_catalog.py` + `test_access_alias_scope.py`（AGENTS.md §1 权限模型是踩坑密集区）。
+    - **新台账自动进入回归**：`tests/test_ledger_framework.py` 用 `pytest.mark.parametrize("spec", SPECS)` 覆盖全部台账，
+      **新台账漏了会红**；`meta.page_key` 必须与后端 `PageDef.key` 完全一致（`test_page_route_paths_exist_in_frontend_router` 守）。
+    - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
+      G1 不过说明抽象不到位，不许合入。
 
 ---
 
