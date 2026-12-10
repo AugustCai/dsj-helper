@@ -190,7 +190,7 @@ onMounted(async () => {
 })
 </script>
 
-<style scoped>
+<style scoped lang="scss">
 /* 级联选项：纵向两行（分类名 + 说明），块级 + 省略。
  * ⚠️ 不要用全局 `.opt-row` / `.opt-help`：说明是长句，横向 flex + nowrap 会把
  * 级联面板撑出弹窗（v1.14 实测「任务分类显示超出弹窗」的根因）。 */
