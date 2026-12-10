@@ -190,29 +190,33 @@ function mainActionText(f: AttachmentFile) {
 /**
  * 把附件适配成 `DocPreviewDialog` 需要的 `ProjectDocument`（**不改类型本身**，F5 的约定）。
  *
- * 任务附件没有档位/版本概念，这里只给"能过 `canPreviewDoc` 判定"的最小字段。
- * `DocPreviewDialog` 在 `source='file'` 下会改走 `/files/{id}/raw` 与 `/files/{id}/render/html`，
- * 所以这里的 `render` 只影响"选哪个 mode 分支"，不影响安全边界。
- * 没有扩展名的老附件无法判定类型 → 直接下载，不弹一个空框。
+ * 任务附件没有"档位/版本"概念，但 `DocPreviewDialog` 的 `resolveMode()` **同时依赖 `kind` 与 `render`**：
+ * - `kind === 'editable'` → 走文本分支（`isTextKind()` 就是判这个）；
+ * - `render === 'server_html'` → 走 docx / 表格分支。
+ * 所以这里必须**按真实类型填**，两个字段都写死会让 txt/md 掉进 unsupported（真实 bug：任务附件
+ * 文本点开只有「下载」，v1.12 修复——`kind` 之前被写死成 `'preview'`）。
+ * 没有扩展名的老附件无法判定类型 → 直接下载，不弹空框。
  */
 function toPreviewDoc(f: AttachmentFile): ProjectDocument | null {
   const ext = extOf(f.name)
   if (!ext || isImg(f) || !canPreviewAttachment(f)) return null
-  // `render` 决定源模式：xlsx/docx/csv 走服务端渲染（server_html），其余走 blob / 文本
   const kind = attachKind(f)
-  const serverRendered = kind === 'sheet' || kind === 'docx'
+  // 服务端渲染（xlsx/docx/csv）用 server_html；文本用 editable；pdf 用 native（浏览器内置）
+  const render: ProjectDocument['render'] =
+    kind === 'sheet' || kind === 'docx' ? 'server_html' : kind === 'text' ? 'editable' : 'native'
   return {
     id: f.id,
     project_id: 0,
     folder_id: null,
     name: displayName(f),
-    kind: serverRendered ? 'preview' : 'preview',
+    // `kind` 必须与 `render` 同口径：文本档是 'editable'，其余是 'preview'
+    kind: kind === 'text' ? 'editable' : 'preview',
     ext,
     mime: f.mime || null,
     size: Number(f.size || 0),
     current_version: 1,
     tags: [],
-    render: serverRendered ? 'server_html' : 'native',
+    render,
     in_trash: false,
   } as ProjectDocument
 }
