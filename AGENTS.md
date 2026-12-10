@@ -532,9 +532,12 @@ dsj-helper/
       **`styles.xml` 整张忽略** → 没有字体字号颜色、没有分页/页眉页脚、没有 `numbering.xml` 编号规则。
       **目标方向（P2，尚未实施）**：前端 `docx-preview@0.4.x` 做"样式/分页模式"，**服务端渲染器保留为降级路径**（"内容模式"），
       `RENDER["docx"]` 届时改为 `client_docx` 并升 `stores/docKind.ts` 缓存键。**mammoth 方案已作废**（丢样式、保语义，与诉求相反）。
-    - **PDF 预览现状是坏的（v2 待修）**：`/documents/{id}/raw` 同时给 `Content-Disposition: inline; filename="…"` 与
-      `Content-Security-Policy: sandbox`，浏览器内置阅读器会把它当附件**触发下载/白框**。P0 = 只发 `filename*=UTF-8''` 并去掉沙箱 CSP
-      （**同步改 `tests/test_project_doc.py::test_raw_inline_headers`**）；P1 = 不足时引 `pdfjs-dist@5.4.x`。
+    - **PDF 预览已修（2026-12-10，docs/20a §3.3.2 P0-1 已实施）**：`/documents/{did}/raw` 现在只发
+      `inline; filename*=UTF-8''真实名`（**无 ascii 兜底名**）+ 不劫持源的 CSP（**不再是 `sandbox`**），
+      与任务附件的 `/files/{id}/raw` 完全同口径。两个头**缺一不可**——兜底名会让浏览器把 PDF 当"有名字的附件"
+      直接下载，`CSP: sandbox` 会让内置阅读器在不透明源里渲染失败。回归：`tests/test_project_doc_preview_pdf.py`。
+      **下载方向（`/download`）必须保留 ascii 兜底名**（"另存为"默认名 + 老客户端），`content_disposition(inline=)` 用它区分。
+      P1（`pdfjs-dist@5.4.x`，给没有内置阅读器的老浏览器兜底）**仍未做**。
     - **`/raw` 的 CSP 与附件名不是可选装饰**：任何"给预览用的字节端点"都要保证 ① 文件名可被阅读器识别；② CSP 不把文档丢进不透明源。
     - **`xlsx` 预览的样式同样全丢**（`read_only=True` 不提供 `merged_cells`，`values_only` 丢掉字体/填充/对齐/列宽）：
       P0 = 后端补"合并/列宽/行高/粗体/字号/颜色/对齐/数字格式"，**样式属性只出白名单值，绝不把 `number_format` 等字符串拼进 `style`**（XSS）；
@@ -546,11 +549,13 @@ dsj-helper/
       任务附件**不能复用** `/documents/{id}/raw|content` 的鉴权（`_capability` 是专项成员口径，附件走 `file_service.can_read`），
       要新增 `GET /files/{id}/raw`；其中 `Content-Disposition` 的 **inline 分支只发 `filename*=UTF-8''`、不带 ascii 兜底名**
       （否则中文名 PDF 被当附件下载），且 `_content_disposition()` 的默认行为必须是 `attachment`（下载接口不受影响）。
-    - **文档库的 PDF 已按 20a P0-1 修好（2026-12-10）**：`/documents/{did}/raw` 现在只发
-      `inline; filename*=UTF-8''真实名`（**无 ascii 兜底名**）+ 不劫持源的 CSP（**不再是 `sandbox`**），
-      与任务附件的 `/files/{id}/raw` 完全同口径。两个头**缺一不可**——兜底名会让浏览器把 PDF 当"有名字的附件"
-      直接下载，`CSP: sandbox` 会让内置阅读器在不透明源里渲染失败。回归：`tests/test_project_doc_preview_pdf.py`。
-      **下载方向（`/download`）必须保留 ascii 兜底名**（"另存为"默认名 + 老客户端），`content_disposition(inline=)` 用它区分。
+    - **任务附件的 Word / Excel 预览（v1.12，2026-12-10）**：新增 `GET /files/{file_id}/render/html`，
+      **渲染代码只有一份**——直接复用 `document_service.render_docx/render_xlsx/render_csv`，
+      鉴权走 `file.can_read`（与 `/files/{id}` 同口径），响应结构与 `/documents/{did}/render/html` **同构**，
+      前端 `DocPreviewDialog` 的 `source='file'` 分支共用渲染代码。
+      **这条路线不引任何前端依赖**：Word/Excel 走服务端渲染（内容级），所以 `docx-preview` / `exceljs` 等
+      **只在要做"样式/分页保真"时才需要**（docs/20a P2）。
+      `pptx` 仍只能下载（服务端无 PPT 渲染器）。失败一律 `supported=false`，**绝不 500**。
     - **"能预览"≠"能编辑"（第 9 轮踩坑）**：`DocPreviewDialog` 的编辑按钮必须 `canEdit && docEditable`——
       `canEdit` 只是"这个人在本专项有 edit 权限位"，不代表"这个**文件类型**可编辑"。
       只用前者会让 xlsx/csv（可预览档）在预览窗出现「编辑」按钮，点进去编辑器又打不开（用户实测反馈）。

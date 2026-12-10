@@ -161,7 +161,7 @@ function displayName(f: AttachmentFile) {
   return f.name || `附件 #${f.id}`
 }
 
-/** 是否"点开能看"（图片 / PDF / 文本；docx、xlsx、pptx、压缩包一律下载） */
+/** 是否"点开能看"（图片 / PDF / Word / Excel / 文本；pptx、压缩包、老格式一律下载） */
 function canPreview(f: AttachmentFile) {
   return isImg(f) || canPreviewAttachment(f)
 }
@@ -173,13 +173,15 @@ function actionTip(f: AttachmentFile) {
   return `${docIconFullName(f)}暂不支持在线预览，点击下载查看`
 }
 
-/** 走"降级下载"的格式：`attachKind` 判定的 `download` 档，加上 `.xlsx`（没有前端表格渲染器） */
+/**
+ * 走"降级下载"的格式：`attachKind` 判定的 `download` 档
+ * （pptx / doc / xls / 压缩包 / 含宏容器；`docx`、`xlsx` 现在有服务端渲染，不再落这里）。
+ */
 function fallsBackToDownload(f: AttachmentFile): boolean {
-  const kind = attachKind(f)
-  return kind === 'download' || (kind === 'sheet' && !isCsvAttach(f))
+  return attachKind(f) === 'download'
 }
 
-/** 「预览 / 下载」主按钮的文案（`xlsx` 也显示「下载」——它确实只能下载） */
+/** 「预览 / 下载」主按钮的文案 */
 function mainActionText(f: AttachmentFile) {
   if (isImg(f)) return '预览'
   return fallsBackToDownload(f) ? '下载' : '预览'
@@ -188,26 +190,29 @@ function mainActionText(f: AttachmentFile) {
 /**
  * 把附件适配成 `DocPreviewDialog` 需要的 `ProjectDocument`（**不改类型本身**，F5 的约定）。
  *
- * 任务附件没有档位/版本概念，这里只给"能过 `canPreviewDoc` 判定"的最小字段：
- * `kind='preview'` + `render='native'`。`DocPreviewDialog` 在 `source='file'` 下会再收窄一次
- * （表格/Word 的服务端渲染在 file 侧不存在 → 落"请下载"分支），所以这里**不承担**安全边界。
+ * 任务附件没有档位/版本概念，这里只给"能过 `canPreviewDoc` 判定"的最小字段。
+ * `DocPreviewDialog` 在 `source='file'` 下会改走 `/files/{id}/raw` 与 `/files/{id}/render/html`，
+ * 所以这里的 `render` 只影响"选哪个 mode 分支"，不影响安全边界。
  * 没有扩展名的老附件无法判定类型 → 直接下载，不弹一个空框。
  */
 function toPreviewDoc(f: AttachmentFile): ProjectDocument | null {
   const ext = extOf(f.name)
   if (!ext || isImg(f) || !canPreviewAttachment(f)) return null
+  // `render` 决定源模式：xlsx/docx/csv 走服务端渲染（server_html），其余走 blob / 文本
+  const kind = attachKind(f)
+  const serverRendered = kind === 'sheet' || kind === 'docx'
   return {
     id: f.id,
     project_id: 0,
     folder_id: null,
     name: displayName(f),
-    kind: 'preview',
+    kind: serverRendered ? 'preview' : 'preview',
     ext,
     mime: f.mime || null,
     size: Number(f.size || 0),
     current_version: 1,
     tags: [],
-    render: 'native',
+    render: serverRendered ? 'server_html' : 'native',
     in_trash: false,
   } as ProjectDocument
 }

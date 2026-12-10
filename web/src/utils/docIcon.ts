@@ -165,47 +165,46 @@ export type AttachKind = 'image' | 'pdf' | 'docx' | 'sheet' | 'text' | 'ppt' | '
 /**
  * 附件点击行为分发（`AttachmentList` 据此决定"开弹窗 / 开大图 / 直接下载"）。
  *
- * ⚠️ **只能返回"真的能看"的档位**（A8：绝不出现按钮能点、点了弹报错）：
- * `docx` 目前**没有**前端渲染器，服务端 `render/html` 也只吃文档库 id（`/documents/{id}`），
- * 任务附件没有对应接口 → 与 `pptx` 一起落到 `download`，由调用方提示"请下载查看"。
- * 等 20a 的 P2（`docx-preview` / `pptx-preview`）落地时，**在这里把档位改成 docx/ppt 即可**，
- * 4 处入口不用动。
+ * ⚠️ **只能返回"真的能看"的档位**（A8：绝不出现按钮能点、点了弹报错）。
+ *
+ * 2026-12-10 补：`docx` / `xlsx` 现在**真能预览** —— 后端新增 `GET /files/{id}/render/html`
+ * （复用文档库的 docx/xlsx 渲染器，鉴权走 `file.can_read`），前端 `DocPreviewDialog`
+ * 的 `source='file'` 直接用它，所以这两档不再落到 `download`。
+ * `csv` 归 `text`（当纯文本读比表格 HTML 更好用）。
+ *
+ * 仍然只能下载的：`pptx`（无渲染器）、`doc/xls/ppt` 老格式、压缩包、含宏容器。
  */
 export function attachKind(doc: DocLike | null | undefined): AttachKind {
   const e = extOfDoc(doc)
   if (IMAGE_EXTS.has(e)) return 'image'
   if (e === 'pdf') return 'pdf'
-  if (e === 'xlsx' || e === 'csv') return 'sheet'
-  if (e === 'docx' || e === 'doc' || isTextExt(e)) {
-    // `doc`（旧格式）永远只下载（§3.23.10），其余文本走只读 `<pre>`
-    if (e === 'doc') return 'download'
-    return isTextExt(e) ? 'text' : 'docx'
-  }
-  if (e === 'xls' || e === 'ppt' || e === 'pptx') return 'download'
+  if (e === 'xlsx') return 'sheet'
+  if (e === 'docx') return 'docx'
+  if (isTextExt(e)) return 'text'
   return 'download'
 }
 
 /**
  * 附件能否在线预览（= `attachKind` 落在可看的档位）。
  *
- * 注意 `docx` 在 {@link attachKind} 里暂时也返回 `download`，所以这里对 docx 是 **false**——
- * 与按钮上的提示保持一致，不能"先说能看、点开再降级"。
+ * 与 {@link attachKind} **必须同口径**：`download` 档不给「预览」按钮，直接下载并在 tooltip
+ * 说明原因，绝不"先说能看、点开再降级"。
  */
 export function canPreviewAttachment(doc: DocLike | null | undefined): boolean {
-  const k = attachKind(doc)
-  return k !== 'download'
+  return attachKind(doc) !== 'download'
 }
 
 /**
- * 表格类附件的扩展名是否真的能被服务端渲染出表格。
+ * 表格类附件的扩展名是否真的是 `.csv`（纯文本，可以当文本读）。
  *
- * 任务附件走的是**客户端**兜底（没有 `/files/{id}/render/html`）：
- * `.xlsx` 没有前端解析器 → 只能下载；`.csv` 是纯文本，可以当文本看。
- * 所以 `attachKind` 把两者都归到 `sheet`（同一个绿色徽标），点击时再用本函数区分。
+ * 历史用途：`.xlsx` 曾经没有渲染接口、和 `.csv` 一起被挤到"只能下载"，靠本函数区分。
+ * **现在 `.xlsx` 已有 `/files/{id}/render/html`，两档彻底分开**（`sheet` / `text`），
+ * 本函数保留给需要"是不是 csv"的调用方，不再参与预览分发。
  */
 export function isCsvAttach(doc: DocLike | null | undefined): boolean {
   return extOfDoc(doc) === 'csv'
 }
+
 
 /**
  * 图片附件的 `is_image` 兜底判定。

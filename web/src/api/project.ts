@@ -730,6 +730,20 @@ export async function fetchFileBlob(fileId: number): Promise<Blob> {
   return resp.data
 }
 
+/**
+ * 取**任务附件**（`file_object`）的服务端渲染结果：`GET /files/{id}/render/html`
+ * （docs/19 §3.23 补充：Word / Excel 只读预览）。
+ *
+ * 为什么不能复用 {@link renderDocumentHtml}：文档库端点走 `project._capability()` 鉴权、
+ * 吃的是"文档 id"；任务附件走 `file.can_read()`、吃"文件 id"，两套鉴权不可互换。
+ * 后端渲染代码是同一份（`document_service.render_docx/render_xlsx/render_csv`），
+ * 所以**响应结构完全同构**，前端渲染逻辑一行不用分叉。
+ */
+export async function renderFileHtml(fileId: number): Promise<RenderHtmlResult> {
+  const resp = await http.get<RenderHtmlResult>(`/files/${fileId}/render/html`, { timeout: 120000 })
+  return resp.data
+}
+
 /** 从 `Content-Disposition` 取文件名（`filename*=UTF-8''...` 优先，中文名才正确） */
 function filenameFromDisposition(cd: string | undefined, fallback: string): string {
   if (!cd) return fallback

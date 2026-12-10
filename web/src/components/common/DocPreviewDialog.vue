@@ -130,6 +130,7 @@ import {
   fetchFileBlob,
   getDocumentText,
   renderDocumentHtml,
+  renderFileHtml,
   type ProjectDocument,
   type SheetHtml,
 } from '@/api/project'
@@ -260,18 +261,16 @@ function resolveMode(doc: ProjectDocument | null): Mode {
 /**
  * 任务附件（`source='file'`）的渲染方式。
  *
- * 与 {@link resolveMode} 的差别**只有一条**：服务端渲染（`render/html`）在 `file` 侧不存在，
- * 所以 `sheet` / `doc` 两档落 `unsupported`。其余走同一套判定：文本 → `text` 分支
- * （内部改走 `/files/{id}/raw`），图片 / PDF → `blob` 分支（内部改走 `/files/{id}/raw`）。
+ * 2026-12-10 起 `sheet` / `doc`（xlsx / csv / docx）**也能渲染**：后端新增
+ * `GET /files/{id}/render/html`（复用文档库的同一份渲染器，鉴权走 `file.can_read`），
+ * 响应结构与文档库同构，所以这里直接沿用 `resolveMode` 的结果即可。
  *
  * ⚠️ 这里**不重算**"能不能预览"，那份矩阵在 `utils/docIcon.attachKind()`，两处必须同口径：
- * 那边返回 `download` 的格式，`AttachmentList` 根本不会打开本弹窗（宁可不出预览按钮）。
+ * 那边返回 `download` 的格式（pptx / doc / xls / 压缩包），`AttachmentList` 根本不会打开本弹窗。
  */
 function resolveFileMode(doc: ProjectDocument | null): Mode {
   if (!doc) return 'idle'
-  const m = resolveMode(doc)
-  if (m === 'sheet' || m === 'doc') return 'unsupported'
-  return m
+  return resolveMode(doc)
 }
 
 /**
@@ -325,7 +324,9 @@ async function loadText(doc: ProjectDocument) {
 async function loadSheets(doc: ProjectDocument) {
   const my = ++seq
   try {
-    const res = await renderDocumentHtml(doc.id)
+    // `source='file'` 走任务附件的渲染端点（同一个渲染器、同样的响应结构），
+    // 文档库仍走 `/documents/{id}/render/html`——两套鉴权不可互换（docs/19 §3.23.4）。
+    const res = props.source === 'file' ? await renderFileHtml(doc.id) : await renderDocumentHtml(doc.id)
     if (my !== seq || disposed) return
     if (!res.supported || !res.sheets?.length) {
       // 服务端明确不支持 / 渲染失败：降级为下载，**必须有提示**
@@ -339,7 +340,7 @@ async function loadSheets(doc: ProjectDocument) {
   } catch (e) {
     if (my !== seq || disposed) return
     mode.value = 'failed'
-    failMsg.value = `表格渲染失败：${errorMessage(e)}。请下载查看。`
+    failMsg.value = `渲染失败：${errorMessage(e)}。请下载查看。`
   }
 }
 
