@@ -115,11 +115,15 @@ def test_start_forbidden_for_unrelated_user(b3, ai_on):
     assert resp.status_code in (403, 404), resp.text
 
 
-def test_start_rejected_for_project_task(b3, ai_on):
+def test_start_allowed_for_project_task(b3, ai_on):
+    """v1.17：专项任务也使用「问题描述」，因此同样支持 AI 评审。
+
+    历史上这里断言 409 `NOT_OPS_TASK`，已随流程统一放开。
+    """
     task = _create(b3, task_type="project")
     resp = _start(b3, task["id"])
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["code"] == "NOT_OPS_TASK"
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "active"
 
 
 def test_admin_can_review_unreceived_task(b3, ai_on):

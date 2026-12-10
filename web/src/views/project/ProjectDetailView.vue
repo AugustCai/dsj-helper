@@ -468,6 +468,7 @@
       <ProjectTasksTab
         v-else-if="activeTab === 'tasks'"
         :project-id="project.id"
+        :project-name="project.name"
         :phases="phases"
         :can-link="can('link_task')"
         @go-documents="goTab('documents')"

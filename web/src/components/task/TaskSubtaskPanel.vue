@@ -65,8 +65,47 @@
         v-for="(s, idx) in items"
         :key="s.id"
         class="step"
-        :class="[s.status, { done: s.status === 'done', canceled: s.status === 'canceled', picked: selectedIds.includes(s.id) }]"
+        :class="[
+          s.status,
+          {
+            done: s.status === 'done',
+            canceled: s.status === 'canceled',
+            picked: selectedIds.includes(s.id),
+            dragging: dragId === s.id,
+            'drop-before': dropTarget?.id === s.id && dropTarget.pos === 'before',
+            'drop-after': dropTarget?.id === s.id && dropTarget.pos === 'after',
+          },
+        ]"
+        :draggable="canReorder"
+        @dragstart="onDragStart($event, s, idx)"
+        @dragend="onDragEnd"
+        @dragover="onDragOver($event, s)"
+        @dragleave="onDragLeave(s)"
+        @drop="onDrop($event, s)"
       >
+        <!-- 拖拽手柄 / 上移下移（管理者可用；HTML5 原生拖拽，不引第三方库） -->
+        <div v-if="canReorder" class="step-drag" title="拖拽调整顺序（也可用右侧 ↑↓ 按钮）">
+          <el-icon class="drag-grip"><Rank /></el-icon>
+          <div class="move-btns">
+            <el-button
+              size="small"
+              text
+              :icon="ArrowUp"
+              :disabled="idx === 0 || reorderSaving"
+              title="上移"
+              @click.stop.prevent="move(idx, -1)"
+            />
+            <el-button
+              size="small"
+              text
+              :icon="ArrowDown"
+              :disabled="idx === items.length - 1 || reorderSaving"
+              title="下移"
+              @click.stop.prevent="move(idx, 1)"
+            />
+          </div>
+        </div>
+
         <div class="step-idx">
           <el-checkbox
             v-if="canManage && s.status !== 'canceled'"
@@ -266,12 +305,12 @@
 </template>
 
 <script setup lang="ts">
-import { ChatLineSquare, Document, Download, MagicStick, Paperclip, Plus, View } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, ChatLineSquare, Document, Download, MagicStick, Paperclip, Plus, Rank, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules, UploadFile } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 
-import { del, downloadFile, get, patch, post, upload } from '@/api/http'
+import { del, downloadFile, get, patch, post, put, upload } from '@/api/http'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
@@ -391,7 +430,14 @@ async function onPickFile(file: UploadFile) {
   }
   uploading.value = true
   try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>('/files', file.raw)
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>(
+      '/files',
+      file.raw,
+      'file',
+      // ⚠️ 必须带 biz_type/biz_id：不挂到任务上时 `file.can_read` 只认「上传者本人或管理员」，
+      // 被指派人打开子任务附件会 403「无权访问该文件」（用户反馈的真实问题）。
+      { biz_type: 'task', biz_id: String(props.taskId) },
+    )
     form.files.push({
       id: res.id,
       name: res.filename || file.name,
@@ -446,7 +492,14 @@ async function onPickNoteFile(file: UploadFile) {
   }
   noteUploading.value = true
   try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>('/files', file.raw)
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>(
+      '/files',
+      file.raw,
+      'file',
+      // ⚠️ 必须带 biz_type/biz_id：不挂到任务上时 `file.can_read` 只认「上传者本人或管理员」，
+      // 被指派人打开子任务附件会 403「无权访问该文件」（用户反馈的真实问题）。
+      { biz_type: 'task', biz_id: String(props.taskId) },
+    )
     noteForm.files.push({
       id: res.id,
       name: res.filename || file.name,
@@ -587,6 +640,117 @@ async function confirmBatchAssign() {
   }
 }
 
+/* ------------------------------------------------- 拖拽 / 上移下移排序（需求 v2.6） */
+/**
+ * 实现方式：**原生 HTML5 drag & drop**，不引第三方依赖（项目只装了 @vueuse/core，没有 sortablejs）。
+ * - 只有管理者（`canManage`）能拖：与后端 `_assert_can_manage` 同口径，非管理者连手柄都不渲染；
+ * - 拖拽时给 `<li>` 加 `dragging` 类，并整体设置 `pointer-events`（见样式）——
+ *   防止拖拽过程中误点到「删除 / 状态下拉 / 指派」等按钮；
+ * - 松手后乐观更新本地顺序 → 调 `PUT /tasks/{id}/subtasks/reorder` → **失败回滚快照**并重新拉列表，
+ *   保证界面不会"显示成功但服务端没变"。
+ */
+const canReorder = computed(() => props.canManage && received.value && items.value.length > 1)
+
+/** 拖拽被禁用的"顺序类"操作的快照（失败回滚用） */
+const dragId = ref<number | null>(null)
+const dropTarget = ref<{ id: number; pos: 'before' | 'after' } | null>(null)
+const reorderSaving = ref(false)
+
+function onDragStart(e: DragEvent, s: Subtask, idx: number) {
+  if (!canReorder.value || reorderSaving.value) {
+    e.preventDefault()
+    return
+  }
+  dragId.value = s.id
+  // 让浏览器带上数据（Firefox 不 setData 不会触发 drop）
+  e.dataTransfer?.setData('text/plain', String(idx))
+  if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+}
+
+function onDragOver(e: DragEvent, s: Subtask) {
+  if (!canReorder.value || dragId.value == null || reorderSaving.value) return
+  e.preventDefault() // 必须阻止默认，否则不触发 drop
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  if (s.id === dragId.value) {
+    dropTarget.value = null
+    return
+  }
+  // 落在上半部分 → 插到该条之前；下半部分 → 之后
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const pos: 'before' | 'after' = e.clientY - rect.top < rect.height / 2 ? 'before' : 'after'
+  if (dropTarget.value?.id !== s.id || dropTarget.value?.pos !== pos) dropTarget.value = { id: s.id, pos }
+}
+
+function onDragLeave(s: Subtask) {
+  if (dropTarget.value?.id === s.id) dropTarget.value = null
+}
+
+function onDragEnd() {
+  dragId.value = null
+  dropTarget.value = null
+}
+
+function onDrop(e: DragEvent, s: Subtask) {
+  e.preventDefault()
+  const from = dragId.value
+  const target = dropTarget.value
+  dragId.value = null
+  dropTarget.value = null
+  if (from == null || !target || reorderSaving.value) return
+
+  const list = [...items.value]
+  const fromIdx = list.findIndex((x) => x.id === from)
+  if (fromIdx < 0) return
+  const [moved] = list.splice(fromIdx, 1)
+  // 目标位置要基于"移除后"的数组重新算
+  let toIdx = list.findIndex((x) => x.id === s.id)
+  if (toIdx < 0) return
+  if (target.pos === 'after') toIdx += 1
+  list.splice(toIdx, 0, moved)
+  const next = list.map((x) => x.id)
+  if (next.join(',') === items.value.map((x) => x.id).join(',')) return // 没变化，不发请求
+  void submitOrder(next)
+}
+
+/** 上移 / 下移（拖拽之外的可达性兜底：无障碍与触屏设备） */
+function move(idx: number, delta: number) {
+  if (!canReorder.value || reorderSaving.value) return
+  const to = idx + delta
+  if (to < 0 || to >= items.value.length) return
+  const list = [...items.value]
+  const [moved] = list.splice(idx, 1)
+  list.splice(to, 0, moved)
+  void submitOrder(list.map((x) => x.id))
+}
+
+/**
+ * 提交新顺序：**乐观更新 + 失败回滚**。
+ * 失败时把列表还原成快照（并重新拉一次服务端数据，防止中途别人改过），同时 toast 提示。
+ */
+async function submitOrder(orderedIds: number[]) {
+  const snapshot = [...items.value]
+  const byId = new Map(snapshot.map((x) => [x.id, x]))
+  items.value = orderedIds.map((id) => byId.get(id)).filter((x): x is Subtask => !!x)
+  reorderSaving.value = true
+  try {
+    const res = await put<{ items?: Subtask[]; stats?: typeof stats.value; reordered?: boolean }>(
+      `/tasks/${props.taskId}/subtasks/reorder`,
+      { ordered_ids: orderedIds },
+    )
+    if (res.items) items.value = res.items
+    if (res.stats) stats.value = res.stats
+    if (res.reordered) ElMessage.success('顺序已保存')
+    emit('changed', res)
+  } catch (err: any) {
+    // 回滚本地顺序，避免界面显示成功但服务端没变
+    items.value = snapshot
+    ElMessage.error(`顺序保存失败，已恢复原顺序${err?.message ? `：${err.message}` : ''}`)
+    await load() // 服务端顺序为准，再对齐一次
+  } finally {
+    reorderSaving.value = false
+  }
+}
+
 async function onAiSplit() {
   const hasSteps = items.value.length > 0
   const replace = hasSteps
@@ -711,6 +875,34 @@ async function onDelete(s: Subtask) {
 
 <style scoped>
 /* 批量指派栏（需求 v2.3）：与步骤列表并排，不遮挡内容 */
+/* ---------------- 拖拽排序（需求 v2.6）：手柄 + 上移下移 + 落点指示 ---------------- */
+.step-drag {
+  flex: 0 0 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  color: var(--dsj-text-3);
+  cursor: grab;
+  user-select: none;
+  margin: -4px 0;
+}
+.step-drag:active { cursor: grabbing; }
+.step-drag .drag-grip { font-size: 14px; }
+.step-drag .move-btns { display: flex; flex-direction: column; }
+.step-drag .move-btns :deep(.el-button) {
+  height: 16px;
+  padding: 0;
+  margin: 0;
+  /* 触屏/无障碍兜底：按钮始终可点，不依赖拖拽 */
+}
+.step.dragging { opacity: 0.45; }
+/* 拖拽中禁止一切子控件响应点击，防止误触删除/状态下拉/指派 */
+.step.dragging :deep(*) { pointer-events: none !important; }
+/* 落点指示线：插到该条之前 / 之后 */
+.step.drop-before { box-shadow: 0 -2px 0 0 var(--dsj-primary) inset; }
+.step.drop-after { box-shadow: 0 2px 0 0 var(--dsj-primary) inset; }
+
 .batch-bar {
   display: flex;
   align-items: center;

@@ -246,7 +246,8 @@ class TestApiSweep:
         assert comments.get("total", len(comments.get("items", []))) >= 1
         assert api.get(f"/api/v1/tasks/{tid}/activity").status_code == 200
 
-        assert api.put(f"/api/v1/tasks/{tid}/status", json={"status": "in_progress"}).status_code == 200
+        # v1.17：两类任务统一走 7 态，`in_progress` 已废弃 → `processing`
+        assert api.put(f"/api/v1/tasks/{tid}/status", json={"status": "processing"}).status_code == 200
 
         # AI 降级路径
         for kind in ("generate", "polish"):

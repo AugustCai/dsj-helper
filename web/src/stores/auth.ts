@@ -14,6 +14,15 @@ const TOKEN_KEY = 'dsj_access_token'
  */
 export const pageCode = (pageKey: string) => `menu:${pageKey}`
 
+/**
+ * **无页面码**的页面：所有登录用户可进（后端 `PageDef.group == ""`，`page_code` 为空串）。
+ *
+ * ⚠️ 必须与 `backend/app/modules/user/permission_def.py` 的 `PAGES` 保持一致：
+ * 那里 `group=""` 的页面只有这两个。新增"人人可进"的页面时**两边一起改**，
+ * 否则前端会判 403，且一旦叠加"强制改密"重定向就会无限往返（见 hasPage 注释的事故说明）。
+ */
+export const NO_CODE_PAGES: ReadonlySet<string> = new Set(['wb.home', 'me.profile'])
+
 export const useAuthStore = defineStore('auth', {
   state: () => ({
     token: localStorage.getItem(TOKEN_KEY) || '',
@@ -58,10 +67,18 @@ export const useAuthStore = defineStore('auth', {
      * 是否有某个**页面**的访问权（三层模型的页面层）。
      *
      * 路由守卫与页面内条件渲染统一用它，不要再用 `meta.perm` + 老动作码。
-     * 无页面码的页面（工作台 / 个人中心）后端定义为"人人可进"，但这里的 page_key 只用于有码页面。
+     *
+     * ⚠️ **无码页面人人可进**：后端 `permission_def.PAGES` 里 `group=""` 的页面
+     * （工作台 `wb.home` / 个人中心 `me.profile`）`page_code` 为空字符串，
+     * 后端 `has_page()` 直接放行。前端**必须同样放行**——早先这里无条件查
+     * `menu:<page_key>`，非管理员永远查不到 `menu:me.profile`，
+     * 于是"强制改密跳 /profile"被守卫判成 403，再被强制改密逻辑弹回 /profile，
+     * 形成无限往返（query 反复 URL 编码、指数膨胀，浏览器主线程卡死，真实事故）。
      */
     hasPage(pageKey: string | undefined) {
       if (!pageKey) return true
+      // 无码页面（与后端 PageDef.group == "" 同口径）
+      if (NO_CODE_PAGES.has(pageKey)) return true
       // 专项详情：持有页面码 **或** 是某个专项的成员（与后端 `require_project_access()` 同口径）。
       // 只查权限码会让"被拉进专项的成员"在路由守卫就被拦下、跳 403 页，
       // 后端那道"成员可通行"的闸门根本不会被调用到（真实踩坑）。

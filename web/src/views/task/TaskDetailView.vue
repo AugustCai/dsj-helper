@@ -11,8 +11,15 @@
     </div>
   </div>
 
-  <!-- docs/18 D13（§13.2）：按 task_type 分叉渲染 —— 运维任务走结构化详情（无 Markdown/编辑锁） -->
-  <div v-else-if="isOpsTask" class="page">
+  <!--
+    v1.17：**两类任务统一走结构化详情**（不再按 task_type 分叉）。
+    之前 `project` 类型走下面的「Markdown 正文 + 编辑锁 + 版本记录」旧分支；产品口径调整为
+    「专项任务与运维任务流程一致，只是额外显示归属专项」，因此统一渲染 `TaskOpsDetail`
+    （问题描述 + 实施步骤 + 处理记录 + 7 态流程），归属专项在基本信息里展示。
+    `problemText` 优先取 `content_md`，因此存量专项任务的 Markdown 正文会原样显示为「问题描述」，
+    不会丢内容（旧 Markdown 编辑/编辑锁/版本记录分支已整体移除）。
+  -->
+  <div v-else class="page">
     <el-button :icon="ArrowLeft" text class="ops-back" @click="goBack">返回</el-button>
     <TaskOpsDetail
       :task="task"
@@ -20,407 +27,12 @@
       :is-admin="auth.isAdmin"
       :refreshing="opsRefreshing"
       :project-names="projectNames"
+      :can-meta-edit="auth.has('task.meta_edit')"
       @updated="onOpsUpdated"
+      @converted="onConvertedToProject"
       @share="shareVisible = true"
     />
     <ShareDialog v-model="shareVisible" :task-id="task.id" :task-no="task.task_no" />
-  </div>
-
-  <div v-else class="task-detail">
-    <!-- 顶部 sticky 状态条 -->
-    <div class="status-bar">
-      <el-button :icon="ArrowLeft" text class="back" @click="goBack" />
-      <div class="sb-main">
-        <div class="sb-line1">
-          <span class="mono text-3">{{ task.task_no }}</span>
-          <TaskStatusTag :value="task.status" />
-          <SeverityTag :value="task.priority" />
-          <el-tooltip v-if="task.ai_generated" content="初稿由 AI 生成（AI 不可用时为模板降级）" placement="bottom">
-            <el-tag size="small" type="success" effect="plain"><el-icon style="margin-right: 3px"><MagicStick /></el-icon>AI 生成</el-tag>
-          </el-tooltip>
-          <el-tag v-if="task.source === 'alert'" size="small" type="warning" effect="plain">来自预警</el-tag>
-          <el-tooltip v-if="hasUnsaved" content="有未保存到版本的修改（自动保存已生效）" placement="bottom">
-            <span class="unsaved">● 有未提交修改</span>
-          </el-tooltip>
-        </div>
-        <!-- 需求 4c：有归属专项时显示「【专项名】原标题」（仅展示层，task.title 不变） -->
-        <h1 class="sb-title">{{ displayTitle }}</h1>
-      </div>
-      <div class="sb-actions">
-        <el-dropdown trigger="click" @command="changeStatus">
-          <el-button size="small">
-            状态流转 <el-icon style="margin-left: 2px"><ArrowDown /></el-icon>
-          </el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item v-for="s in TASK_STATUS" :key="s.value" :command="s.value" :disabled="s.value === task.status">
-                <TaskStatusTag :value="s.value" />
-              </el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-        <el-button size="small" :icon="Share" v-has-perm="'task:share'" @click="shareVisible = true">分享</el-button>
-        <el-dropdown trigger="click" @command="aiAction">
-          <el-button size="small" type="primary" plain :icon="MagicStick" :loading="aiRunning">AI 助手</el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="generate" :disabled="!canEditNow">生成初稿</el-dropdown-item>
-              <el-dropdown-item command="polish" :disabled="!canEditNow">润色正文</el-dropdown-item>
-              <el-dropdown-item divided command="summary">生成处理摘要</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-        <el-dropdown trigger="click" @command="onMore">
-          <el-button size="small" :icon="MoreFilled" />
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="refresh">刷新</el-dropdown-item>
-              <el-dropdown-item command="copyLink">复制链接</el-dropdown-item>
-              <el-dropdown-item command="follow" :disabled="!task.id">{{ isFollowing ? '取消关注（协作者）' : '关注任务（加入协作者）' }}</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-      </div>
-    </div>
-
-    <!-- AI 提示条 -->
-    <transition name="el-fade-in-linear">
-      <div v-if="aiMessage" class="card ai-bar">
-        <el-icon :class="{ 'is-loading': aiRunning }"><MagicStick /></el-icon>
-        <span>{{ aiMessage }}</span>
-        <el-button v-if="!aiRunning" text size="small" :icon="Close" @click="aiMessage = ''" />
-      </div>
-    </transition>
-
-    <div class="layout">
-      <!-- 左栏 -->
-      <aside class="side">
-        <section class="card side-card">
-          <h4 class="side-title">任务属性</h4>
-          <dl class="props">
-            <dt>负责人</dt>
-            <dd>
-              <span class="who"><UserAvatar :name="task.owner_name" :size="22" />{{ task.owner_name || '未分配' }}</span>
-            </dd>
-
-            <dt>协作者</dt>
-            <dd>
-              <div class="members">
-                <el-tooltip v-for="m in task.members || []" :key="m.id || m.user_id" :content="m.name || m.display_name" placement="top">
-                  <UserAvatar :name="m.name || m.display_name" :size="22" />
-                </el-tooltip>
-                <span v-if="!task.members?.length" class="text-3">无</span>
-                <el-button link type="primary" size="small" @click="memberVisible = true">管理</el-button>
-              </div>
-            </dd>
-
-            <dt>关联资源</dt>
-            <dd>
-              <el-link v-if="task.resource_id" type="primary" :underline="false" class="mono" @click="router.push(`/resource/${task.resource_id}`)">
-                {{ task.resource_name || `#${task.resource_id}` }}
-              </el-link>
-              <span v-else class="text-3">—</span>
-            </dd>
-
-            <dt>关联预警</dt>
-            <dd>
-              <template v-if="task.alerts?.length">
-                <el-link
-                  v-for="a in task.alerts"
-                  :key="a.id || a.alert_no"
-                  type="primary"
-                  :underline="false"
-                  class="mono alert-link"
-                  @click="router.push({ path: '/alert/list', query: { status: '' } })"
-                >
-                  {{ a.alert_no }}
-                </el-link>
-              </template>
-              <span v-else class="text-3">—</span>
-            </dd>
-
-            <dt>专项</dt>
-            <dd>
-              <span v-if="task.project_name">{{ task.project_name }}</span>
-              <span v-else class="text-3">—</span>
-            </dd>
-
-            <dt>截止时间</dt>
-            <dd>
-              <span v-if="task.due_at" :class="{ 'text-danger': isOverdue(task.due_at) && !isDone }">{{ fmtTime(task.due_at) }}</span>
-              <span v-else class="text-3">—</span>
-              <span v-if="task.due_at && !isDone" class="text-3" style="margin-left: 6px">{{ dueText(task.due_at) }}</span>
-            </dd>
-
-            <dt>创建</dt>
-            <dd>
-              {{ task.created_by_name || '-' }}
-              <span class="text-3" style="margin-left: 6px">{{ fmtTime(task.created_at) }}</span>
-            </dd>
-
-            <dt>任务分类</dt>
-            <dd>
-              <span v-if="task.category_path || task.category_name">
-                <el-tag size="small" :type="task.task_type === 'project' ? 'warning' : 'primary'" effect="plain">
-                  {{ task.category_path || task.category_name }}
-                </el-tag>
-              </span>
-              <span v-else class="text-3">—</span>
-              <!-- 变更分类（docs/22 §4.6 / §5.2）：非闭环任务 + 有 `task.meta_edit` 才显示；
-                   跨一级的单向规则由后端判定，失败时直接 toast 后端 message -->
-              <el-button
-                v-if="canChangeCategory"
-                link
-                type="primary"
-                size="small"
-                class="cat-change"
-                :loading="catChanging"
-                @click="openCategoryDialog"
-              >
-                变更分类
-              </el-button>
-            </dd>
-          </dl>
-        </section>
-        <!-- 类型变更提示（docs/22 §4.6.5）：跨一级转换后历史处理记录保留，但要告诉用户口径已变 -->
-        <el-alert
-          v-if="categoryChangedHint"
-          type="info"
-          :closable="false"
-          show-icon
-          class="cat-alert"
-          title="该任务曾变更过分类；历史处理记录保留，流程按当前任务类型展示"
-        />
-
-        <!-- 编辑记录时间轴 -->
-        <section class="card side-card">
-          <div class="side-head">
-            <h4 class="side-title" style="margin: 0">编辑记录 <span class="text-3 count">{{ editLogTotal }}</span></h4>
-            <el-tooltip content="刷新编辑记录" placement="top">
-              <el-button link :icon="Refresh" size="small" @click="loadEditLogs()" />
-            </el-tooltip>
-          </div>
-
-          <el-skeleton v-if="logsLoading && !editLogs.length" :rows="4" animated style="margin-top: 8px" />
-          <el-timeline v-else-if="editLogs.length" class="log-timeline">
-            <el-timeline-item
-              v-for="log in editLogs"
-              :key="log.id"
-              :color="logColor(log)"
-              :hollow="log.save_type === 'autosave'"
-              placement="top"
-              size="normal"
-            >
-              <div class="log-item" @click="openDiff(log)">
-                <div class="log-av">
-                  <UserAvatar :name="log.user_name" :size="20" />
-                </div>
-                <div class="log-body">
-                  <div class="log-row1">
-                    <span class="log-user">{{ log.user_name || '系统' }}</span>
-                    <el-tag size="small" :type="typeOf(SAVE_TYPES, log.save_type)" effect="plain" class="log-badge">
-                      {{ labelOf(SAVE_TYPES, log.save_type) }}
-                    </el-tag>
-                    <span class="delta">
-                      <span class="add">+{{ log.added_lines ?? 0 }}</span>
-                      <span class="del">-{{ log.removed_lines ?? 0 }}</span>
-                    </span>
-                  </div>
-                  <div class="log-summary ellipsis" :title="log.summary">{{ log.summary || '（无摘要）' }}</div>
-                  <div class="log-time text-3">
-                    {{ fromNow(log.created_at) }}
-                    <span class="dotsep">·</span>
-                    <span class="mono">v{{ log.new_version ?? '—' }}</span>
-                    <el-button v-if="log.new_version" link type="primary" size="small" class="restore-btn" @click.stop="restore(log)">
-                      恢复
-                    </el-button>
-                  </div>
-                </div>
-              </div>
-            </el-timeline-item>
-          </el-timeline>
-          <EmptyState v-else description="还没有编辑记录" />
-
-          <div v-if="editLogTotal > editLogs.length" class="more-logs">
-            <el-button link type="primary" size="small" @click="loadEditLogs(true)">加载更多（已显示 {{ editLogs.length }}/{{ editLogTotal }}）</el-button>
-          </div>
-        </section>
-
-        <!-- 活动流 -->
-        <section class="card side-card">
-          <h4 class="side-title">活动流</h4>
-          <el-timeline v-if="activities.length" class="activity-timeline">
-            <el-timeline-item v-for="(a, i) in activities" :key="a.id ?? i" :timestamp="fmtTime(a.created_at, 'MM-DD HH:mm')" placement="top" :color="'#D8DEE9'">
-              <div class="act">
-                <b>{{ a.user_name || a.operator_name || '系统' }}</b>
-                <span class="text-2">{{ actionText(a) }}</span>
-              </div>
-            </el-timeline-item>
-          </el-timeline>
-          <EmptyState v-else description="暂无活动" />
-        </section>
-      </aside>
-
-      <!-- 右栏 -->
-      <section class="main card">
-        <div class="main-head">
-          <el-tabs v-model="tab" class="main-tabs">
-            <el-tab-pane name="doc">
-              <template #label>正文</template>
-            </el-tab-pane>
-            <el-tab-pane name="comments">
-              <template #label>评论 <span class="tab-count">{{ task.comments_count || comments.length }}</span></template>
-            </el-tab-pane>
-          </el-tabs>
-
-          <div class="lock-area">
-            <!-- 编辑中：自己 -->
-            <template v-if="hasLock">
-              <span class="lock-chip editing"><el-icon><EditPen /></el-icon> 我正在编辑</span>
-              <el-button size="small" text @click="releaseLock">退出编辑</el-button>
-            </template>
-            <!-- 他人编辑中：只读提示 + 请求编辑权 -->
-            <template v-else-if="lockedByOther">
-              <span class="lock-chip locked">
-                <el-icon><Lock /></el-icon>
-                {{ lockInfo?.user_name || lockInfo?.name || '其他成员' }} 正在编辑<template v-if="lockElapsed">（已 {{ lockElapsed }}）</template> · 只读
-              </span>
-              <el-tooltip :content="lockRequested ? '已发送请求，等待对方确认' : '向当前编辑者申请移交编辑权'">
-                <el-button size="small" type="primary" plain :disabled="lockRequested" @click="requestLock">
-                  {{ lockRequested ? '已请求' : '请求编辑权' }}
-                </el-button>
-              </el-tooltip>
-            </template>
-            <!-- 空闲：可开始编辑 -->
-            <template v-else>
-              <el-button v-if="canEditPerm" size="small" type="primary" :icon="EditPen" :loading="acquiring" @click="acquireLock">开始编辑</el-button>
-              <span v-else class="lock-chip readonly"><el-icon><View /></el-icon> 只读</span>
-            </template>
-          </div>
-        </div>
-
-        <!-- 正文 -->
-        <div v-show="tab === 'doc'" class="doc-pane">
-          <div v-if="statusLocked" class="readonly-tip">
-            <el-icon><InfoFilled /></el-icon>
-            任务已{{ task.status === 'closed' ? '关闭' : '解决' }}，正文只读；如需修改请先重新打开任务。
-          </div>
-
-          <MarkdownEditor
-            v-if="hasLock"
-            v-model="content"
-            height="560px"
-            :dirty="hasUnsaved"
-            :saving="saving"
-            :saved-hint="savedHint"
-            :generating="aiRunning"
-            placeholder="按 Ctrl/⌘ + S 保存版本；可粘贴截图自动上传"
-            @save="saveVersion"
-          />
-
-          <template v-else>
-            <div class="readonly-head">
-              <span class="text-3">{{ readOnlyReason }}</span>
-              <el-tooltip v-if="task.content_updated_at || task.updated_at" :content="fmtTimeSec(task.content_updated_at || task.updated_at)">
-                <span class="text-3">最近更新 {{ fromNow(task.content_updated_at || task.updated_at) }}</span>
-              </el-tooltip>
-              <el-button link :icon="Refresh" size="small" @click="refreshContent">刷新内容</el-button>
-            </div>
-            <div class="readonly-doc">
-              <MarkdownView :content="content || task.content_md || ''" />
-            </div>
-          </template>
-        </div>
-
-        <!-- 评论 -->
-        <div v-show="tab === 'comments'" class="comments-pane">
-          <el-skeleton v-if="commentsLoading && !comments.length" :rows="4" animated />
-          <template v-else>
-            <div v-if="!comments.length" class="comments-empty">
-              <EmptyState description="还没有评论，来说点什么" />
-            </div>
-            <div v-for="c in comments" :key="c.id" class="comment">
-              <UserAvatar :name="c.user_name" :size="30" />
-              <div class="c-body">
-                <div class="c-meta">
-                  <b>{{ c.user_name || '成员' }}</b>
-                  <span class="text-3">{{ fmtTime(c.created_at) }}</span>
-                  <span v-if="c.user_id === auth.user?.id" class="del-comment">
-                    <el-button link type="danger" size="small" @click="deleteComment(c)">删除</el-button>
-                  </span>
-                </div>
-                <div class="c-text" v-html="renderComment(c.content)" />
-              </div>
-            </div>
-
-            <div class="comment-editor">
-              <UserAvatar :name="auth.displayName" :size="30" />
-              <div class="ce-body">
-                <el-input
-                  ref="commentInputRef"
-                  v-model="newComment"
-                  type="textarea"
-                  :rows="3"
-                  resize="none"
-                  placeholder="写评论… 输入 @ 可选择成员（被 @ 的成员会收到站内通知）"
-                  @keydown="onCommentKeydown"
-                />
-                <div class="ce-foot">
-                  <el-dropdown trigger="click" @command="(m: any) => insertAt(m)">
-                    <el-button size="small" text class="at-btn">@ 成员</el-button>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item v-for="m in mentionCandidates" :key="m.id" :command="m">
-                          {{ m.display_name || (m as any).name }}
-                        </el-dropdown-item>
-                        <el-dropdown-item v-if="!mentionCandidates.length" disabled>暂无可 @ 的成员</el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
-                  <span class="text-3" style="font-size: 12px">Ctrl/⌘ + Enter 发送</span>
-                  <div class="spacer" />
-                  <el-button size="small" type="primary" :loading="commenting" :disabled="!newComment.trim()" @click="addComment">发表评论</el-button>
-                </div>
-              </div>
-            </div>
-          </template>
-        </div>
-      </section>
-    </div>
-
-    <!-- diff 弹窗 -->
-    <el-dialog v-model="diffVisible" title="编辑记录详情" width="960px" top="6vh" class="diff-dialog">
-      <template #header>
-        <div class="diff-header">
-          <div>
-            <b>编辑记录</b>
-            <template v-if="currentLog">
-              <el-tag size="small" :type="typeOf(SAVE_TYPES, currentLog.save_type)" effect="plain" style="margin-left: 8px">
-                {{ labelOf(SAVE_TYPES, currentLog.save_type) }}
-              </el-tag>
-              <span class="text-3" style="margin-left: 8px">
-                {{ currentLog.user_name }} · {{ fmtTimeSec(currentLog.created_at) }} ·
-                <span class="text-success">+{{ currentLog.added_lines ?? 0 }}</span>/<span class="text-danger">-{{ currentLog.removed_lines ?? 0 }}</span>
-              </span>
-            </template>
-          </div>
-        </div>
-      </template>
-
-      <div v-if="currentLog" class="diff-meta">
-        <span class="text-2">{{ currentLog.summary || '（无摘要）' }}</span>
-        <div class="spacer" />
-        <el-button v-if="currentLog.new_version" size="small" type="warning" plain @click="restore(currentLog)">
-          恢复到该版本
-        </el-button>
-        <el-button v-if="currentLog.save_type === 'autosave'" size="small" text @click="viewCurrentVsLog">与当前正文对比</el-button>
-      </div>
-
-      <DiffView :loading="diffLoading" :diff-text="diffData.diff_text" :old-text="diffData.old_text" :new-text="diffData.new_text" />
-    </el-dialog>
-
-    <ShareDialog v-model="shareVisible" :task-id="task?.id" :task-no="task?.task_no" />
-    <MemberDialog v-model="memberVisible" :task-id="task?.id" :members="task?.members || []" @changed="loadTask" />
 
     <!-- 变更分类（docs/22 §4.6 / §5.4）：跨一级时会提示影响；正文**不重排**（不重新铺模板） -->
     <el-dialog v-model="showCategoryDialog" title="变更任务分类" width="560px" @closed="resetCategoryDialog">
@@ -445,18 +57,36 @@
             :loading="catLoading"
             placeholder="运维任务 / 专项任务 → 具体分类"
             style="width: 100%"
+            popper-class="cat-cascader-popper"
             @change="onChangeCategoryPick"
           >
             <template #default="{ data }">
-              <div class="opt-row cascader-opt">
-                <span>{{ data.label }}</span>
-                <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+              <div class="cascader-opt">
+                <span class="co-label">{{ data.label }}</span>
+                <span v-if="data.description" class="co-help">{{ data.description }}</span>
               </div>
             </template>
           </el-cascader>
           <div class="form-hint term-hint">
             <el-icon><InfoFilled /></el-icon>
             <span>只改分类与流程，<b>不会重排正文</b>（问题描述保持原样）</span>
+          </div>
+        </el-form-item>
+        <el-form-item label="所属专项">
+          <el-select
+            v-model="categoryDialogProjectId"
+            filterable
+            clearable
+            :loading="projLoading"
+            :placeholder="isCategoryTargetProject ? '选择这个任务属于哪个专项（必选）' : '可选：归属到某个专项'"
+            style="width: 100%"
+          >
+            <el-option v-for="p in projectOptions" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+          <div class="form-hint term-hint">
+            <el-icon><InfoFilled /></el-icon>
+            <span v-if="isCategoryTargetProject">转换为专项任务后需归属一个专项，便于在专项详情里跟进</span>
+            <span v-else>不选则仍是独立任务；选好后会出现在该专项的任务列表</span>
           </div>
         </el-form-item>
       </el-form>
@@ -467,7 +97,7 @@
         </el-button>
       </template>
     </el-dialog>
-  </div>
+    </div>
 </template>
 
 <script setup lang="ts">
@@ -476,8 +106,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { del, errorMessage, get, post, put } from '@/api/http'
-import { projectNameMap, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
+import { del, errorMessage, get, patch, post, put } from '@/api/http'
+import { listAllProjects, projectNameMap, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import DiffView from '@/components/markdown/DiffView.vue'
@@ -489,6 +119,7 @@ import SeverityTag from '@/components/common/SeverityTag.vue'
 import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
+import { copyText } from '@/utils/clipboard'
 import { SAVE_TYPES, TASK_CATEGORY_TYPE_OPTIONS, TASK_STATUS, labelOf, typeOf } from '@/utils/constants'
 import { dueText, fmtTime, fmtTimeSec, fromNow, isOverdue } from '@/utils/format'
 import MemberDialog from '@/views/task/MemberDialog.vue'
@@ -513,9 +144,6 @@ const projectNames = ref<ProjectNameMap>(new Map())
 const displayTitle = computed(() =>
   taskTitleWithProject(task.value?.title, task.value?.project_id, projectNames.value, task.value?.project_name),
 )
-
-/** 运维任务走结构化详情；专项任务沿用原 Markdown 协作视图（docs/18 D13） */
-const isOpsTask = computed(() => (task.value?.task_type || 'ops') === 'ops')
 
 /**
  * 刷新详情（运维任务「刷新」按钮 / 流转后自动刷新共用）。
@@ -543,6 +171,20 @@ async function refreshOpsTask(silent = false) {
   } finally {
     opsRefreshing.value = false
   }
+}
+
+/**
+ * 任务已转为专项任务（docs/22 §4.6）。
+ *
+ * v1.17：两类任务统一渲染 `TaskOpsDetail`，**没有 Markdown 分支要切换**，
+ * 只需重新拉一次详情（`task_type` / 分类 / 归属专项都变了），外加刷新活动流与编辑记录。
+ */
+async function onConvertedToProject() {
+  const firstLoadAt = task.value?.id
+  await loadTask(true)
+  if (!firstLoadAt || task.value?.id !== firstLoadAt) return
+  activities.value = task.value?.activity || task.value?.activities || []
+  await Promise.all([loadActivities(), loadEditLogs()])
 }
 const tab = ref<'doc' | 'comments'>((route.query.tab as any) || 'doc')
 const content = ref('')
@@ -640,6 +282,16 @@ const categoryDialogChanging = ref<(string | number)[]>([])
 const pendingCategoryId = ref<number | null>(null)
 /** 跨一级转换时的提示文案（docs/22 §5.4） */
 const categoryChangeWarning = ref('')
+/** 变更分类弹窗里的「所属专项」：转换后写入 `project_id`（需求：专项任务需选择专项） */
+const categoryDialogProjectId = ref<number | null>(null)
+/** 可选的专项列表（弹窗首次打开时拉一次） */
+const projectOptions = ref<{ id: number; name: string }[]>([])
+const projLoading = ref(false)
+/** 目标分类是否为「专项任务」一级 → 用来要求必选专项 */
+const isCategoryTargetProject = computed(() => {
+  const target = categoryList.value.find((c) => c.id === pendingCategoryId.value)
+  return target?.task_type === 'project'
+})
 
 const CASCADER_PROPS_DIALOG = { expandTrigger: 'hover', emitPath: true, checkStrictly: true } as const
 
@@ -688,12 +340,28 @@ async function loadCategoriesForDialog() {
 }
 
 async function openCategoryDialog() {
-  await loadCategoriesForDialog()
+  await Promise.all([loadCategoriesForDialog(), loadProjectsForDialog()])
   const cur = task.value
   categoryDialogChanging.value = cur?.category_type && cur?.category_id ? [cur.category_type, cur.category_id] : []
   pendingCategoryId.value = cur?.category_id ? Number(cur.category_id) : null
+  // 预填当前归属专项（未归属则为空），用户可改
+  categoryDialogProjectId.value = cur?.project_id ? Number(cur.project_id) : null
   categoryChangeWarning.value = ''
   showCategoryDialog.value = true
+}
+
+/** 拉专项下拉（每个会话只拉一次；无 `proj.list` 权限时退化为空列表，不弹错误 toast） */
+async function loadProjectsForDialog() {
+  if (projectOptions.value.length) return
+  projLoading.value = true
+  try {
+    const list = await listAllProjects()
+    projectOptions.value = (list || []).map((p: any) => ({ id: Number(p.id), name: String(p.name) }))
+  } catch {
+    projectOptions.value = []
+  } finally {
+    projLoading.value = false
+  }
 }
 
 /** 选新分类：跨一级时给出影响提示（ops→project 允许；project→ops 由后端把关） */
@@ -732,6 +400,13 @@ async function submitCategoryChange() {
   catChanging.value = true
   try {
     await post(`/tasks/${taskId.value}/category`, { category_id: id })
+    // 所属专项与分类是两件事（`project_id` 与 `task_type` 正交）：分类改完再单独写归属。
+    // 只在本弹窗里改过归属时才发 PATCH，避免无谓写库与多余的审计记录。
+    const wantProject = categoryDialogProjectId.value || null
+    const curProject = task.value?.project_id ? Number(task.value.project_id) : null
+    if (wantProject !== curProject) {
+      await patch(`/tasks/${taskId.value}`, { project_id: wantProject })
+    }
     ElMessage.success('分类已变更')
     showCategoryDialog.value = false
     await loadTask(true)
@@ -748,6 +423,7 @@ function resetCategoryDialog() {
   categoryDialogChanging.value = []
   pendingCategoryId.value = null
   categoryChangeWarning.value = ''
+  categoryDialogProjectId.value = null
 }
 
 /* ==================================================================== 数据加载 */
@@ -1293,8 +969,13 @@ async function onMore(cmd: string) {
     await Promise.all([loadTask(true), loadEditLogs(), loadComments(), loadActivities()])
     ElMessage.success('已刷新')
   } else if (cmd === 'copyLink') {
-    await navigator.clipboard.writeText(location.href).catch(() => null)
-    ElMessage.success('任务链接已复制')
+    // 内网 HTTP 非安全上下文下 navigator.clipboard 不可用，必须走 utils/clipboard 的兜底，
+    // 否则正式环境会「提示复制成功但实际没复制」（真实踩坑，见 utils/clipboard.ts 顶部说明）。
+    if (await copyText(location.href)) {
+      ElMessage.success('任务链接已复制')
+    } else {
+      ElMessage.warning('复制失败，请手动复制地址栏链接')
+    }
   } else if (cmd === 'follow') {
     try {
       if (isFollowing.value) {
@@ -1569,7 +1250,44 @@ onBeforeUnmount(async () => {
 /* 变更分类（docs/22 §5.2）：分类标签 + 行内小按钮，窄侧栏里也不换行 */
 .cat-change { margin-left: 6px; font-size: 12px; vertical-align: baseline; }
 .cat-alert { margin-top: 12px; }
-.cascader-opt { width: 100%; min-width: 220px; }
+
+/* 级联选项：纵向两行（分类名 + 说明），块级 + 省略。
+ * ⚠️ 不要用全局 `.opt-row` / `.opt-help`：说明是长句，横向 flex + nowrap 会把
+ * 级联面板撑出弹窗（v1.14 实测「任务分类显示超出弹窗」的根因）。 */
+.cascader-opt {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  line-height: 1.35;
+}
+.cascader-opt .co-label {
+  display: block;
+  font-size: 13px;
+  color: var(--dsj-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cascader-opt .co-help {
+  display: block;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--dsj-text-3);
+  /* 必须允许换行：nowrap 会让节点最小宽度 = 整句长度，把级联面板顶出弹窗（v1.14） */
+  white-space: normal;
+  word-break: break-word;
+}
+
+/* 级联面板兜底约束（popper 挂在 body 上，必须 :global）。
+ * 列的宽度由节点「最小内容宽度」决定，只改外层 min-width 无效 —— 真正的修法是
+ * `.co-help` 允许换行；这里再给单列一个上限，保证任何长度的分类说明都不溢出弹窗。 */
+:global(.cat-cascader-popper) {
+  /* 用 Sass 插值包住 min()：否则 Sass 会把它当内置函数解析并报 unmatched ")" */
+  max-width: #{min(460px, calc(100vw - 32px))};
+}
+:global(.cat-cascader-popper .el-cascader-menu) {
+  max-width: 210px;
+}
 
 @media (max-width: 1200px) {
   .layout { grid-template-columns: 1fr; }

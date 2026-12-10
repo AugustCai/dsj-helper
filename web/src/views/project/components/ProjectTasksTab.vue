@@ -120,15 +120,20 @@
         @current-change="load"
       />
 
-    <!-- 新建任务（用户反馈"无法新增任务"：原来这个 tab 根本没有建单入口） -->
+    </div>
+
+    <!-- 新建任务（用户反馈"无法新增任务"：原来这个 tab 根本没有建单入口）。
+         ⚠️ 必须放在 `.pager`（`v-if="rows.length"`）**外面**：
+         之前误放在分页 div 内部，导致「专项里一条任务都没有时弹窗根本不挂载」，
+         点「新建任务」只改了 createVisible 却没有任何反应——这正是"点击无效"的根因。 -->
     <CreateTaskDialog
       v-if="canCreate"
       v-model="createVisible"
       :project-id="projectId"
+      :project-name="projectName"
       :phase-id="activePhaseId"
       @created="onTaskCreated"
     />
-    </div>
   </div>
 </template>
 
@@ -159,6 +164,8 @@ import { TOOLTIP_DENSE } from '@/utils/tooltip'
  */
 const props = defineProps<{
   projectId: number
+  /** 专项名称：传给建单弹窗，作为「所属专项」只读展示 */
+  projectName?: string
   phases: ProjectPhase[]
   /** 是否可建单/关联任务（详情页按 capabilities 里的 link_task 传进来；默认 false 保守） */
   canLink?: boolean

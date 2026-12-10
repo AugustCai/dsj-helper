@@ -6,9 +6,9 @@
    `CATEGORY_TYPE_DOWNGRADE` / `HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_CLOSED_IMMUTABLE` /
    `CATEGORY_NOT_FOUND` / `CATEGORY_TYPE_MISMATCH`，**不是笼统的 `VALIDATION_ERROR`**——
    前端靠 `code` 决定提示文案（§4.2 错误码约定）。
-2. **`project` + `project_id` → 422 `PROJECT_TASK_TYPE`**（docs/20 §3.11 不变量：
-   `project_id IS NOT NULL → task_type == ops`，与 §4.6 单向约束是同一规则的正反两面）；
-   `ops` + `project_id` 正常挂到专项。
+2. **`project` + `project_id` 允许**（v1.16）：`project_id` 与 `task_type` 正交，
+   两类任务都可挂专项（历史 422 `PROJECT_TASK_TYPE` 已随「专项内建单」放开）；
+   `ops` + `project_id` 同样正常挂到专项。
 3. **建单 task_type 推断**：只传专项分类、**不传 `task_type`** → 建出 `project` 任务，
    不应 422 `CATEGORY_TYPE_MISMATCH`（§4.4「选分类即决定一级」）。
 4. **统计 / 报告 / 看板三处落点同口径**（§4.5.2）：
@@ -127,20 +127,27 @@ def test_change_category_disabled_target_has_top_level_code(b3):
     assert detail.get("category_id") == cid
 
 
-def test_change_category_type_mismatch_has_top_level_code(b3):
-    """同任务内换一级不允许的匹配：运维任务直接选专项分类是允许的（ops→project），
-    所以"类型不一致"要从**建单**侧验证；这里验证 `category` 变更入口不会把它降级成
-    VALIDATION_ERROR —— 用 project 任务改回 ops 分类的 409 码代替（见下一个用例）。"""
-    task = _create_project(b3)
-    _add_flow_record(b3, task["id"])
-    resp = _change(b3, task["id"], category_id_of(b3, "ops_other"))
-    assert resp.status_code == 409, resp.text
-    code, detail = _err(resp)
-    assert code == "CATEGORY_TYPE_DOWNGRADE", f"实际 {code}：{resp.text}"
-    assert detail["reason"] == "has_flow_progress"
+def test_change_category_both_directions_allowed(b3):
+    """v1.17：两类任务流程统一，`ops → project` 与 `project → ops` 都允许。
+
+    原先这里断言 409 `CATEGORY_TYPE_DOWNGRADE`（单向 + 状态映射），已随流程统一取消。
+    本用例守"双向都能改通"，错误码外溢由 `test_change_category_closed_task_has_top_level_code` 覆盖。
+    """
+    # ops → project
+    ops_task = _create_ops(b3)
+    out = _change(b3, ops_task["id"], category_id_of(b3, "project_governance"))
+    assert out.status_code == 200, out.text
+    assert out.json()["task_type"] == "project"
+    # project → ops（已产生处理记录也可以）
+    project_task = _create_project(b3)
+    _add_flow_record(b3, project_task["id"])
+    out2 = _change(b3, project_task["id"], category_id_of(b3, "ops_other"))
+    assert out2.status_code == 200, out2.text
+    assert out2.json()["task_type"] == "ops"
 
 
-def test_change_category_subtask_conflict_has_top_level_code(b3):
+def test_change_category_subtask_no_longer_conflicts(b3):
+    """v1.17：专项任务同样支持实施步骤，有步骤也能转换（旧 `HAS_SUBTASKS_CANNOT_CONVERT` 已取消）。"""
     task = _create_ops(b3)
     api_ok(
         b3.client().post(
@@ -148,11 +155,9 @@ def test_change_category_subtask_conflict_has_top_level_code(b3):
         ),
         201,
     )
-    resp = _change(b3, task["id"], category_id_of(b3, "project_governance"))
-    assert resp.status_code == 409, resp.text
-    code, detail = _err(resp)
-    assert code == "HAS_SUBTASKS_CANNOT_CONVERT"
-    assert detail["task_id"] == task["id"]
+    out = _change(b3, task["id"], category_id_of(b3, "project_governance"))
+    assert out.status_code == 200, out.text
+    assert out.json()["task_type"] == "project"
 
 
 def test_change_category_closed_task_has_top_level_code(b3):
@@ -166,18 +171,18 @@ def test_change_category_closed_task_has_top_level_code(b3):
     assert detail["status"] == "closed"
 
 
-def test_change_category_project_conflict_has_top_level_code(b3):
+def test_change_category_in_project_no_longer_conflicts(b3):
+    """v1.17：`project_id` 与 `task_type` 正交，挂专项的任务也能改为专项分类（旧 `TASK_IN_PROJECT` 已取消）。"""
     from app.modules.task.models import Task
 
     project_id = _make_project(b3)
     task = _create_ops(b3)
     b3.db.get(Task, task["id"]).project_id = project_id
     b3.db.commit()
-    resp = _change(b3, task["id"], category_id_of(b3, "project_governance"))
-    assert resp.status_code == 409, resp.text
-    code, detail = _err(resp)
-    assert code == "TASK_IN_PROJECT"
-    assert detail["project_id"] == project_id
+    out = _change(b3, task["id"], category_id_of(b3, "project_governance"))
+    assert out.status_code == 200, out.text
+    assert out.json()["task_type"] == "project"
+    assert b3.db.get(Task, task["id"]).project_id == project_id
 
 
 # ====================================================================== 1b) 顶层错误码外溢：建单入口
@@ -236,9 +241,14 @@ def test_create_missing_category_is_schema_error(b3):
     assert "category_id" in resp.text
 
 
-# ====================================================================== 2) project + project_id → 422 PROJECT_TASK_TYPE
-def test_project_task_with_project_id_rejected(b3):
-    """`project` 类型任务不能挂专项（docs/20 §3.11 不变量，B2 本轮加显式 422，不静默忽略）。"""
+# ====================================================================== 2) project + project_id：v1.16 起允许
+def test_project_task_with_project_id_allowed(b3):
+    """v1.16：`project_id` 与 `task_type` 正交，`project` 类型任务**可以**挂专项。
+
+    历史口径（docs/20 §3.11 不变量 `project_id IS NOT NULL → task_type == ops`）
+    返回 422 PROJECT_TASK_TYPE，已随「专项内建单」调整放开：
+    专项里既可能有工单（ops），也可能有长文档协作任务（project）。
+    """
     project_id = _make_project(b3)
     resp = b3.client().post(
         f"{BASE}/tasks",
@@ -252,11 +262,10 @@ def test_project_task_with_project_id_rejected(b3):
         },
         headers=b3.headers("alice"),
     )
-    assert resp.status_code == 422, resp.text
-    code, detail = _err(resp)
-    assert code == "PROJECT_TASK_TYPE", f"实际 {code}：{resp.text}"
-    assert detail["task_type"] == "project"
-    assert detail["project_id"] == project_id
+    assert resp.status_code in (200, 201), resp.text
+    body = resp.json()
+    assert body["project_id"] == project_id
+    assert body["task_type"] == "project"
 
 
 def test_ops_task_with_project_id_allowed(b3):
@@ -268,8 +277,9 @@ def test_ops_task_with_project_id_allowed(b3):
     assert task["category_path"] == "运维任务 / 数据治理"
 
 
-def test_project_task_with_phase_rejected(b3):
-    """同理：`project` 任务不能归入某一期（期属于专项下的运维任务）。"""
+def test_project_task_with_phase_allowed(b3):
+    """v1.16：`project` 任务也可以归入某一期（期归属与任务类型正交）。"""
+    project_id = _make_project(b3, "带期专项")
     resp = b3.client().post(
         f"{BASE}/tasks",
         json={
@@ -277,13 +287,13 @@ def test_project_task_with_phase_rejected(b3):
             "title": "带期的专项任务",
             "reporter_name": "张伟",
             "status": "open",
-            "phase_id": 1,
+            "project_id": project_id,
             "category_id": category_id_of(b3, "project_other"),
         },
         headers=b3.headers("alice"),
     )
-    assert resp.status_code == 422, resp.text
-    assert _err(resp)[0] == "PROJECT_TASK_TYPE"
+    assert resp.status_code in (200, 201), resp.text
+    assert resp.json()["task_type"] == "project"
 
 
 # ====================================================================== 3) 建单 task_type 推断
@@ -302,7 +312,8 @@ def test_create_with_project_category_and_no_task_type_infers_project(b3):
     task = resp.json()
     assert task["task_type"] == "project", "选专项分类即应建出 project 任务"
     assert task["category_type"] == "project"
-    assert task["status"] == "open", "专项任务走旧 6 态"
+    # v1.17：两类任务流程统一，专项任务也走 7 态；默认 `receive_by_self=True` → received
+    assert task["status"] == "received", "专项任务与运维任务同走 7 态闭环"
     assert task["content_md"].startswith("# 只传分类的专项任务"), "模板进 content_md"
 
 

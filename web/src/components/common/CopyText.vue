@@ -13,7 +13,7 @@ import { CopyDocument, Select } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, ref } from 'vue'
 
-import { copyText } from '@/utils/format'
+import { copyText } from '@/utils/clipboard'
 
 /** 表名/单号一键复制（docs/11 §5） */
 const props = withDefaults(

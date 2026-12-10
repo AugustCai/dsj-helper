@@ -33,12 +33,13 @@
         filterable
         placeholder="任务分类"
         style="width: 210px"
+        popper-class="cat-cascader-popper"
         @change="onCategoryFilterChange"
       >
         <template #default="{ data }">
-          <div class="opt-row cascader-opt">
-            <span>{{ data.label }}</span>
-            <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+          <div class="cascader-opt">
+            <span class="co-label">{{ data.label }}</span>
+            <span v-if="data.description" class="co-help">{{ data.description }}</span>
           </div>
         </template>
       </el-cascader>
@@ -111,6 +112,11 @@
       </div>
       <el-button :icon="Search" @click="reload">查询</el-button>
       <div class="spacer" />
+      <!-- 低频列开关：默认只显示核心列（列表原来 13 列、总宽 2018px 超出可视区）。
+           打开后追加「实施人 / 最近进展 / 协作者」，选择记到 localStorage。 -->
+      <el-tooltip placement="top" content="显示/隐藏低频列（实施人、最近进展、协作者）" :show-after="300">
+        <el-button size="small" text :icon="Grid" @click="toggleExtraCols">列设置</el-button>
+      </el-tooltip>
       <el-radio-group v-model="viewMode" size="small" @change="onViewChange">
         <el-radio-button value="list"><el-icon style="margin-right: 4px"><List /></el-icon>列表</el-radio-button>
         <el-radio-button value="group"><el-icon style="margin-right: 4px"><User /></el-icon>按人分组</el-radio-button>
@@ -240,23 +246,26 @@
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column label="单号" width="160">
+        <!-- 单号 + 标题合并为一列（与「专项管理 → 专项任务」同款：标题在上、单号小字在下）。
+             原来单号独占 160px，任务列表列太多、横向过宽；合并后省下一列宽度给标题。
+             ⚠️ 单号不能丢：任务沟通/报障都认 `TSK-...` 单号，所以放在第二行而不是移除。 -->
+        <el-table-column label="任务" min-width="280" show-overflow-tooltip>
           <template #default="{ row }">
-            <span class="mono text-2">{{ row.task_no }}</span>
+            <div class="tk-cell">
+              <span class="tk-title ellipsis">
+                <el-icon v-if="row.ai_generated" class="ai-flag" title="AI 生成初稿"><MagicStick /></el-icon>
+                <!-- 需求 4c：属于某专项的任务显示「【专项名】原任务标题」。**只在展示层加**，task.title 不变 -->
+                <template v-if="row.project_id">
+                  <span class="proj-prefix">【{{ projectNames.get(Number(row.project_id)) || '专项' }}】</span
+                  >{{ row.title }}
+                </template>
+                <template v-else>{{ row.title }}</template>
+              </span>
+              <span class="tk-no mono">{{ row.task_no || `#${row.id}` }}</span>
+            </div>
           </template>
         </el-table-column>
-        <el-table-column label="标题" min-width="280" show-overflow-tooltip>
-          <template #default="{ row }">
-            <el-icon v-if="row.ai_generated" class="ai-flag" title="AI 生成初稿"><MagicStick /></el-icon>
-            <!-- 需求 4c：属于某专项的任务显示「【专项名】原任务标题」。**只在展示层加**，task.title 不变 -->
-            <span v-if="row.project_id">
-              <span class="proj-prefix">【{{ projectNames.get(Number(row.project_id)) || '专项' }}】</span
-              >{{ row.title }}
-            </span>
-            <span v-else>{{ row.title }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="任务分类" width="180">
+        <el-table-column label="任务分类" width="150">
           <template #default="{ row }">
             <el-tooltip
               placement="top"
@@ -269,11 +278,11 @@
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="110">
+        <el-table-column label="状态" width="100">
           <template #default="{ row }"><TaskStatusTag :value="row.status" /></template>
         </el-table-column>
         <!-- 总体进度（docs/19 v1.1）：后端算好，这里只渲染 -->
-        <el-table-column label="进度" width="132">
+        <el-table-column label="进度" width="120">
           <template #default="{ row }">
             <div class="prog-cell" :title="progressTitle(row)">
               <el-progress
@@ -290,7 +299,7 @@
         <el-table-column label="优先级" width="80" align="center">
           <template #default="{ row }"><SeverityTag :value="row.priority" /></template>
         </el-table-column>
-        <el-table-column label="反馈人" width="130" show-overflow-tooltip>
+        <el-table-column label="反馈人" width="110" show-overflow-tooltip>
           <template #default="{ row }">
             <span v-if="row.reporter?.name">
               {{ row.reporter.name }}
@@ -299,7 +308,7 @@
             <span v-else class="text-3">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="接收/处理" width="130">
+        <el-table-column label="接收/处理" width="120">
           <template #default="{ row }">
             <span class="who">
               <UserAvatar :name="row.received_by_name" :size="20" />
@@ -311,7 +320,7 @@
           </template>
         </el-table-column>
         <!-- 实施人（v1.4）：由子任务实施人自动汇总 -->
-        <el-table-column label="实施人" width="128">
+        <el-table-column v-if="showExtraCols" label="实施人" width="110">
           <template #default="{ row }">
             <span v-if="row.assignee_name" class="who">
               <UserAvatar :name="row.assignee_name" :size="20" />
@@ -321,7 +330,8 @@
           </template>
         </el-table-column>
         <!-- 最近进展（v1.4）：处理记录最后一条，悬停看详情 -->
-        <el-table-column label="最近进展" min-width="180">
+        <!-- 低频列：默认收起（v1.16 列表过宽），需要时用列设置打开 -->
+        <el-table-column v-if="showExtraCols" label="最近进展" min-width="180">
           <template #default="{ row }">
             <el-tooltip placement="top-start" :show-after="200" popper-class="progress-tip">
               <template #content>
@@ -344,7 +354,7 @@
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column label="协作者" width="110">
+        <el-table-column v-if="showExtraCols" label="协作者" width="110">
           <template #default="{ row }">
             <div v-if="row.members?.length" class="avatars">
               <UserAvatar v-for="m in row.members.slice(0, 3)" :key="m.id || m.user_id" :name="m.name || m.display_name" :size="20" />
@@ -353,16 +363,16 @@
             <span v-else class="text-3">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="截止日期" width="120">
+        <el-table-column label="截止日期" width="110">
           <template #default="{ row }">
             <span :class="{ 'text-danger': overdue(row) }">{{ fmtDate(row.due_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="更新时间" width="120">
+        <el-table-column label="更新时间" width="110">
           <template #default="{ row }"><RelativeTime :value="row.updated_at" /></template>
         </el-table-column>
         <!-- 操作列（docs/18 §14.2）：按当前状态动态显示主操作 -->
-        <el-table-column label="操作" width="210" fixed="right">
+        <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
             <div class="row-actions" @click.stop>
               <el-button
@@ -535,13 +545,14 @@
             :loading="catLoading"
             placeholder="先选一级（运维任务 / 专项任务），再选具体分类"
             style="width: 100%"
+            :popper-class="'cat-cascader-popper'"
             @change="onCreateCategoryChange"
           >
-            <!-- 二级项右侧用小字显示该分类的一句话说明（F1：分类名要能一眼看懂） -->
+            <!-- 任务分类下拉**只显示分类名，不显示 description**（用户明确要求）。
+                 分类名已足够识别；长句说明会把级联面板撑宽，解释统一放在下方 term-hint。 -->
             <template #default="{ data }">
-              <div class="opt-row cascader-opt">
-                <span>{{ data.label }}</span>
-                <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+              <div class="cascader-opt">
+                <span class="co-label">{{ data.label }}</span>
               </div>
             </template>
           </el-cascader>
@@ -847,7 +858,7 @@
     <!-- 批量打回（需求 2）：理由是必填，同一理由作用于整批 -->
     <el-dialog v-model="batchRejectVisible" title="批量打回" width="500px">
       <el-alert type="warning" :closable="false" show-icon class="mb-12"
-        :title="`将对勾选的 ${selectedIds.length} 条任务执行打回（退回接收人）；状态不是「待确认」的会被跳过`" />
+        :title="`将对勾选的 ${selectedIds.length} 条任务执行打回（退回处理人）；状态不是「待确认」的会被跳过`" />
       <el-form label-width="76px">
         <el-form-item label="打回理由" required>
           <el-input v-model="batchRejectReason" type="textarea" :rows="4" maxlength="2000" show-word-limit
@@ -863,7 +874,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, Close, Document, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, Close, Document, Grid, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -903,6 +914,8 @@ import {
   TASK_STATUS,
 } from '@/utils/constants'
 import { dueText, fmtDate, fmtTime, isOverdue } from '@/utils/format'
+import { DEFAULT_BRAND_NAME, fetchBrandName } from '@/utils/brand'
+import { copyText } from '@/utils/clipboard'
 
 interface TaskRow {
   id: number
@@ -1234,6 +1247,20 @@ const resourceOptions = ref<{ id: number; label: string }[]>([])
 const resLoading = ref(false)
 
 const creating = ref(false)
+/**
+ * 低频列开关（实施人 / 最近进展 / 协作者）：默认隐藏，让列表在一屏内放下。
+ *
+ * 背景：列表原有 13 列、总宽约 2018px，而 1440 宽屏的可视区只有 ~1188px，
+ * 右侧「实施人 / 截止日期 / 更新时间」被挤出视野——用户反馈"列表显示太宽"。
+ * 现在单号与标题合并成一列、核心列收紧，低频列默认收起，选择持久化到 localStorage。
+ */
+const EXTRA_COLS_KEY = 'dsj_task_list_extra_cols'
+const showExtraCols = ref(localStorage.getItem(EXTRA_COLS_KEY) === '1')
+function toggleExtraCols() {
+  showExtraCols.value = !showExtraCols.value
+  localStorage.setItem(EXTRA_COLS_KEY, showExtraCols.value ? '1' : '0')
+}
+
 const createVisible = ref(false)
 const imageVisible = ref(false)
 /* ------------------------------------------------ 专项（需求 4b / 4c）
@@ -1666,13 +1693,33 @@ function onMoreCommand(row: any, cmd: string) {
   openFlowDialog(row, cmd)
 }
 
+/**
+ * 复制「链接 + 任务摘要」用于内部协作。
+ *
+ * 格式（任务要求严格两行）：
+ *   {链接}
+ *   {平台名} 【{单号}】{任务标题}
+ *
+ * ⚠️ 内网 HTTP 非安全上下文下 `navigator.clipboard` 不可用，**必须走 utils/clipboard 的兜底**，
+ * 不要在这里直接调 `navigator.clipboard.writeText`（否则正式环境点了没反应，只在 localhost 能用）。
+ */
 async function copyLink(row: any) {
   const url = `${location.origin}${location.pathname}#/task/${row.id}`
-  try {
-    await navigator.clipboard.writeText(url)
-    ElMessage.success('链接已复制（内部协作链接，对方需登录且有权限）')
-  } catch {
-    ElMessage.warning(url)
+  // 平台名取系统品牌名（system_config.pref.brand_name，带缓存与默认值兜底）
+  const brand = await fetchBrandName().catch(() => DEFAULT_BRAND_NAME)
+  // 单号优先（用户沟通时认「TSK-...」）；历史数据缺单号时退回 #id
+  const no = String(row?.task_no || '').trim() || `#${row.id}`
+  const title = String(row?.title || '').trim() || '未命名任务'
+  const summary = `${brand} 【${no}】${title}`
+  if (await copyText(`${url}\n${summary}`)) {
+    ElMessage.success(`已复制：任务链接 + ${summary}`)
+  } else {
+    // 兜底也失败（极老浏览器/权限策略）：弹出来让用户手选，别只给个地址
+    ElMessageBox.alert(
+      `<div style="user-select:all;word-break:break-all;font-size:13px;line-height:1.7">${url}<br/>${summary}</div>`,
+      '复制失败，请手动选择下方内容（Ctrl+C）',
+      { dangerouslyUseHTMLString: true, confirmButtonText: '关闭' },
+    ).catch(() => {})
   }
 }
 
@@ -1684,7 +1731,7 @@ function openFlowDialog(row: any, kind: string) {
   const map: Record<string, { url: string; title: string; placeholder: string; field: 'content' | 'summary' | 'reason'; required: boolean }> = {
     progress: { url: `${base}/progress`, title: '添加处理记录', placeholder: '同步进展，不改变状态', field: 'content', required: true },
     submit: { url: `${base}/submit`, title: '提交完成', placeholder: '说明本次处理做了什么、结果如何（必填）', field: 'summary', required: true },
-    reject: { url: `${base}/reject`, title: '打回（退回接收人处理）', placeholder: '填写打回备注：哪里不符合要求、需要怎么改（必填）', field: 'reason', required: true },
+    reject: { url: `${base}/reject`, title: '打回（退回处理人处理）', placeholder: '填写打回备注：哪里不符合要求、需要怎么改（必填）', field: 'reason', required: true },
     reopen: { url: `${base}/reopen`, title: '重新打开', placeholder: '可选：说明重开原因', field: 'reason', required: false },
     cancel: { url: `${base}/cancel`, title: '撤销任务', placeholder: '说明撤销原因（如：误报）', field: 'reason', required: true },
     assign: { url: `${base}/assign`, title: '派发（请到详情页选择处理人）', placeholder: '', field: 'content', required: false },
@@ -2445,8 +2492,41 @@ onMounted(async () => {
 .ai-flag { color: var(--dsj-success); vertical-align: -2px; margin-right: 4px; }
 :deep(.row-overdue td) { background: #fffafa; }
 .tpl-opt { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
-/* 分类级联项：名称 + 右侧小字说明（F1） */
-.cascader-opt { width: 100%; min-width: 220px; }
+/* 级联选项：分类名（单行，超长省略）+ 可选说明。
+ *
+ * ⚠️ 踩坑记录（v1.13 ~ v1.15）——「任务分类显示超出弹窗」的完整成因链：
+ * 1. 起初沿用 `.opt-row`（横向 space-between + `min-width:220px`），级联两列并排时被顶出去；
+ * 2. 改成块级两行后仍用全局 `.opt-help`（`flex-shrink:0` + `nowrap`），长句无法收缩，
+ *    面板被撑到 293px/列、两列约 710px，**超出建单弹窗 680px 约 160px**
+ *    （实测：panel.right 1219 vs dialog.right 1060）；
+ * 3. **关键**：级联列的宽度不由 CSS 的 `min-width` 决定，而由 `.el-cascader-node__label`
+ *    的**最小内容宽度**决定 —— `nowrap` 的长句让最小宽度 = 整句长度，
+ *    只改外层宽度完全无效（这正是前几轮修不掉的原因）。
+ *
+ * v1.15 定案：**建单弹窗不再显示分类说明**（用户明确要求，见模板注释）；
+ * 筛选栏的说明保留，因此 `.co-help` 必须**允许换行**，否则会再次撑破面板。 */
+.cascader-opt {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  line-height: 1.35;
+}
+.cascader-opt .co-label {
+  display: block;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cascader-opt .co-help {
+  display: block;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--dsj-text-3);
+  /* 必须允许换行：nowrap 会让节点最小宽度 = 整句长度，把面板顶出弹窗 */
+  white-space: normal;
+  word-break: break-word;
+}
 /* 列表「任务分类」列：标签不换行、超长省略（分类路径可能较长） */
 .cat-cell {
   max-width: 168px;
@@ -2767,6 +2847,28 @@ onMounted(async () => {
   word-break: break-word;
 }
 .proj-prefix { color: var(--dsj-primary); font-weight: 500; }
+
+/* 任务列（单号 + 标题合并）：标题在上、单号小字在下，与「专项管理 → 专项任务」保持一致。
+ * 纵向两行让列宽从「160 + 280」压到 300，右侧各列有更多空间（用户反馈列表太宽）。 */
+.tk-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.4;
+}
+.tk-title {
+  display: block;
+  font-weight: 500;
+  min-width: 0;
+}
+.tk-no {
+  display: block;
+  font-size: 12px;
+  color: var(--dsj-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .drop-zone {
   display: inline-flex;
   align-items: center;
@@ -2784,4 +2886,53 @@ onMounted(async () => {
   }
 }
 .drop-hint { font-size: 12px; color: var(--dsj-text-3); }
+
+/* 任务分类级联下拉面板（popper 挂在 body 上，需要 :global 才能命中）。
+ *
+ * ⚠️⚠️ 踩过多次同一个坑，务必读完再改：
+ *
+ * 【病象】二级分类那一列的右侧有一条透明带，能透出后面的表单（"二级分类背景透明"）。
+ *
+ * 【真因】白色背景只画在 **popper（`.el-cascader__dropdown.el-popper`）** 上，
+ * 而 `.el-cascader-panel` / `.el-cascader-menu` 自身背景是**透明**的。
+ * Element Plus 的定位逻辑会给 popper 写**内联** `max-width`（这里 320px，跟随输入框宽度），
+ * 而两列 panel 实际要 360px → panel 溢出 popper 10~50px，溢出部分没有白底 → 透出页面。
+ *
+ * 【解法】popper 宽度必须**跟随内容**（`max-content`），并用 `!important` 压掉内联
+ * `max-width`；同时去掉自带 padding 与列宽限制，让白底完整包住两列。
+ * **不要再给 popper / `.el-cascader-menu` 设 max-width 去“修”溢出**——那只会让裁切换个地方发生。
+ *
+ * 面板过宽的根因（长 description 撑爆节点最小内容宽度）已在上游解决：
+ * 建单弹窗不显示分类说明；筛选栏的 `.co-help` 允许换行。 */
+:global(.cat-cascader-popper) {
+  /* 压掉 Element Plus 内联的 max-width（否则白底盖不住面板） */
+  max-width: none !important;
+  width: max-content !important;
+  /* 去掉自带内边距，panel 贴边，白底与面板对齐 */
+  padding: 0 !important;
+}
+
+/* 视口很窄时的兜底：只收窄 panel，不改变 popper 的盒子关系 */
+:global(.cat-cascader-popper .el-cascader-panel) {
+  max-width: calc(100vw - 32px);
+}
+
+:global(.cat-cascader-popper .el-cascader-menu__wrap) {
+  max-height: 320px;
+}
+
+:global(.cat-cascader-popper .el-cascader-node) {
+  height: auto;
+  min-height: 38px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  line-height: 1.35;
+}
+
+/* 选项内容必须撑满整行，背景色才不会被截断成"半透明块" */
+:global(.cat-cascader-popper .el-cascader-node__label) {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+}
 </style>

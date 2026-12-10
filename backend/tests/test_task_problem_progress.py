@@ -83,13 +83,17 @@ def test_update_problem_forbidden_for_unrelated_user(b3):
     assert resp.status_code in (403, 404), resp.text
 
 
-def test_update_problem_rejects_project_task(b3):
+def test_update_problem_allowed_for_project_task(b3):
+    """v1.17：专项任务也使用「问题描述」（不再用正文编辑器），因此可以 PATCH problem。
+
+    历史上这里断言 409 `NOT_OPS_TASK`，已随详情页统一放开。
+    """
     proj = api_ok(
         b3.client().post(f"{BASE}/tasks", json={"title": "专项", "task_type": "project", "status": "open", "category_id": b3.categories["project_other"]}, headers=b3.headers("alice")), 201
     )
-    resp = b3.client().patch(f"{BASE}/tasks/{proj['id']}/problem", json={"content": "x"}, headers=b3.headers("alice"))
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["code"] == "NOT_OPS_TASK"
+    resp = b3.client().patch(f"{BASE}/tasks/{proj['id']}/problem", json={"content": "已更新"}, headers=b3.headers("alice"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["content_md"] == "已更新"
 
 
 # ====================================================================== 2. 问题描述附件

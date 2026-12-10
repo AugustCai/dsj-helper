@@ -21,14 +21,14 @@ class TaskCreateIn(BaseModel):
     `category_id` 必填，且 `category.task_type` 必须与 `task_type` 一致，否则 422 `CATEGORY_TYPE_MISMATCH`
     （不传 `task_type` 时后端按分类反查，无需前端重复提交）。
 
-    ## `project_id` / `phase_id` 只对「运维任务」有效（docs/20 §3.11）
+    ## `project_id` / `phase_id`（v1.16：**任务类型不限**）
 
-    不变量 `project_id IS NOT NULL → task_type == ops`：`project`（专项任务）是**任务类型**，
-    与「挂在某个专项下」是两回事。因此：
+    `project_id` 表示「这条任务挂在哪个专项下」，与 `task_type`（走哪套状态机/正文形态）
+    是**正交**的两件事，**ops 与 project 两类任务都可以归属专项**：
 
-    - `task_type=ops`（运维分类）+ `project_id`：正常挂进该专项（专项里的运维任务）；
-    - `task_type=project`（专项分类）+ `project_id`：**422 `PROJECT_TASK_TYPE`**，
-      提示改用运维分类。**不会静默丢弃**——否则用户选了专项、界面成功、库里没写。
+    - `task_type=ops`（运维分类）+ `project_id`：专项里的运维工单（7 态闭环）；
+    - `task_type=project`（专项分类）+ `project_id`：专项里的长文档协作任务。
+      历史上这里返回 422 `PROJECT_TASK_TYPE`，已放开（不再静默丢弃，也不再拒收）。
     """
 
     title: str | None = Field(default=None, max_length=255, description="标题（转任务时为空则取预警标题）")
@@ -38,10 +38,10 @@ class TaskCreateIn(BaseModel):
     category_id: int = Field(description="任务分类 id（必填，来自 GET /task-categories）")
     resource_id: int | None = None
     project_id: int | None = Field(
-        default=None, description="所属专项（**仅运维任务**可用；project 类型任务传了 → 422 PROJECT_TASK_TYPE）"
+        default=None, description="所属专项（两类任务均可传；与 task_type 正交）"
     )
     # 归属的"期"（里程碑，docs/20 §3.2）：在专项里建任务时可直接落进某一期
-    phase_id: int | None = Field(default=None, description="所属期（**仅运维任务**可用，同 project_id）")
+    phase_id: int | None = Field(default=None, description="所属期（里程碑；两类任务均可传，需先有 project_id）")
     owner_id: int | None = None
     collaborator_ids: list[int] = Field(default_factory=list)
     due_at: datetime | None = Field(default=None, description="截止时间；运维任务必填，不传默认当日 23:59")
@@ -259,6 +259,16 @@ class SubtaskSplitIn(BaseModel):
     replace: bool = Field(default=False, description="替换尚未开始的步骤（避免重复拆分堆叠）")
     assignee_id: int | None = Field(default=None, description="可选：把所有新步骤统一指派给该用户（单个）")
     assignee_ids: list[int] | None = Field(default=None, max_length=10, description="可选：统一指派给这几位实施人")
+
+
+class SubtaskReorderIn(BaseModel):
+    """整体重排实施步骤顺序（拖拽 / 上移下移）。
+
+    `ordered_ids` 必须是该任务**现有全部**子任务 id，按期望的新顺序排列：
+    少传/多传/重复都 422（只传变动的两条会在并发下把别人的顺序挤乱）。
+    """
+
+    ordered_ids: list[int] = Field(min_length=0, max_length=100, description="该任务全部子任务 id（按新顺序）")
 
 
 class SubtaskBatchAssignIn(BaseModel):

@@ -229,10 +229,12 @@ def _can_manage_subtasks(db: Session, user: CurrentUser, row: Task) -> bool:
 
 
 def _assert_ops(row: Task) -> None:
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        from app.core.errors import conflict
+    """实施步骤闸门。
 
-        raise conflict("NOT_OPS_TASK", "只有运维任务有实施步骤", {"task_type": row.task_type})
+    ⚠️ v1.17：专项任务与运维任务**流程统一**（同为 7 态闭环），因此专项任务同样支持实施步骤。
+    函数名保留（各调用点都在用），当前不拦截任何任务类型。
+    """
+    return None
 
 
 def _assert_can_manage(db: Session, user: CurrentUser, row: Task) -> None:
@@ -700,6 +702,91 @@ def batch_assign(
         "failed_items": failed,
         "stats": subtask_stats(list_subtasks(db, task_id)),
     }
+
+
+# ====================================================================== 排序（需求 v2.6）
+#: 重排后的 sort 步长（10/20/30…，留出插入空间，与 `_next_sort()` 的 +10 口径一致）
+REORDER_STEP = 10
+
+
+def reorder_subtasks(db: Session, user: CurrentUser, task_id: int, *, ordered_ids: list[int]) -> dict[str, Any]:
+    """**整体重排实施步骤顺序**（拖拽 / 上移下移）。
+
+    契约（`PUT /tasks/{id}/subtasks/reorder`，body `{"ordered_ids": [...]}`）：
+    - **全量幂等**：`ordered_ids` 必须是该任务**现有子任务 id 的完整集合**，多一个、少一个、重复都 422。
+      只传"变动的两条"会在并发下把别人的顺序挤乱，故要求整体顺序，服务端按列表位置重写 `sort`。
+    - 重写为 `10/20/30…`（`REORDER_STEP`），与 `_next_sort()` 的 `max(sort)+10` 天然衔接，
+      新步骤仍会排到末尾，且后续单条 `PATCH {sort}` 仍能插进空隙。
+    - 只改 `sort`，**不动状态/实施人/标题**——因此不影响"进度阶梯"（`compute_progress` 只看 done/total）
+      与「首/末子任务实施人可提交」的判定（判定按 `sort.asc(), id.asc()` 现算，重排后自然跟随新顺序）。
+    - 权限：与增删改**完全同口径**（接收人 / 组长 / 管理员，`_assert_can_manage`），
+      不额外放宽给"步骤实施人本人"——排序是结构性变更。
+    - 副作用：写 `task.subtask_reorder` 审计 + touch 主任务 `updated_at`；
+      **不发通知**（谁点谁自己知道，多步拖一次一条通知即可），**不写 `task_progress`**（时间线只记处理动作）。
+    - 顺序未变时直接返回、不写审计（前端松手在同一位置不该留痕）。
+    """
+    main = task_service.get_task_or_404(db, task_id, user)
+    _assert_ops(main)
+    _assert_can_manage(db, user, main)
+
+    ids: list[int] = []
+    for raw in ordered_ids or []:
+        try:
+            ids.append(int(raw))
+        except (TypeError, ValueError):
+            raise validation_error(f"非法的步骤 id：{raw!r}") from None
+    # 重复 id：同一 id 出现两次说明请求有误（否则会被写两次 sort，结果不确定）
+    dup = sorted({i for i in ids if ids.count(i) > 1})
+    if dup:
+        raise validation_error(f"步骤 id 重复：{dup}", {"duplicate_ids": dup})
+
+    rows = list(db.execute(select(TaskSubtask).where(TaskSubtask.task_id == main.id)).scalars().all())
+    existing = {int(r.id) for r in rows}
+    current_order = [int(r.id) for r in _sorted_rows(rows)]
+
+    unknown = [i for i in ids if i not in existing]
+    if unknown:
+        # 跨任务 id 与"压根不存在"的 id 一样处理：不透露别的任务有没有这条步骤
+        logger.info("拒绝重排：任务 %s 收到未知/跨任务的步骤 id %s", main.id, unknown)
+        raise not_found("实施步骤")
+    missing = [i for i in current_order if i not in set(ids)]
+    if missing:
+        raise validation_error(
+            "排序必须提交该任务全部步骤（顺序未变也要带上），请刷新后重试",
+            {"missing_ids": missing, "expected_ids": current_order},
+        )
+
+    if ids == current_order:
+        out = subtask_summary(db, main.id)
+        out.update({"reordered": False, "changed": 0})
+        return out
+
+    by_id = {int(r.id): r for r in rows}
+    now = now_utc()
+    for idx, sid in enumerate(ids):
+        row = by_id[sid]
+        row.sort = (idx + 1) * REORDER_STEP
+        row.updated_at = now
+    _touch_task(main)
+    db.flush()
+    task_service._audit(
+        db,
+        user,
+        "task.subtask_reorder",
+        "task",
+        main.id,
+        after={"ordered_ids": ids, "before": current_order, "step": REORDER_STEP},
+    )
+    db.flush()
+    logger.info("任务 %s 实施步骤重排：%s -> %s", main.id, current_order, ids)
+    out = subtask_summary(db, main.id)
+    out.update({"reordered": True, "changed": len(ids)})
+    return out
+
+
+def _sorted_rows(rows: list[TaskSubtask]) -> list[TaskSubtask]:
+    """与 `list_subtasks()` 完全一致的排序口径（sort 升序，id 兜底保证稳定）。"""
+    return sorted(rows, key=lambda r: (int(r.sort or 0), int(r.id)))
 
 
 def delete_subtask(db: Session, user: CurrentUser, task_id: int, subtask_id: int) -> dict[str, Any]:

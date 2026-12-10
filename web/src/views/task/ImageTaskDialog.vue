@@ -132,15 +132,16 @@
                 v-model="form.category_id"
                 :options="categoryCascaderOptions"
                 :props="CASCADER_PROPS"
+          popper-class="cat-cascader-popper"
                 filterable
                 :loading="catLoading"
                 placeholder="运维任务 / 专项任务 → 具体分类"
                 style="width: 100%"
               >
                 <template #default="{ data }">
-                  <div class="opt-row cascader-opt">
-                    <span>{{ data.label }}</span>
-                    <span v-if="data.description" class="opt-help">{{ data.description }}</span>
+                  <div class="cascader-opt">
+                    <span class="co-label">{{ data.label }}</span>
+                    <span v-if="data.description" class="co-help">{{ data.description }}</span>
                   </div>
                 </template>
               </el-cascader>
@@ -542,7 +543,44 @@ onMounted(loadCategories)
 
 /* ---------- 识别结果 ---------- */
 .recog-form { margin-top: 4px; }
-.cascader-opt { width: 100%; min-width: 220px; }
+
+/* 级联选项：纵向两行（分类名 + 说明），块级 + 省略。
+ * ⚠️ 不要用全局 `.opt-row` / `.opt-help`：说明是长句，横向 flex + nowrap 会把
+ * 级联面板撑出弹窗（v1.14 实测「任务分类显示超出弹窗」的根因）。 */
+.cascader-opt {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  line-height: 1.35;
+}
+.cascader-opt .co-label {
+  display: block;
+  font-size: 13px;
+  color: var(--dsj-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cascader-opt .co-help {
+  display: block;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--dsj-text-3);
+  /* 必须允许换行：nowrap 会让节点最小宽度 = 整句长度，把级联面板顶出弹窗（v1.14） */
+  white-space: normal;
+  word-break: break-word;
+}
+
+/* 级联面板兜底约束（popper 挂在 body 上，必须 :global）。
+ * 列的宽度由节点「最小内容宽度」决定，只改外层 min-width 无效 —— 真正的修法是
+ * `.co-help` 允许换行；这里再给单列一个上限，保证任何长度的分类说明都不溢出弹窗。 */
+:global(.cat-cascader-popper) {
+  /* 用 Sass 插值包住 min()：否则 Sass 会把它当内置函数解析并报 unmatched ")" */
+  max-width: #{min(460px, calc(100vw - 32px))};
+}
+:global(.cat-cascader-popper .el-cascader-menu) {
+  max-width: 240px;
+}
 .recognized-bar {
   display: flex;
   align-items: center;

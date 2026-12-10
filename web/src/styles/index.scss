@@ -149,7 +149,14 @@ a { color: var(--dsj-primary); text-decoration: none; }
 
 // 下拉选项的「名称 + 说明」双列布局（用于 ABC 更新模式 / P1P2P3 优先级 / 计数策略等术语解释）
 .opt-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
-.opt-help { color: var(--dsj-text-3); font-size: 12px; flex-shrink: 0; }
+// ⚠️ `.opt-help` **绝不能用 `flex-shrink: 0`**（v1.14 修复）：说明文案是长句且 `nowrap`，
+// 一旦禁止收缩，就无法被压窄，弹层内容宽度被撑到文案长度 → 下拉面板溢出弹窗，
+// 表现为「任务分类显示超出弹窗」。改成允许收缩 + 溢出省略，宽度由外层弹层约束。
+.opt-help {
+  color: var(--dsj-text-3); font-size: 12px;
+  flex-shrink: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 // 表单项下方的术语说明条（带图标）
 .term-hint {
   display: flex; align-items: flex-start; gap: 6px; line-height: 1.6; margin-top: 6px;

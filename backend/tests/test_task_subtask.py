@@ -351,13 +351,23 @@ def test_pending_receive_task_cannot_split(b3):
     assert "尚未被接收" in resp.text
 
 
-def test_project_task_has_no_subtasks(b3):
+def test_project_task_has_subtasks(b3):
+    """v1.17：专项任务与运维任务流程统一，**同样支持实施步骤**。
+
+    历史上这里断言 409 `NOT_OPS_TASK`（"只有运维任务有实施步骤"），已随流程统一放开。
+    注意：未被接收的任务仍不能拆解（422 `尚未被接收`），所以这里先接收再拆。
+    """
     proj = api_ok(
         b3.client().post(f"{BASE}/tasks", json={"title": "专项", "task_type": "project", "status": "open", "category_id": b3.categories["project_other"]}, headers=b3.headers("alice")), 201
     )
+    # 先接收（7 态闭环：pending_receive → received 之后才允许 AI 拆解）
+    received = api_ok(
+        b3.client().post(f"{BASE}/tasks/{proj['id']}/receive", json={}, headers=b3.headers("alice")), 200
+    )
+    assert received["status"] == "received"
     resp = _split(b3, proj["id"])
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["code"] == "NOT_OPS_TASK"
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json().get("items", [])) >= 1
 
 
 def test_detail_includes_subtasks(b3):

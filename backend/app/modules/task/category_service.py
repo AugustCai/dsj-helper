@@ -38,16 +38,7 @@ from app.core.timeutil import as_iso, now_utc
 from app.modules.task import categories as cat
 from app.modules.task import service as task_service
 from app.modules.task.models import (
-    ACT_RECEIVE,
     TASK_STATUS_CLOSED,
-    TASK_STATUS_DRAFT,
-    TASK_STATUS_IN_PROGRESS,
-    TASK_STATUS_OPEN,
-    TASK_STATUS_PENDING,
-    TASK_STATUS_PENDING_RECEIVE,
-    TASK_STATUS_PROCESSING,
-    TASK_STATUS_RECEIVED,
-    TASK_STATUS_RESOLVED,
     TASK_TYPE_OPS,
     TASK_TYPE_PROJECT,
     TASK_TYPES,
@@ -59,9 +50,9 @@ from app.modules.task.models import (
 logger = get_logger(__name__)
 
 # ====================================================================== 常量
-#: 「从未产生过 7 态处理记录」的判定集合（§4.6.2 例外规则）。
-#: 注意与 `FLOW_ACTIONS` 的区别：`process`（纯补记，不改状态）**不算**——它不推进流程，
-#: 历史专项任务被补记过一条说明，并不代表它进过工单闭环。
+#: 7 态流转动作集合。
+#: ⚠️ v1.17：「专项 → 运维」不再受限，本集合当前**没有业务调用方**，
+#: 保留导出是为了兼容既有 import（`__all__` 里仍有），新代码不要再据此拦降级。
 SEVEN_STATE_ACTIONS: tuple[str, ...] = (
     "receive",
     "assign",
@@ -76,27 +67,17 @@ SEVEN_STATE_ACTIONS: tuple[str, ...] = (
 #: 一级分类中文名（`categories.TYPE_LABELS` 的同口径副本，避免前端另写一份）
 TYPE_LABELS: dict[str, str] = dict(cat.TYPE_LABELS)
 
-#: ops → project 的状态映射（§4.6.1）：7 态工单 → 旧 6 态 Markdown。
-#: `closed` 在入口就被拦了（409 TASK_CLOSED_IMMUTABLE），这里仍列出来是为了穷举可读。
-OPS_TO_PROJECT_STATUS: dict[str, str] = {
-    TASK_STATUS_PENDING_RECEIVE: TASK_STATUS_DRAFT,
-    TASK_STATUS_RECEIVED: TASK_STATUS_OPEN,
-    "assigned": TASK_STATUS_OPEN,
-    TASK_STATUS_PROCESSING: TASK_STATUS_IN_PROGRESS,
-    TASK_STATUS_RESOLVED: TASK_STATUS_RESOLVED,
-    TASK_STATUS_CLOSED: TASK_STATUS_CLOSED,
-}
-
-#: project → ops 的状态映射（§4.6.2 例外）：**只对「无专项归属 + 未进过 7 态」的历史任务**生效。
-#: `open → received` 需同时补 `received_by = created_by`（谁创建谁负责，D5）。
-PROJECT_TO_OPS_STATUS: dict[str, str] = {
-    TASK_STATUS_OPEN: TASK_STATUS_RECEIVED,
-    TASK_STATUS_IN_PROGRESS: TASK_STATUS_PROCESSING,
-    TASK_STATUS_PENDING: TASK_STATUS_RECEIVED,
-    TASK_STATUS_RESOLVED: TASK_STATUS_RESOLVED,
-    TASK_STATUS_CLOSED: TASK_STATUS_CLOSED,
-    TASK_STATUS_DRAFT: TASK_STATUS_PENDING_RECEIVE,
-}
+#: ⚠️ v1.17：**变更分类不再映射状态**。
+#:
+#: 两类任务流程已统一（同为 7 态闭环 + 结构化详情），`task_type` 只表示"算不算专项"，
+#: 与流程无关。因此把任务从"运维分类"改成"专项分类"（或反向）时，**状态一律保持原样**——
+#: 旧实现会把 `processing → in_progress`、`received → open` 等映射到**已废弃的旧 6 态**，
+#: 转换后任务直接卡在非法状态（后续任何流转都 `INVALID_TRANSITION`），这是真实 bug。
+#:
+#: 保留这两个常量名是为了兼容既有 import（值恒为空 dict，调用方 `get(old_status)` 返回 None
+#: → 不进入状态改写分支）。
+OPS_TO_PROJECT_STATUS: dict[str, str] = {}
+PROJECT_TO_OPS_STATUS: dict[str, str] = {}
 
 #: 分类名称/说明长度（与列宽 & 前端表单一致）
 MAX_NAME_CHARS = cat.MAX_NAME_CHARS
@@ -791,25 +772,9 @@ def and_join(join_on: Any, *conditions: Any) -> Any:
     return expr
 
 
-# ====================================================================== 单向变更（§4.6）
-def _has_seven_state_progress(db: Session, task_id: int) -> bool:
-    """任务是否产生过 7 态处理记录（`receive/assign/start/submit/confirm/reject/reopen/cancel`）。"""
-    found = db.execute(
-        select(TaskProgress.id).where(TaskProgress.task_id == int(task_id), TaskProgress.action.in_(SEVEN_STATE_ACTIONS)).limit(1)
-    ).scalar()
-    return found is not None
-
-
-def _has_active_subtasks(db: Session, task_id: int) -> bool:
-    """是否存在**未取消**的实施步骤（取消 = 视同没有步骤，与 AGENTS.md §5.19 / v2.4 同口径）。"""
-    try:
-        from app.modules.task.models import TaskSubtask
-    except ImportError:  # pragma: no cover
-        return False
-    found = db.execute(
-        select(TaskSubtask.id).where(TaskSubtask.task_id == int(task_id), TaskSubtask.status != "canceled").limit(1)
-    ).scalar()
-    return found is not None
+# ====================================================================== 分类变更
+# ⚠️ v1.17：原 `_has_seven_state_progress()`（判断"是否进过 7 态"以阻止 project → ops）已删除——
+# 两类任务流程统一后「专项 → 运维」不再受限，该判定没有调用方了。
 
 
 def change_task_category(
@@ -888,51 +853,26 @@ def change_task_category(
         # ---- 同 task_type：直接换（§4.6.1 第一行）
         pass
     elif from_tt == TASK_TYPE_OPS and to_tt == TASK_TYPE_PROJECT:
-        # ---- ops → project（§4.6.1 第二行，允许）
-        if getattr(row, "project_id", None):
-            raise conflict(
-                "TASK_IN_PROJECT",
-                "该任务已归入某个专项，不能再改为专项任务分类（请先移出专项）",
-                {"project_id": int(row.project_id)},
-            )
-        if _has_active_subtasks(db, row.id):
-            raise conflict(
-                "HAS_SUBTASKS_CANNOT_CONVERT",
-                "该任务还有实施步骤，不能改为专项任务；请先取消或删除这些步骤",
-                {"task_id": int(row.id)},
-            )
+        # ---- ops → project（允许）
+        #
+        # v1.17 移除了两个旧限制（流程统一后都不再成立）：
+        # 1. ~~`TASK_IN_PROJECT`（已归入专项不能改）~~：`project_id` 与 `task_type` 已正交，
+        #    「属于某专项」和「是专项任务」可以同时成立；
+        # 2. ~~`HAS_SUBTASKS_CANNOT_CONVERT`（有实施步骤不能改）~~：专项任务现在同样支持实施步骤，
+        #    转换不再需要丢弃/取消步骤。
         row.task_type = TASK_TYPE_PROJECT
         new_status = OPS_TO_PROJECT_STATUS.get(old_status)
         if new_status and new_status != old_status:
             row.status = new_status
             status_changed = True
     else:
-        # ---- project → ops（§4.6.2 唯一例外）
-        if getattr(row, "project_id", None):
-            raise conflict(
-                "CATEGORY_TYPE_DOWNGRADE",
-                "专项任务不能改回运维任务（请先把任务移出专项，并在新建时选择运维分类）",
-                {"category_id": int(category_id), "project_id": int(row.project_id), "reason": "in_project"},
-            )
-        if _has_seven_state_progress(db, row.id):
-            raise conflict(
-                "CATEGORY_TYPE_DOWNGRADE",
-                "专项任务不能改回运维任务（该任务已产生运维处理记录）",
-                {"category_id": int(category_id), "reason": "has_flow_progress"},
-            )
+        # ---- project → ops：v1.17 起**同样允许**（流程已统一，改回运维任务没有技术障碍）
+        #
+        # 旧口径（docs/22 §4.6.2）是「专项 → 运维」**单向禁止**，理由是两套流程状态机不兼容、
+        # 且有 Markdown 正文/编辑锁等差异化数据。流程统一后这些理由都不再成立：
+        # 状态机同为 7 态、详情页同为结构化视图，`task_type` 只是分类语义。
+        # 因此这里**不再拦截**，只改 `task_type`，状态与处理记录一概不动。
         row.task_type = TASK_TYPE_OPS
-        new_status = PROJECT_TO_OPS_STATUS.get(old_status)
-        if new_status and new_status != old_status:
-            row.status = new_status
-            status_changed = True
-            # open/pending → received 需要补「谁接收的」：谁创建谁负责（D5）
-            if new_status == TASK_STATUS_RECEIVED and not getattr(row, "received_by", None):
-                if getattr(row, "created_by", None):
-                    row.received_by = int(row.created_by)
-                row.received_at = now_utc()
-        # 状态映射里 resolved/closed 保持不动；已关闭在上面被拦，这里只剩 resolved
-        if row.status == TASK_STATUS_RESOLVED and getattr(row, "resolved_at", None) is None:
-            row.resolved_at = now_utc()
 
     row.category_id = int(target.id)
     # `template_code` 是审计快照（§3.3）：跟着新分类走，便于历史回溯与回滚

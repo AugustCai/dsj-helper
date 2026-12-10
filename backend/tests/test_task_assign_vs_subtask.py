@@ -98,11 +98,13 @@ class TestAssignBlockedBySubtasks:
         assert out["failed_items"][0]["code"] == "VALIDATION_ERROR"
         assert out["failed_items"][0]["id"] == t_bad.id
 
-    def test_project_task_uses_legacy_status_endpoint(self, seeded):
-        """专项任务**不走运维流程**（`_assert_flow_task` 先拦），所以不受本规则影响。
+    def test_project_task_also_blocked_by_subtasks(self, seeded):
+        """专项任务**同样**受"有实施步骤时禁止整单派发"约束（v1.17 两类任务流程统一）。
 
-        这条用例固化顺序：`flow_assign` 对 project 任务返回 409 NOT_OPS_TASK，
-        而不是先报 "有步骤不能派发" —— 两个错误码含义不同，别搞混。
+        v1.17 之前专项任务走旧 6 态，`flow_assign` 会先被 `_assert_flow_task` 拦成
+        409 `NOT_OPS_TASK`；迁移 `0014_unify_project_task_flow` 后两类任务共用同一套 7 态流程，
+        `NOT_OPS_TASK` 闸门已移除，所以专项任务与运维任务**走同一道校验**：
+        有步骤 → 拒绝整单派发（`HAS_SUBTASKS`），避免与步骤指派互相覆盖 `task.assignee_id`。
         """
         u = _make_user(seeded, "v4_u6", "admin", is_admin=True)
         w = _make_user(seeded, "v4_w6", "operator")
@@ -112,7 +114,9 @@ class TestAssignBlockedBySubtasks:
         _sub(seeded, t.id, "异常的步骤")
         with pytest.raises(AppError) as exc:
             flow_service.flow_assign(seeded, _current(seeded, u), t.id, assignee_id=w.id)
-        assert exc.value.code == "NOT_OPS_TASK"
+        # 与运维任务同一道校验：422 + detail.reason = HAS_SUBTASKS（见 test_blocked_when_has_subtasks）
+        assert exc.value.status_code == 422
+        assert exc.value.detail["reason"] == "HAS_SUBTASKS"
 
 
 class TestHasSubtasksFlag:

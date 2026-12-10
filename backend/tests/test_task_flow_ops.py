@@ -315,7 +315,12 @@ def test_reject_records_rejected_from(b3):
 
 
 # ====================================================================== 5. 非 ops 任务
-def test_project_task_rejected_by_flow_endpoints(b3):
+def test_project_task_uses_ops_flow(b3):
+    """v1.17：专项任务与运维任务**流程统一**，同样走 7 态闭环。
+
+    历史上这里断言 409 `NOT_OPS_TASK`（专项任务不走运维流程）；口径调整为
+    「两类任务流程一致，只是专项任务额外显示归属专项」，因此 receive 应当成功。
+    """
     proj = api_ok(
         b3.client().post(
             f"{BASE}/tasks",
@@ -325,5 +330,5 @@ def test_project_task_rejected_by_flow_endpoints(b3):
         201,
     )
     resp = _post(b3, proj["id"], "receive")
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["code"] == "NOT_OPS_TASK"
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "received"

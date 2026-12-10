@@ -1,4 +1,4 @@
-﻿# AGENTS.md — 运维支撑平台（dsj-helper）
+# AGENTS.md — 运维支撑平台（dsj-helper）
 
 > **本文件是项目的唯一权威说明。任何人（含 AI 智能体）对项目做出任何结构、接口、配置、部署方式的变更，都必须在同一次变更中同步更新本文件。**
 > 规则详见文末「§9 更新规则（强制）」。
@@ -101,8 +101,11 @@
 - **运维任务实施步骤**（第 4 轮）：接收人可把「问题描述」交给 **AI 拆解**成可指派的实施步骤（AI 不可用时规则降级）；指派后处理人**自动加入主任务协作者**并收通知；接收人可增删改指派。见 `docs/19`
 - **AI 评审问题描述**（第 5 轮）：在「问题描述」卡片右上角提供**可选**的「AI 评审」——AI 逐条反问、用户逐条作答，直到 AI 判定清晰（或 6 轮上限），用户点「一键并入问题描述」才写回；**不推进状态机、不改流程**。见 `docs/19 §3.7.1`
 - **运维任务流程改造**（第 3 轮）：任务分 `ops`（7 态工单闭环）/`project`（旧 6 态）两类；**反馈人结构化**（支持三方人员自由输入）；**流程图**（后端算好、前端只渲染，含「提出·接收」合并帧）；**节点处理记录** `task_progress` 取代运维任务的 Markdown 正文；D6 超期 7 天兜底提醒组长；报告统计口径修正（新建 ∪ 关闭 ∪ 有处理动作）。见 `docs/18`
-- **任务分类改造**（第 10 轮，docs/22，迁移 `0013_task_category`）：原「任务模板」升级为**所有任务必选的二级分类**（一级 = `task_type`，二级 = `task_category.code`），新表 `task_category` 取代已删除的 `task_template`；**建单第 1 步选分类**，系统把该分类的正文模板用 `GET /task-categories/{id}/render` 渲染后铺进「问题描述」（`ops`）或 `content_md`（`project`），用户只填空位；分类页支持**一句话 AI 一键生成正文模板与变量**（正文 ≤60 行 / ≤3000 字、变量 ≤5 个）；内置 12 条（运维 8 + 专项 4，各有「其他工作」兜底），存量任务回填「其他工作」。**选分类即决定 `task_type`**（不再有「任务类型」radio）；分类变更**只允许单向 `ops → project`**；旧 `task.category`（4 值）列删除；分类维护权限走「权限配置」授权、**代码不预设**（`_CATEGORY_NO_DEFAULT_ACTION_CODES`）。见 §3.1 的 `task` 模块行、§5 第 21 条
+- **任务分类改造**（第 10 轮，docs/22，迁移 `0013_task_category`）：原「任务模板」升级为**所有任务必选的二级分类**（一级 = `task_type`，二级 = `task_category.code`），新表 `task_category` 取代已删除的 `task_template`；**建单第 1 步选分类**，系统把该分类的正文模板用 `GET /task-categories/{id}/render` 渲染后铺进「问题描述」（`ops`）或 `content_md`（`project`），用户只填空位；分类页支持**一句话 AI 一键生成正文模板与变量**（正文 ≤60 行 / ≤3000 字、变量 ≤5 个）；内置 12 条（运维 8 + 专项 4，各有「其他工作」兜底），存量任务回填「其他工作」。**选分类即决定 `task_type`**（不再有「任务类型」radio）；分类变更**双向都可**（v1.17：流程统一后不再有单向约束，且**不改状态**）；旧 `task.category`（4 值）列删除；分类维护权限走「权限配置」授权、**代码不预设**（`_CATEGORY_NO_DEFAULT_ACTION_CODES`）。见 §3.1 的 `task` 模块行、§5 第 21 条
 - **权限三层模型**（第 6 轮，**P1 后端 + P2 前端已全部落地**）：菜单 / 页面 / 操作 三层分离，菜单树进库、不再硬编码在前端。权威定义 `app/modules/user/permission_def.py`（`PAGES` / `ACTIONS` / `DEFAULT_NAV` / `ALIASES` / `ROLE_DEFAULT_CODES`），接口 `require_page()` / `require_action()`；**新增菜单不再需要改代码或迁移**，管理员在「权限配置」里维护。前端 `stores/menu.ts` 拉 `GET /nav/menu` 渲染侧栏、`router` 用 `meta.page_key` + `auth.hasPage()` 守卫、`views/system/AccessView.vue` 为权限配置页（菜单树 + 页面/操作×角色 + 角色预览 + 代码同步），**`menuTree` 常量已删除**（接口失败时用 `FALLBACK_NAV` 兜底并亮红色横幅，不静默降级）。方案见 `DSJ_PERMISSION_REDESIGN_PLAN.md`，清单见 `DSJ_PERMISSION_ACTIONS.md`
+  - **无码页面（人人可进）＝ `group=""`，页面码为空串**：`PageDef.page_code` 为 `menu_code(key) if self.group else ""`。当前只有**工作台 `wb.home`** 与**个人中心 `me.profile`**（`hidden_in_menu=True` 表示"不在侧栏显示"，**不等于**无码，详情页 `task.detail`/`res.detail`/`proj.detail` 都是有码页面）。前端 `stores/auth.ts` 的 `NO_CODE_PAGES` 必须与后端 `group=""` 集合**完全一致**（`test_access_catalog.py::TestNoCodePages::test_frontend_no_code_pages_match_backend` 守）。
+  - **事故记录（2026-12-10，chenht 账号登录不了）**：早期 `page_code` **无条件**返回 `menu:<key>`，`me.profile` 也生成了 `menu:me.profile`，但 `DEFAULT_NAV` 里没有个人中心菜单、**leader/operator 都不持有该码**（admin 有，且 `is_admin` 短路）。于是十几分钟后端 `has_page()` 里的 `if not page.page_code: return True` 成了**死代码**，前端 `hasPage('me.profile')` 判 false → 跳 `/403`；而"强制改密"守卫 `mustChangePassword && !to.path.startsWith('/profile')` 又把 `/403` 弹回 `/profile` → **403 ↔ /profile 无限往返**，每轮把上一跳完整 URL 塞进 `redirect` query 再 URL 编码一次，字符串**指数膨胀**（实测 `/profile?tab=pwd&redirect=%2F403%3Ffrom%3D...` 逐层套娃），最终 vue-router 的 `encodeQueryValue` 占满主线程 —— **浏览器页面彻底卡死**，表现为"登录后卡在 nav/menu 转圈"。**任何 `must_change_password=true` 的非管理员账号首次登录必现**；管理员不受影响，所以只在普通账号上暴露。
+  - **守卫重定向必须收敛（硬约束）**：强制改密跳转的终止页是 `/profile` **与 `/403`**（`isProfileOrForbidden()`）；`redirect` 必须经 `originalTarget()` 剥出**最原始目标**，**禁止**直接塞 `to.fullPath`（目标自身带 `redirect` 时会套娃）。新增任何"守卫重定向"功能时都要检查是否可能形成 A→B→A 的闭环。
 
 ---
 
@@ -378,10 +381,15 @@ dsj-helper/
    - **绝不写数据源（硬承诺）**：所有发往源库的 SQL 必须过 `app/adapters/base.py:assert_readonly_sql()`（首关键字 SELECT/SHOW/DESC、禁 `;`、禁写/DDL/`INTO OUTFILE|DUMPFILE`/`FOR UPDATE`/`SET SESSION` 等关键字，先剔除字面量与注释），`probe()` 组装出的业务 SQL 在执行前会再校验一遍（只读会话设置语句在 `_execute` 内部、不经该闸门）；`dialect_json.templates` 模板覆盖同样受限（占位符白名单 `{table}{table_full}{schema}{col}{raw_col}{count_expr}`）；数据源配置项 `readonly`（默认 1）决定会话是否强制只读，**但只影响会话、绝不影响闸门**：关闭只读账号也照样过 `assert_readonly_sql()`。**任何新增方言或执行入口都必须调用该闸门**，回归用例 `tests/test_adapter_readonly.py`。
 3. **更新模式 A/B/C**：A 只记最近更新时间；B 记每日增量；C 记每次增量 + 全表量 + 轨迹 + 分区差异。
 4. **预警口径 = 同比**：`ratio = 本期/上期`，`<=deviation_factor_low` 骤降 / `>=deviation_factor_high` 激增，且绝对变化 `>= min_abs_rows`；上期缺失/为 0 回退滚动基线；学习期不告警；同源同类同日只保留一条 open（`dedup_key`）。
-5. **任务分两类**（docs/18 §3）：`task.task_type` = `ops`（运维任务，本期）/ `project`（专项任务）。
-   - `ops` 走 **7 态工单闭环**（见 §5.18），内容 = 结构化字段 + `task_progress` 处理记录，**不使用** Markdown 正文/编辑锁/版本；
-   - `project` 沿用旧 6 态 + Markdown 编辑器 + **一人编辑多人查看**（`task_edit_lock` 心跳 30s、TTL 90s、可请求移交；**每次保存都写 `task_edit_log`**：操作人/时间/±行数/摘要/unified diff，并同步审计摘要）；
-   - 旧状态常量 `open/in_progress/pending` **只存在于 project 任务**（迁移已把历史 ops 任务映射为 `pending_receive`/`processing`），新代码不要用它们判断 ops 任务。
+5. **任务分两类**（docs/18 §3）：`task.task_type` = `ops`（运维任务）/ `project`（专项任务）。
+   **⚠️ v1.17 起两类任务流程完全统一**（迁移 `0014_unify_task_flow`）：
+   - **共用同一张 `task` 表**、**同一套 7 态闭环**（见 §5.18），详情页都用 `TaskOpsDetail`（问题描述 + 实施步骤 + 处理记录）；
+   - `task_type` 只保留**语义归属**含义（算不算专项、走哪个分类模板），**不再影响流程**；
+   - 专项任务额外显示「所属专项」（`project_id`），其余与运维任务一致；
+   - 实施步骤 / AI 评审 / 问题描述编辑**两类任务都支持**（旧 `NOT_OPS_TASK` 闸门已全部移除）；
+   - **`project_id` 与 `task_type` 正交**：两类任务都可挂专项（旧 `PROJECT_TASK_TYPE` 422 已放开）；
+   - 旧状态常量 `open/in_progress/pending/draft` **已废弃**：历史数据由迁移映射为
+     `open/draft → pending_receive`、`in_progress/pending → processing`；建单/流转若传旧值会**自动映射**，不要新增对旧状态的判断。
 6. **分享免登录但受限**：token 只存 sha256；默认 7 天、脱敏、水印、禁下载；可口令、可撤销；`/api/v1/public/shares/*` 不返回任何内部数据源地址。
 7. **AI 必须可降级**：`AI_ENABLED=false` 或接口失败时，用 Jinja2 模板 + 事实字段生成初稿（`degraded=true`），不得阻塞业务。
    - **Provider 字段口径**：`ai.config.provider` 取值 `openai / deepseek / azure / ollama`，只影响 URL 与鉴权头，协议一律 OpenAI 兼容；旧值 `openai_compat` / `custom_http` 由 `provider.normalize_provider()` 自动归一为 `openai`（前端下拉以后端 `provider_options` 为准，不要另写一套码值）。
@@ -405,6 +413,15 @@ dsj-helper/
     - 组长身份用 `leave_service.user_is_leader_of(db, user_id, org_id)`（org.leader_id 判定），**不要用角色码判断**（角色可改、组织归属才是审批链依据）。
     - 非 `pending` 状态再审核 → **409**，不会静默成功。
     - 审批通知链接必须是 `/ops/leaves?leave_id={id}`（列表页 + 自动定位）；**写成 `/ops/leaves/{id}` 会 404**（前端无该详情路由）。
+    - **附件上传必须带 `biz_type`/`biz_id`**（`file.can_read` 的唯一依据）：文件不挂任务时，
+      非上传者一律 403「无权访问该文件」。子任务附件曾漏传 → **被指派人打不开附件**（v1.18 修复，
+      `TaskSubtaskPanel.vue` 两处上传都补了 `{ biz_type: 'task', biz_id: taskId }`）。
+      新增任何附件上传入口都要照此办理。
+    - **存量数据修复脚本**（v1.18）：`python -m app.cli fix-subtask-files [--dry-run] [--file-ids=1,2]`
+      或 `python3 scripts/fix_subtask_file_scope.py`；生产环境用 `deploy/fix-subtask-files.sh [--apply]`。
+      按 `task_subtask.file_ids` 回填 `biz_type='task'` + `biz_id=task_id`，**只改为 NULL 的行**、幂等、
+      `--dry-run` 不写库。回归 `tests/test_fix_subtask_files.py`（16 例）。
+
 18. **运维任务 7 态状态机**（docs/18 §4；权威定义 `task/service.py` 的 `OPS_ACTIONS` / `OPS_TRANSITIONS` / `_ACTION_BY_PAIR`，实现 `task/flow.py`）：
     `pending_receive → received → assigned → processing → resolved → closed`；打回 `resolved → processing`（`rejected_count+1`）；重开 `closed → processing`（保留计数）；撤销 `pending_receive → closed`（**仅创建人**）。
     - **关键约束（差距 G5）**：`pending_receive` / `received` **不允许**直接跳 `resolved`/`closed`（除创建人撤销）。`pending_receive → closed` 的动作只能是 `cancel`，**不是** `confirm`——动作推断只认 `_ACTION_BY_PAIR`，不要按目标状态猜。
@@ -454,7 +471,14 @@ dsj-helper/
     - **列表不显示「关联资源」列**（v1.3），信息在详情页看。
     - **多实施人（v1.4 / 迁移 `0008`）**：`task_subtask.assignee_ids` 是**权威字段**，`assignee_id` 只存第一个（兼容旧口径），**必须双写**（`_set_assignees`）。名字映射要按 `_assignee_ids_of()` 收集全部实施人，只收 `assignee_id` 会显示 `#1`。
     - **主任务实施人自动汇总（v1.4）**：`_sync_main_assignees()` 取所有子任务实施人的第一个写进 `task.assignee_id`；已有人工派发值且仍在名单里则保留。**子任务增/改人/删后都要调用**。
-    - **打回退回接收人（v1.4）**：`flow_reject` 后 `assignee_id` 改回 `received_by`（责任回接收人），通知接收人+原处理人，理由必填。
+    - **打回退回处理人（v2.6，取代 v1.4 的"退回接收人"）**：`flow_reject` 后 `assignee_id = _reject_target_id()`——
+      **优先取最近一条 `ACT_SUBMIT` 处理记录的 `actor_id`（实际提交人）**；无 submit 记录时降级为原 `assignee_id` + `logger.warning`；
+      再兜底为操作人本人。**绝不用 `received_by`**（那是接收人/负责人），`received_by` 全程不被改动。
+      理由：v1.4 曾写成 `assignee_id = int(row.received_by)`，导致「负责人确认时打回 → 任务回到负责人 → 又要重新分派」的绕圈，
+      而"打回"的语义是"我不认可你交上来的结果"，责任应回到**交结果的人**。
+      **已完成子任务同步退回**：`done → doing` 并清 `finished_at`（`todo`/`doing`/`canceled` 不动，
+      `canceled` 不复活；标题/备注/附件/实施人保留）。不同步会出现「主任务被打回 accepted 但步骤全打勾、进度仍 80%」的矛盾。
+      通知发给**打回后的处理人** + 接收人 + 打回前处理人，理由必填。`tests/test_task_reject_target.py`（13 例）守回归。
     - **AI 拆分绝不改问题描述（v1.4）**：`split_into_subtasks` 只读 `content_md`，**不写回**；有回归用例守。**注意区分"真改"和"显示串了"**（v1.6 踩坑）：详情页 `problemText` 一度写成"先取首条 `process` 处理记录、没有再回退 `content_md`"，而 AI 拆分/编辑描述都会写入 process 记录 → 问题描述**显示成那条记录的内容**（DB 没变），用户看到的就是"AI 拆分把描述改了"。**铁律：问题描述只认 `task.content_md`**，只有它为空时才回退处理记录。
     - **列表「最近进展」要批量查询（v1.4）**：`_last_progress_map()` 一次查完（`ORDER BY id DESC` 后按任务分组），禁止逐行查。图片附件**在线查看**、其他格式**下载**，都走鉴权方案。
     - **细粒度权限（v1.5）**：① **点完成（提交）**只允许「首/末子任务实施人 + 负责人 + 被指派人 + 组长/管理员」（`flow._may_submit`）；② **确认/打回只有负责人**（+组长/管理员兜底），**处理人/实施人永远不可**——`_may_confirm` 必须**显式排除 `assignee_id`**，**不能用 `_can_manage` 兜底**（那会因"是任务处理人"命中组长口径，是历史漏洞）；③ 子任务实施人**只能改自己被指派的那条**（`_assignee_ids_of(row)` 判定），但可自由加**备注/附件**。`tests/test_task_taskflow_perms.py`（15 例）守回归。
@@ -521,8 +545,9 @@ dsj-helper/
       期内任务**全部 `closed`**（含创建人撤销）→ 自动 `achieved`；`task_total=0` **不自动达成**（人工 422 `PHASE_NOT_ACHIEVABLE`）；
       `maintenance`（维护期）**不自动达成**。自动达成的触发点：① 任务 `flow_confirm/flow_cancel/flow_reopen` 事务内**同步**调
       `phase_service.on_task_closed`（钩子**内部吞异常且绝不 rollback**，避免反噬任务事务）；② worker `recalc_all_phases` 每日兜底。
-    - **专项任务一律 `task_type=ops`**：`project` 类型任务挂专项 → 422 `PROJECT_TASK_TYPE`；`task.project_id` 只做归属，
-      `task.task_phase_id` 表示归属期（NULL = 未分期池）。
+    - **v1.17：`project_id` 与 `task_type` 正交**，`ops` 与 `project` 两类任务都可挂专项（旧 422 `PROJECT_TASK_TYPE` 已放开）；
+      `task.project_id` 只做归属，`task.task_phase_id` 表示归属期（NULL = 未分期池）。
+      期的计数 `phase_stats` 只读 `task_phase_id + status`，两类任务终态都是 `closed`，口径不受影响。
     - **ARC：`router_doc` 必须在 `registry.ROUTERS` 里排在 `project.router` 之前**，因为 `GET /projects/doc-kinds` 是静态子路径，
       否则会被 `/projects/{project_id}` 当成 id 解析 → 422（与 §1 路由约定同源，`test_project_doc` 有断言）。
     - **worker**：`app/worker/project_jobs.py` 四个每日 job（到期固化+提醒 / 回收站清理 / 版本瘦身到 50 版 / 期进度兜底），
@@ -553,10 +578,22 @@ dsj-helper/
       模板规范：**≤60 行 / ≤3000 字 / 变量 ≤5 个**（类型只有 `text/date/textarea`），**禁止 `{% %}` 控制语句**；
       系统变量 `{{title}} {{today}} {{reporter}} {{due_date}}` 不需要声明，渲染时自动带入。
       `task_type=project` 的任务**不能挂 `project_id` / `task_phase_id`**（422 `PROJECT_TASK_TYPE`，专项里的任务一律 `ops`）。
-    - **变更分类是单向的**（`POST /tasks/{id}/category`，权限 `task.meta_edit`，权限口径同列表内快捷改属性）：
-      同 `task_type` 内换二级分类随便换；**`ops → project` 允许**（有 `project_id` 或有未取消子任务 → 409 `HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_IN_PROJECT`）；
-      **`project → ops` 一律 409 `CATEGORY_TYPE_DOWNGRADE`**，唯一例外是「`project_id IS NULL` 且从未产生 7 态处理记录」的历史 Markdown 任务（可按 `PROJECT_TO_OPS_STATUS` 一次性迁移状态）。
+    - **变更权限口径（v1.18）**：管理员 / 主责人 `owner_id` / 创建人 / **接收人 `received_by`** / **处理人 `assignee_id`** / 协作者
+      都能变更分类（`_assert_can_edit`）——接收人与处理人是 7 态闭环里对这张单负责的人，
+      与"能改问题描述 / 能确认打回"同口径；此前漏了他们，表现为「负责人/接收人改不了分类」。
+    - **变更分类双向都可，且不改状态**（`POST /tasks/{id}/category`，权限 `task.meta_edit`）：
+      同 `task_type` 内换二级分类随便换；**`ops → project` 与 `project → ops` 都允许**（v1.17 流程统一后无方向限制）。
+      ⚠️ **不做状态映射**（`OPS_TO_PROJECT_STATUS` / `PROJECT_TO_OPS_STATUS` 已清空）——旧实现会映射到
+      `open/in_progress` 等**已废弃状态**，转换后任务卡在非法状态、后续流转全 `INVALID_TRANSITION`（真实 bug）。
+      旧限制 `HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_IN_PROJECT` / `CATEGORY_TYPE_DOWNGRADE` **全部取消**；
+      仅保留 `TASK_CLOSED_IMMUTABLE`（已关闭任务不能变更分类）。
       **不重排正文**（评审 Q6：`content_md` / 问题描述一字不动），副作用 = `task_activity(action=change_category)` + 审计 `task.category.change` + 通知相关人；已关闭任务 → 409。
+       **`ops → project` 必须映射状态**（`category_service.OPS_TO_PROJECT_STATUS`）：`pending_receive→draft` / `received→open` / `assigned→open` /
+       `processing→in_progress` / `resolved→resolved` / `closed→closed`（`closed` 在入口就被 `TASK_CLOSED_IMMUTABLE` 拦住）。
+       `task_type` 与 `status` 在**同一次请求**里改成 project 值，否则详情页 `isOpsTask` 不翻转、状态也会落在 project 分支不认识的值上。
+       **详情页入口**：`TaskOpsDetail.vue` 头部「更多」下拉 →「转为专项任务」（两步确认：选目标 `project` 分类 → `DangerConfirm`），
+       显隐 = 详情接口的 `can_change_category.allowed`（后端算）× `task.meta_edit`；转换成功后 `TaskDetailView.vue` 的
+       `onConvertedToProject()` 必须**重跑 Markdown 分支的初始化**（正文基线/活动流/编辑记录/编辑锁），否则会显示成"空正文"像丢了数据。
     - **统计口径统一由后端算**：`GET /task-categories/stats`（`active`/`closed`/`overdue`/平均处理时长，走 `scope_clause` 数据范围，
       **12 条分类含 0 任务的也返回**，停用分类照常统计并带 `enabled=false`）；报告 `stats_json.tasks.by_category`
       （字段 `category_path/category_name/task_type/total/active/closed/overdue/ratio/avg_hours`，**口径与 `_stats_tasks()` 的三点并集一致**，不能只按 `created_at`）；

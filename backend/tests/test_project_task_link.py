@@ -2,7 +2,7 @@
 
 覆盖：
 1. **关联进专项**（`POST /projects/{id}/tasks/link`）：
-   - `task_type=project` 的历史任务 → 422 `PROJECT_TASK_TYPE`（专项任务必须 ops）；
+   - `task_type=project` 的任务**也可以**挂专项（v1.16：project_id 与 task_type 正交）；
    - **不可见**的任务 → 422 `TASK_NOT_VISIBLE`（不暴露存在性，也不允许借专项把别人的任务挂进来）；
    - 不属于自己（无归属编辑权）的任务 → 403；
    - 已属于本专项 → 幂等跳过；已属于**其它**专项 → 422 `TASK_IN_OTHER_PROJECT`（不静默转移）；
@@ -140,15 +140,18 @@ class TestLinkTasks:
         assert res["linked"] == [t.id]
         assert seeded.get(Task, t.id).project_id == pid
 
-    def test_project_type_task_rejected(self, seeded):
-        """专项任务必须 ops：历史 `project` 类型任务不能挂专项 → 422 PROJECT_TASK_TYPE。"""
+    def test_project_type_task_can_be_linked(self, seeded):
+        """v1.16：`project_id` 与 `task_type` 正交，`project` 类型任务**可以**挂专项。
+
+        历史上这里返回 422 PROJECT_TASK_TYPE（docs/20 §3.11 旧不变量），
+        随「专项内建单」口径调整放开——专项里既可能有工单（ops），也可能有长文档协作任务（project）。
+        """
         owner = _current(seeded, _make_user(seeded, "lk_owner2", "operator"))
         pid = _proj(seeded, owner_id=owner.id)
         t = _task(seeded, task_no="LK-2", owner_id=owner.id, task_type=TASK_TYPE_PROJECT, status="pending")
-        err = _err_code(phase_service.link_project_tasks, seeded, pid, [t.id], owner)
-        assert err.code == "PROJECT_TASK_TYPE"
-        assert err.status_code == 422
-        assert seeded.get(Task, t.id).project_id is None  # 不落任何修改
+        res = phase_service.link_project_tasks(seeded, pid, [t.id], owner)
+        assert res["linked"] == [t.id]
+        assert seeded.get(Task, t.id).project_id == pid
 
     def test_invisible_task_cannot_be_linked(self, seeded):
         """别人的任务（我不可见）不能被借专项挂进来——否则等于绕过可见性。"""

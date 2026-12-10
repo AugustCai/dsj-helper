@@ -152,11 +152,17 @@ ERR_INVALID_TRANSITION = "INVALID_TRANSITION"
 
 
 def transitions_for(task_type: str | None) -> dict[str, list[str]]:
-    """按任务类型取状态机：ops → 7 态闭环；其余（project/历史数据）→ 旧 6 态。"""
-    return OPS_TRANSITIONS if (task_type or TASK_TYPE_OPS) == TASK_TYPE_OPS else LEGACY_TRANSITIONS
+    """取状态机。
+
+    ⚠️ v1.17 起**两类任务统一走 7 态闭环**：`task_type` 只影响"归属/分类语义"
+    （是否算专项、正文模板来源），**不再影响流程**。保留 `task_type` 形参是为了
+    兼容既有调用点签名，避免大范围改动；历史 6 态任务已由迁移 `0015` 映射到 7 态。
+    """
+    return OPS_TRANSITIONS
 
 
 def is_ops_task(row: Task) -> bool:
+    """是否运维任务。⚠️ 只用于**语义展示/统计口径**，不要再用它决定"能不能走流程"。"""
     return (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS
 
 STATUS_ACTIVE = [TASK_STATUS_OPEN, TASK_STATUS_IN_PROGRESS, TASK_STATUS_PENDING]
@@ -546,8 +552,11 @@ def _can_change_category(db: Session, row: Task, user: CurrentUser | None) -> di
     |---|---|---|
     | 已关闭 | false | 已关闭的任务不能变更分类 |
     | 无编辑权限 | false | 仅任务成员可变更分类 |
-    | `project` 且挂在专项下 / 已进过 7 态 | false | 专项任务不能改回运维任务 |
     | 其余 | true | "" |
+
+    ⚠️ v1.17：**不再有按任务类型的方向限制**。旧口径禁止「专项 → 运维」（挂在专项下 / 已进过 7 态），
+    两类任务流程统一后这些限制全部取消——必须与 `change_task_category()` 的实际放行规则保持一致，
+    否则会出现"按钮置灰但接口其实允许"（或反之）的表里不一。
 
     权限口径与 `_assert_can_edit` 一致（创建人/接收人/负责人/协作者/管理员），
     这里**不抛错**、只返回判定；真正执行时 `change_task_category()` 会再校验一遍。
@@ -559,30 +568,7 @@ def _can_change_category(db: Session, row: Task, user: CurrentUser | None) -> di
             _assert_can_edit(db, row, user)
         except AppError:
             return {"allowed": False, "reason": "只有任务成员（创建人/接收人/负责人/协作者）可以变更分类"}
-    task_type = getattr(row, "task_type", None) or TASK_TYPE_OPS
-    if task_type == TASK_TYPE_PROJECT:
-        if getattr(row, "project_id", None):
-            return {"allowed": False, "reason": "该任务挂在专项下（专项里的任务必须是运维任务），请先在专项里移出"}
-        try:
-            if _has_flow_progress(db, row.id):
-                return {"allowed": False, "reason": "该任务已产生运维处理记录，不能改回运维任务"}
-        except Exception:  # noqa: BLE001 - 处理记录表缺失时不阻断
-            pass
     return {"allowed": True, "reason": ""}
-
-
-def _has_flow_progress(db: Session, task_id: int) -> bool:
-    """任务是否产生过 7 态处理记录（§4.6.2 例外判定，与 `category_service` 同口径）。"""
-    from app.modules.task.category_service import SEVEN_STATE_ACTIONS
-
-    return (
-        db.execute(
-            select(TaskProgress.id)
-            .where(TaskProgress.task_id == int(task_id), TaskProgress.action.in_(SEVEN_STATE_ACTIONS))
-            .limit(1)
-        ).scalar()
-        is not None
-    )
 
 
 def _task_alerts(db: Session, task_id: int) -> list[dict[str, Any]]:
@@ -960,25 +946,13 @@ def progress_of_task(row: Task, subtask_stats: dict[str, Any] | None = None) -> 
     """任务总体进度的**唯一入口**（docs/21 §3.6.1；导图 / 列表 / 详情三处同源）。
 
     - `ops`：委托 `compute_progress()`（7 态 + 子任务加权，行为完全不变）；
-    - `project`：按 `PROJECT_PROGRESS_BASE` 取固定值，未列出的状态按 0 兜底并 warning。
+    - `project`：v1.17 起同样走 `compute_progress()`（流程已统一）。
 
-    ⚠️ **不要**用 `compute_progress()` 直接算 project 任务：它只认 7 态，
-    `open/in_progress/pending/draft` 会全部落到 else 分支被算成 0；
-    也**不要**再退回 `_progress_of()` 的旧实现（对 project 恒为 0）。
+    ⚠️ v1.17：**两类任务流程已统一**（同为 7 态闭环），因此 project 也走 `compute_progress()`，
+    与 ops 完全同口径（含实施步骤加权）。原先按 `PROJECT_PROGRESS_BASE` 取固定值的分支已删除——
+    那套映射只认旧 6 态，对 7 态会全部落到 0 并把 `pending_receive` 原样当 stage 显示。
     """
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS:
-        return compute_progress(row, subtask_stats)
-    status = (getattr(row, "status", "") or "").strip()
-    percent = PROJECT_PROGRESS_BASE.get(status)
-    if percent is None:
-        logger.warning("未知的专项任务状态 %r（task %s），进度按 0 处理", status, getattr(row, "id", "?"))
-        percent = 0
-    return {
-        "percent": percent,
-        "stage": PROJECT_STAGE_LABELS.get(status, status),
-        "subtask_total": 0,
-        "subtask_done": 0,
-    }
+    return compute_progress(row, subtask_stats)
 
 
 def task_in_period_clause(db: Session, start_utc: Any, end_utc: Any):
@@ -1077,9 +1051,10 @@ def _progress_of(db: Session, row: Task) -> dict[str, Any]:
 
 
 def _subtask_summary(db: Session, row: Task) -> dict[str, Any]:
-    """实施步骤（docs/19）：详情页直接消费，失败不影响详情返回。"""
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        return {"items": [], "stats": {"total": 0, "done": 0, "doing": 0, "todo": 0, "percent": 0}}
+    """实施步骤（docs/19）：详情页直接消费，失败不影响详情返回。
+
+    ⚠️ v1.17：专项任务同样支持实施步骤（流程与运维任务统一），不再按 task_type 返回空。
+    """
     try:
         from app.modules.task import subtasks as subtask_service
 
@@ -1148,8 +1123,7 @@ def update_problem(
     from app.modules.task import flow as flow_service
 
     row = get_task_or_404(db, task_id, user)
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        raise conflict("NOT_OPS_TASK", "专项任务的问题描述请在正文编辑器中修改", {"task_type": row.task_type})
+    # v1.17：专项任务也走「问题描述」编辑（不再用正文编辑器），因此不再按 task_type 拒绝
 
     if not (user.is_admin or (row.received_by and int(row.received_by) == user.id) or (
         row.received_by is None and row.created_by and int(row.created_by) == user.id
@@ -1455,26 +1429,21 @@ def create_task(
     is_ops = task_type == TASK_TYPE_OPS
     # 分类解析（§4.4 必填校验第 2 处）：必须在 task_type 定下来之后做，才能查 CATEGORY_TYPE_MISMATCH
     category_row = category or _resolve_category(db, category_id, task_type, allow_default=allow_default_category)
-    # **project 类型任务不能挂专项**（docs/20 §3.11）：不变量 `project_id IS NOT NULL → task_type == ops`，
-    # 与 docs/22 §4.6 的单向约束是同一个规则的正反两面。
-    # 不做"静默忽略"（用户选了专项、界面成功、库里没写 = 静默不生效，AGENTS.md 明令禁止），
-    # 也不做"照写"（会造出"专项里的 project 任务"，`phase_service.link_project_tasks`、
-    # 期计数与 `link_task` 能力全部踩脏数据，等于把冲突推迟到读取时爆），所以**显式 422**。
-    if not is_ops and project_id:
-        raise validation_error(
-            "专项任务不能归入某个专项（「专项任务」是任务类型，与专项归属是两回事）；"
-            "如需挂到专项，请选择「运维任务」下的分类",
-            {"error": "PROJECT_TASK_TYPE", "task_type": task_type, "project_id": int(project_id)},
-        )
-    if not is_ops and phase_id:
-        raise validation_error(
-            "专项任务不能归入某一期（期属于专项下的运维任务）",
-            {"error": "PROJECT_TASK_TYPE", "task_type": task_type, "phase_id": int(phase_id)},
-        )
+    # **专项归属不再限制任务类型**（v1.16）：`project_id` 表示"这条任务挂在哪个专项下"，
+    # 与 `task_type`（走哪套状态机/正文形态）是正交的两件事，**允许 project 类任务归属专项**。
+    # 历史约束（`project_id IS NOT NULL → task_type == ops`，docs/20 §3.11）已随
+    # 「专项内建单」产品口径调整而取消：专项里既可能有工单（ops），也可能有长文档协作任务（project）。
+    # 期的计数 `phase_stats` 只读 `task_phase_id + status`，两种类型的终态都是 `closed`，口径不受影响。
+    # v1.17：两类任务流程统一，默认状态也用同一套 7 态规则（不再给 project 旧的 `open`）。
+    # `receive_by_self=True` → 直接 `received`；否则 `pending_receive` 等人认领。
+    _LEGACY_STATUS_ALIAS = {"open": TASK_STATUS_PENDING_RECEIVE, "draft": TASK_STATUS_PENDING_RECEIVE,
+                            "in_progress": TASK_STATUS_PROCESSING, "pending": TASK_STATUS_PROCESSING}
+    if status is not None:
+        # 兼容老前端/老调用方仍传旧 6 态：**显式映射**到 7 态，而不是让任务卡在 `open`
+        # （否则建出来的任务不属于任何合法状态，后续所有流转都会 INVALID_TRANSITION）
+        status = _LEGACY_STATUS_ALIAS.get(status, status)
     if status is None:
-        status = TASK_STATUS_PENDING_RECEIVE if (is_ops and not receive_by_self) else (
-            TASK_STATUS_RECEIVED if is_ops else TASK_STATUS_OPEN
-        )
+        status = TASK_STATUS_PENDING_RECEIVE if not receive_by_self else TASK_STATUS_RECEIVED
     if status not in TASK_STATUSES:
         raise validation_error(f"非法状态：{status}")
     # D10：运维任务截止时间必填（默认当日 23:59，由 router 兜底，这里再校验一次）
@@ -1975,14 +1944,27 @@ def _parse_dt(value: str | None) -> datetime | None:
 
 
 def _assert_can_edit(db: Session, row: Task, user: CurrentUser) -> None:
-    """编辑权限：管理员 / 主责人 / 创建人 / 协作者（组长需先成为协作者才能编辑，docs/07 §5.1）。"""
+    """编辑权限：管理员 / 主责人 / **接收人** / 创建人 / 协作者 / 处理人。
+
+    ⚠️ v1.18：**纳入「接收人」与「处理人」**（用户反馈"负责人和接收人要可以修改任务分类"）：
+    7 态闭环里真正对这张单负责的是 `received_by`（接收人/责任人）与被指派的 `assignee_id`（处理人），
+    他们能确认/打回、能改问题描述，却改不了分类——权限口径不一致。补齐后与
+    `update_problem` / 流程动作的判定口径对齐。
+
+    组长需先成为协作者才能编辑（docs/07 §5.1）。
+    """
     if user.is_admin:
         return
     if row.owner_id == user.id or row.created_by == user.id:
         return
+    # 接收人（责任人）与处理人：闭环里对这张单负责的人
+    if getattr(row, "received_by", None) and int(row.received_by) == user.id:
+        return
+    if getattr(row, "assignee_id", None) and int(row.assignee_id) == user.id:
+        return
     if user.id in member_ids_of(db, row.id):
         return
-    raise forbidden("仅任务成员可编辑正文（请先加入协作者）")
+    raise forbidden("仅任务成员（创建人/接收人/处理人/负责人/协作者）可编辑")
 
 
 # ====================================================================== 编辑锁
@@ -2487,84 +2469,35 @@ def change_status(
 ) -> dict[str, Any]:
     """状态流转兼容入口（docs/18 §6.3「保留 PUT /tasks/{id}/status，内部转译为对应动作」）。
 
-    - `task_type=ops`：**必须**给出对应的动作名词（`action`），或按目标状态自动推断；
-      走 `flow.py` 的动作实现（含权限、处理记录、通知），不走这里；
-    - `task_type=project`：沿用旧 6 态逻辑（下文）。
+    v1.17：**两类任务统一**，都按 7 态动作转译（不再有 project 的旧 6 态分支）。
     """
     row = get_task_or_404(db, task_id, user)
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) == TASK_TYPE_OPS:
-        from app.modules.task import flow as flow_service
+    from app.modules.task import flow as flow_service
 
-        act = action or _infer_action_for_status(row.status, status)
-        if act is None:
-            raise conflict(
-                ERR_INVALID_TRANSITION,
-                f"运维任务不支持直接流转到 {status}，请使用流程动作",
-                {"from": row.status, "to": status},
-            )
-        if act == ACT_RECEIVE:
-            return flow_service.flow_receive(db, user, task_id, content=note, request=request)
-        if act == ACT_START:
-            return flow_service.flow_start(db, user, task_id, content=note, request=request)
-        if act == ACT_SUBMIT:
-            return flow_service.flow_submit(db, user, task_id, summary=note, request=request)
-        if act == ACT_CONFIRM:
-            return flow_service.flow_confirm(db, user, task_id, comment=note, request=request)
-        if act == ACT_REJECT:
-            return flow_service.flow_reject(db, user, task_id, reason=note, request=request)
-        if act == ACT_REOPEN:
-            return flow_service.flow_reopen(db, user, task_id, reason=note, request=request)
-        if act == ACT_CANCEL:
-            return flow_service.flow_cancel(db, user, task_id, reason=note, request=request)
-        raise conflict(ERR_INVALID_TRANSITION, f"未知流程动作：{act}", {"action": act})
-    _assert_can_edit(db, row, user)
-    if status not in TASK_STATUSES:
-        raise validation_error(f"非法状态：{status}")
-    if status == row.status:
-        return {"status": row.status, "changed": False}
-    allowed = LEGACY_TRANSITIONS.get(row.status, [])
-    if status not in allowed:
-        raise conflict("INVALID_TRANSITION", f"不允许从 {row.status} 流转到 {status}", {"from": row.status, "to": status, "allowed": allowed})
-
-    if status == TASK_STATUS_RESOLVED:
-        note = (note or "").strip()
-        if not note:
-            raise validation_error("标记为已解决必须填写处理结果（note）")
-        from app.core.timeutil import to_local
-
-        when = to_local(now_utc()).strftime("%Y-%m-%d %H:%M")
-        old_md = row.content_md or ""
-        new_md = cat.append_to_result_section(old_md, note, when=when)
-        if new_md != old_md:
-            row.content_md = new_md
-            _write_edit_log(db, row, user_id=user.id, save_type=SAVE_TYPE_MANUAL, old_md=old_md, new_md=new_md,
-                            ip=_client_ip_ipinfo(request), summary="【状态流转】结果章节追加处理结论")
-
-    old_status = row.status
-    row.status = status
-    row.updated_at = now_utc()
-    if status == TASK_STATUS_RESOLVED:
-        row.resolved_at = now_utc()
-    elif status == TASK_STATUS_CLOSED:
-        row.closed_at = now_utc()
-    elif status in (TASK_STATUS_OPEN, TASK_STATUS_IN_PROGRESS):
-        row.closed_at = None
-        if status == TASK_STATUS_IN_PROGRESS:
-            row.resolved_at = None
-
-    add_activity(db, row.id, user.id, ACT_STATUS, {"from": old_status, "to": status, "note": note})
-    _audit(db, user, "task.status", "task", row.id, after={"from": old_status, "to": status, "note": (note or "")[:200]})
-    db.flush()
-    targets = {row.owner_id, row.created_by, *member_ids_of(db, row.id)} - {user.id}
-    if targets:
-        _notify(db, user_ids=list(targets), title=f"任务状态变更：{row.task_no}", content=f"{user.display_name} 将任务状态由 {old_status} 改为 {status}", biz_id=row.id, link=f"/task/{row.id}")
-    if status == TASK_STATUS_RESOLVED:
-        _auto_resolve_alerts(db, row)
-    return {"status": row.status, "changed": True, "resolved_at": as_iso(row.resolved_at), "closed_at": as_iso(row.closed_at)}
+    act = action or _infer_action_for_status(row.status, status)
+    if act is None:
+        raise conflict(
+            ERR_INVALID_TRANSITION,
+            f"运维任务不支持直接流转到 {status}，请使用流程动作",
+            {"from": row.status, "to": status},
+        )
+    if act == ACT_RECEIVE:
+        return flow_service.flow_receive(db, user, task_id, content=note, request=request)
+    if act == ACT_START:
+        return flow_service.flow_start(db, user, task_id, content=note, request=request)
+    if act == ACT_SUBMIT:
+        return flow_service.flow_submit(db, user, task_id, summary=note, request=request)
+    if act == ACT_CONFIRM:
+        return flow_service.flow_confirm(db, user, task_id, comment=note, request=request)
+    if act == ACT_REJECT:
+        return flow_service.flow_reject(db, user, task_id, reason=note, request=request)
+    if act == ACT_REOPEN:
+        return flow_service.flow_reopen(db, user, task_id, reason=note, request=request)
+    if act == ACT_CANCEL:
+        return flow_service.flow_cancel(db, user, task_id, reason=note, request=request)
+    raise conflict(ERR_INVALID_TRANSITION, f"未知流程动作：{act}", {"action": act})
 
 
-# (起状态, 目标状态) → 动作：显式表，避免多个动作落在同一对状态时推断歧义
-# 例如 pending_receive→closed 只可能是 cancel（不是 confirm），resolved→closed 只可能是 confirm。
 _ACTION_BY_PAIR: dict[tuple[str, str], str] = {
     (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_RECEIVED): ACT_RECEIVE,
     (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_CLOSED): ACT_CANCEL,

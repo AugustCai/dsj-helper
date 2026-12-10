@@ -6,6 +6,7 @@
   seed             仅执行种子数据
   check            自检（数据库/Redis/存储/模型表数量）
   access-sync      菜单/页面/操作/权限码 代码→库 同步（--dry-run / --report）
+  fix-subtask-files 修复历史子任务附件缺少 biz_type/biz_id（--dry-run / --file-ids）
 """
 from __future__ import annotations
 
@@ -167,6 +168,32 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fix_subtask_files(args: argparse.Namespace) -> int:
+    """修复历史子任务附件归属（v1.18）。
+
+    背景：`TaskSubtaskPanel` 历史上传附件时没带 `biz_type`/`biz_id`，
+    文件对「非上传者」一律 403，被指派人打不开自己步骤上的附件。
+    本命令按 `task_subtask.file_ids` 回填归属，幂等、可重复执行。
+    """
+    from app.cli.fix_subtask_files import run
+
+    only = None
+    raw_ids = getattr(args, "file_ids", None)
+    if raw_ids:
+        try:
+            only = {int(x.strip()) for x in str(raw_ids).split(",") if x.strip()}
+        except ValueError:
+            logger.error("--file-ids 必须是逗号分隔的数字")
+            return 2
+    result = run(dry_run=bool(getattr(args, "dry_run", False)), only_file_ids=only)
+    print(
+        f"{'[DRY-RUN] ' if getattr(args, 'dry_run', False) else ''}"
+        f"完成：修复候选 {result['total']} 条"
+        + ("（未写库）" if getattr(args, "dry_run", False) else "")
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     setup_logging()
     parser = argparse.ArgumentParser(prog="python -m app.cli")
@@ -190,6 +217,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="只报告差异，不写库")
     p.add_argument("--report", action="store_true", help="输出各角色现有授权与默认授权的差异")
     p.set_defaults(func=cmd_access_sync)
+
+    p = sub.add_parser(
+        "fix-subtask-files",
+        help="修复历史子任务附件缺少 biz_type/biz_id（被指派人打不开附件，v1.18）",
+    )
+    p.add_argument("--dry-run", action="store_true", help="只打印计划，不写库（正式环境先跑这个）")
+    p.add_argument("--file-ids", default=None, help="只修指定文件 id，逗号分隔")
+    p.set_defaults(func=cmd_fix_subtask_files)
 
     args = parser.parse_args(argv)
     return args.func(args)

@@ -16,6 +16,17 @@
       <span class="spacer" />
       <el-button size="small" :icon="Refresh" :loading="refreshing" @click="reload">刷新</el-button>
       <el-button size="small" :icon="Share" v-has-perm="'task:share'" @click="emit('share')">分享</el-button>
+      <!-- 「更多」下拉（次级操作不占主视觉）：运维任务 → 专项任务转换（docs/22 §4.6） -->
+      <el-dropdown v-if="canConvertToProject" trigger="click" @command="onMoreCommand">
+        <el-button size="small" :icon="MoreFilled" />
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item command="convert-to-project">
+              <el-icon><Switch /></el-icon>转为专项任务
+            </el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
     </div>
 
     <h1 class="title">{{ displayTitle }}</h1>
@@ -95,6 +106,13 @@
             </el-descriptions-item>
             <el-descriptions-item v-if="task.resource_name" label="关联资源">{{ task.resource_name }}</el-descriptions-item>
             <el-descriptions-item v-if="task.alert_no" label="关联预警">{{ task.alert_no }}</el-descriptions-item>
+            <!-- 归属专项（v1.17）：两类任务流程已统一，专项任务在这里显示它属于哪个专项 -->
+            <el-descriptions-item v-if="task.project_id" label="所属专项">
+              <router-link v-if="canSeeProjects" :to="`/project/${task.project_id}`" class="proj-link">
+                {{ projectNameOf }}
+              </router-link>
+              <span v-else>{{ projectNameOf }}</span>
+            </el-descriptions-item>
         </el-descriptions>
       </div>
 
@@ -222,17 +240,93 @@
       :required="dialogMeta.required"
       @done="onDialogDone"
     />
+
+    <!--
+      运维任务 → 专项任务：两步确认（docs/22 §4.6）
+      ① 选目标专项分类（选分类即决定 task_type，没有「任务类型」开关）
+      ② DangerConfirm 二次确认（v1.17：仅改分类，流程/状态/正文/记录均不变，可改回）
+    -->
+    <el-dialog v-model="convertVisible" title="转为专项任务" width="520px" append-to-body :close-on-click-modal="false">
+      <el-alert type="info" :closable="false" show-icon class="mb-12" title="转换只改「任务分类」，流程、状态、正文与处理记录全部保持原样。" />
+      <el-form label-width="88px">
+        <el-form-item label="当前分类">
+          <span class="text-2">{{ task.category_path || task.category_name || '未设置' }}</span>
+        </el-form-item>
+        <el-form-item label="目标分类" required>
+          <el-select
+            v-model="convertCategoryId"
+            filterable
+            placeholder="选择专项任务分类"
+            :loading="categoryLoading"
+            style="width: 100%"
+          >
+            <el-option v-for="c in projectCategories" :key="c.id" :label="c.name" :value="c.id">
+              <div class="cat-opt">
+                <span>{{ c.name }}</span>
+                <span v-if="c.description" class="co-help">{{ c.description }}</span>
+              </div>
+            </el-option>
+          </el-select>
+          <div class="form-hint term-hint">
+            <el-icon><InfoFilled /></el-icon>
+            <span>转换后流程与运维任务一致（同为 7 态闭环），仅分类语义变为「专项任务」；可随时改回</span>
+          </div>
+        </el-form-item>
+        <!--
+          所属专项（用户反馈"转换专项任务没法选专项"）：
+          `project_id` 与 `task_type` 正交，转换后可以把任务**同时**挂进某个专项。
+          可选——不选则只是分类变为专项任务、不归属任何专项。
+        -->
+        <el-form-item label="所属专项">
+          <el-select
+            v-model="convertProjectId"
+            filterable
+            clearable
+            :loading="projLoading"
+            :placeholder="projectOptions.length ? '可选：转换后归属哪个专项' : '暂无可用专项'"
+            :disabled="!projectOptions.length"
+            style="width: 100%"
+          >
+            <el-option v-for="p in projectOptions" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+          <div class="form-hint term-hint">
+            <el-icon><InfoFilled /></el-icon>
+            <span>留空 = 不归属任何专项；选好后该任务会出现在该专项的任务列表里</span>
+          </div>
+        </el-form-item>
+        <el-form-item label="说明">
+          <el-input v-model="convertNote" type="textarea" :rows="2" maxlength="200" show-word-limit placeholder="可选：记录为什么转成专项任务" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="convertVisible = false">取消</el-button>
+        <el-button type="danger" :disabled="!convertCategoryId" @click="askConvertConfirm">下一步</el-button>
+      </template>
+    </el-dialog>
+
+    <DangerConfirm
+      v-model="convertConfirmVisible"
+      title="确认转为专项任务？"
+      :message="convertConfirmText"
+      warning="转换只改分类语义，流程与状态不受影响。"
+      confirm-text="确认转换"
+      :loading="converting"
+      @confirm="doConvert"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { BellFilled, Plus, Refresh, Share } from '@element-plus/icons-vue'
+import { BellFilled, InfoFilled, MoreFilled, Plus, Refresh, Share, Switch } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { post } from '@/api/http'
-import { taskTitleWithProject, type ProjectNameMap } from '@/api/project'
+import { patch, post } from '@/api/http'
+import { listAllProjects, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
+import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
+import { useAuthStore } from '@/stores/auth'
 import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
+import DangerConfirm from '@/components/common/DangerConfirm.vue'
 import TaskFlowChart, { type FlowStep } from '@/components/task/TaskFlowChart.vue'
 import TaskProblemCard from '@/components/task/TaskProblemCard.vue'
 import TaskProgressList from '@/components/task/TaskProgressList.vue'
@@ -248,10 +342,21 @@ const props = withDefaults(
     refreshing?: boolean
     /** 需求 4c：`project_id → 专项名` 映射（任务接口不带专项名，由父页面进页面时拉一次） */
     projectNames?: ProjectNameMap | null
+    /**
+     * 是否持有 `task.meta_edit`（变更分类 / 转为专项任务同一个操作码，由父页面 `auth.has()` 判定）。
+     * 权限码只有一处口径（后端 `permission_def.py`），组件里不重复判断角色。
+     */
+    canMetaEdit?: boolean
   }>(),
-  { meId: undefined, isAdmin: false, refreshing: false, projectNames: null },
+  { meId: undefined, isAdmin: false, refreshing: false, projectNames: null, canMetaEdit: false },
 )
-const emit = defineEmits<{ (e: 'updated', payload?: unknown): void; (e: 'share'): void; (e: 'step-click', step: FlowStep): void }>()
+const emit = defineEmits<{
+  (e: 'updated', payload?: unknown): void
+  (e: 'share'): void
+  (e: 'step-click', step: FlowStep): void
+  /** 已成功转为专项任务：父页面据此重新拉详情（`task_type` 变了要切到 Markdown 分支） */
+  (e: 'converted'): void
+}>()
 
 /**
  * 需求 4c：有归属专项时标题显示为「【专项名】原标题」。
@@ -262,6 +367,26 @@ const emit = defineEmits<{ (e: 'updated', payload?: unknown): void; (e: 'share')
 const displayTitle = computed(() =>
   taskTitleWithProject(props.task?.title, props.task?.project_id, props.projectNames, props.task?.project_name),
 )
+
+/**
+ * 归属专项名（v1.17 基本信息里的「所属专项」）。
+ * 优先用后端直接带的 `project_name`，否则查父页面传入的 `projectNames` 映射，
+ * 都取不到时兜底「专项 #id」——**不要显示空白**，否则用户以为没归属。
+ */
+const projectNameOf = computed(() => {
+  const t = props.task
+  if (!t?.project_id) return ''
+  return (
+    (t.project_name as string) ||
+    props.projectNames?.get(Number(t.project_id)) ||
+    `专项 #${t.project_id}`
+  )
+})
+
+/** 有没有专项菜单权限：有才把专项名做成可点链接，否则纯文本（避免点进去 403） */
+const canSeeProjects = computed(() => auth.hasPage('proj.list'))
+
+const auth = useAuthStore()
 
 const busy = ref('')
 const assignVisible = ref(false)
@@ -376,7 +501,7 @@ const dialogMeta = computed(() => {
   const map: Record<string, { url: string; title: string; placeholder: string; field: 'content' | 'summary' | 'reason'; required: boolean }> = {
     progress: { url: `${prefix}/progress`, title: '添加处理记录', placeholder: '同步进展，不改变任务状态（例如：已联系 DBA）', field: 'content', required: true },
     submit: { url: `${prefix}/submit`, title: '提交完成', placeholder: '说明本次处理做了什么、结果如何（必填）', field: 'summary', required: true },
-    reject: { url: `${prefix}/reject`, title: '打回（退回接收人处理）', placeholder: '填写打回备注：哪里不符合要求、需要怎么改（必填）', field: 'reason', required: true },
+    reject: { url: `${prefix}/reject`, title: '打回（退回处理人处理）', placeholder: '填写打回备注：哪里不符合要求、需要怎么改（必填）', field: 'reason', required: true },
     reopen: { url: `${prefix}/reopen`, title: '重新打开', placeholder: '可选：说明重开原因', field: 'reason', required: false },
     cancel: { url: `${prefix}/cancel`, title: '撤销任务', placeholder: '说明撤销原因（如：误报）', field: 'reason', required: true },
   }
@@ -472,6 +597,129 @@ function onStepClick(step: FlowStep) {
 function reload() {
   emit('updated', { reason: 'manual' })
 }
+
+/* ==================================================================== 运维任务 → 专项任务（docs/22 §4.6）
+ * 后端 `POST /tasks/{id}/category` + `can_change_category` 详情字段已完整实现单向转换与
+ * 7 态 → 6 态状态映射；前端**只渲染入口**，规则判定一律以后端为准：
+ * - 按钮显隐 = `task.can_change_category.allowed`（后端算）× `task.meta_edit`（权限码）；
+ * - 转换失败直接 toast 后端 message（`HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_IN_PROJECT` 等子码）。
+ */
+
+/** 后端算好的「可变更分类」判定（详情接口 `can_change_category`），缺省视为可（老数据兼容） */
+const categoryChangeFlag = computed<{ allowed: boolean; reason: string }>(() => {
+  const flag = task.value?.can_change_category
+  if (!flag || typeof flag !== 'object') return { allowed: true, reason: '' }
+  return { allowed: Boolean(flag.allowed), reason: String(flag.reason || '') }
+})
+
+/** 「转为专项任务」只在**运维任务 + 有权限 + 后端放行 + 未闭环**时出现 */
+const canConvertToProject = computed(() => {
+  if (!task.value?.id) return false
+  if ((task.value?.task_type || 'ops') !== 'ops') return false
+  if (task.value?.status === 'closed') return false
+  if (!props.canMetaEdit) return false
+  return categoryChangeFlag.value.allowed
+})
+
+const convertVisible = ref(false)
+const convertConfirmVisible = ref(false)
+const convertCategoryId = ref<number | null>(null)
+const convertNote = ref('')
+/** 转换后归属的专项（可选，留空 = 不归属）——用户反馈"转换专项任务没法选专项" */
+const convertProjectId = ref<number | null>(null)
+const projectOptions = ref<{ id: number; name: string }[]>([])
+const projLoading = ref(false)
+const converting = ref(false)
+const categoryLoading = ref(false)
+const categories = ref<TaskCategory[]>([])
+
+/** 目标分类只能是**专项任务**的启用分类（选分类即决定 task_type） */
+const projectCategories = computed(() => categories.value.filter((c) => c.task_type === 'project' && c.enabled))
+
+const convertTargetName = computed(() => {
+  const hit = categories.value.find((c) => c.id === convertCategoryId.value)
+  return hit ? hit.name : ''
+})
+
+/** 二次确认文案：说清「变成什么分类 / 状态与记录不变 / 可改回」（v1.17 流程已统一，不再有状态映射） */
+const convertConfirmText = computed(() => {
+  const t = task.value?.task_no || `#${task.value?.id}`
+  return (
+    `任务 ${t} 将转为专项任务分类「${convertTargetName.value || '（未选择）'}」。` +
+    `v1.17 起两类任务流程一致：**任务状态不变、处理记录/协作者/附件全部保留**，` +
+    `问题描述与实施步骤照常可用。该操作可随时改回运维任务。`
+  )
+})
+
+/** 拉专项下拉（转换弹窗用；无 `proj.list` 权限时退化为空列表，不弹错误 toast） */
+async function loadProjectsForConvert() {
+  if (projectOptions.value.length || projLoading.value) return
+  projLoading.value = true
+  try {
+    const list = await listAllProjects()
+    projectOptions.value = (list || []).map((p: any) => ({ id: Number(p.id), name: String(p.name) }))
+  } catch {
+    projectOptions.value = []
+  } finally {
+    projLoading.value = false
+  }
+}
+
+const onMoreCommand = async (command: string) => {
+  if (command !== 'convert-to-project') return
+  if (!categoryChangeFlag.value.allowed) {
+    ElMessage.warning(categoryChangeFlag.value.reason || '当前任务不能变更分类')
+    return
+  }
+  convertCategoryId.value = null
+  convertNote.value = ''
+  convertProjectId.value = null
+  convertVisible.value = true
+  void loadProjectsForConvert()
+  if (categories.value.length) return
+  categoryLoading.value = true
+  try {
+    const list = await listTaskCategories({ include_disabled: false }).catch(() => [] as TaskCategory[])
+    categories.value = Array.isArray(list) ? list : ((list as any)?.items || [])
+  } finally {
+    categoryLoading.value = false
+  }
+}
+
+/** 第一步 → 第二步：进二次确认（DangerConfirm），此时不提交 */
+function askConvertConfirm() {
+  if (!convertCategoryId.value) return
+  convertVisible.value = false
+  convertConfirmVisible.value = true
+}
+
+/** 第二步：真正提交。成功后通知父页面重新拉详情（`task_type` 已变成 project → 切渲染分支） */
+async function doConvert() {
+  const id = convertCategoryId.value
+  if (!id || !task.value?.id) return
+  converting.value = true
+  try {
+    const out = await post<any>(`/tasks/${task.value.id}/category`, {
+      category_id: id,
+      note: convertNote.value || undefined,
+    })
+    // 所属专项与分类正交：选了专项就再写一次 `project_id`（接口只收 category_id）
+    const wantProject = convertProjectId.value || null
+    const curProject = task.value?.project_id ? Number(task.value.project_id) : null
+    if (wantProject !== curProject) {
+      await patch(`/tasks/${task.value.id}`, { project_id: wantProject })
+    }
+    ElMessage.success(`已转为专项任务${out?.category_name ? `「${out.category_name}」` : ''}`)
+    convertConfirmVisible.value = false
+    convertVisible.value = false
+    emit('converted')
+    emit('updated')
+  } catch {
+    /* http.ts 已按后端 message toast（TASK_CLOSED_IMMUTABLE / HAS_SUBTASKS_CANNOT_CONVERT / CATEGORY_TYPE_DOWNGRADE 等） */
+  } finally {
+    converting.value = false
+  }
+}
 </script>
 
 <style scoped>
@@ -479,6 +727,33 @@ function reload() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* 归属专项名：做成可点链接（有专项菜单权限时），点击进专项详情 */
+.proj-link {
+  color: var(--dsj-primary);
+  text-decoration: none;
+  &:hover { text-decoration: underline; }
+}
+
+/* 目标分类下拉选项：纵向两行（名称 + 说明）。
+ * ⚠️ 不要用全局 `.opt-row` / `.opt-help`：说明是长句，横向 flex + `flex-shrink:0` + nowrap
+ * 会把下拉面板撑出弹窗（v1.14 实测「任务分类显示超出弹窗」的根因）。 */
+.cat-opt {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.35;
+  min-width: 0;
+}
+.cat-opt > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cat-opt .co-help {
+  font-size: 11px;
+  color: var(--dsj-text-3);
 }
 
 .head {

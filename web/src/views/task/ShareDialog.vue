@@ -92,6 +92,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { del, get, post } from '@/api/http'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { fmtTime } from '@/utils/format'
+import { copyText } from '@/utils/clipboard'
 
 /**
  * 分享弹窗（docs/07 §6 / docs/10 §8）
@@ -163,16 +164,11 @@ async function create() {
 
 async function copy(url: string, tip = true) {
   if (!url) return
-  try {
-    await navigator.clipboard.writeText(url)
-  } catch {
-    // 非安全上下文兜底
-    const ta = document.createElement('textarea')
-    ta.value = url
-    document.body.appendChild(ta)
-    ta.select()
-    document.execCommand('copy')
-    document.body.removeChild(ta)
+  // 内网 HTTP 非安全上下文兜底统一走 utils/clipboard（不要再自己判 navigator.clipboard）
+  const ok = await copyText(url)
+  if (!ok) {
+    ElMessage.warning('复制失败，请手动选择链接复制')
+    return
   }
   if (tip) ElMessage.success('链接已复制')
 }

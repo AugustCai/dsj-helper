@@ -61,6 +61,7 @@ from app.modules.task.schemas import (
     SubtaskBatchAssignIn,
     SubtaskSplitIn,
     SubtaskUpdateIn,
+    SubtaskReorderIn,
     TaskAiDraftIn,
     TaskCategoryChangeIn,
     TaskCreateIn,
@@ -944,6 +945,25 @@ async def ai_split_subtasks(
     out = await subtask_service.split_into_subtasks(
         db, current, task_id, replace=payload.replace, assignee_id=payload.assignee_id, assignee_ids=payload.assignee_ids
     )
+    db.commit()
+    return out
+
+
+@router.put("/tasks/{task_id}/subtasks/reorder")
+def reorder_subtasks(
+    task_id: int,
+    payload: SubtaskReorderIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**整体重排实施步骤顺序**（拖拽 / 上移下移，需求 v2.6）。
+
+    - body `{"ordered_ids": [...]}` 必须是该任务**现有全部**子任务 id（按新顺序）；少传/多传/重复 → 422；
+    - 按列表位置重写 `sort` = 10/20/30…（留插入空间），只动排序，不改状态/实施人；
+    - 权限与增删改同口径（接收人/组长/管理员）；顺序未变时 `reordered=false` 且不写审计。
+    - ⚠️ **静态路由**：必须排在 `/tasks/{task_id}/subtasks/{subtask_id}` 之前，否则 reorder 会被当成 sid → 422。
+    """
+    out = subtask_service.reorder_subtasks(db, current, task_id, ordered_ids=payload.ordered_ids)
     db.commit()
     return out
 

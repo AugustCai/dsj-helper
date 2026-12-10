@@ -114,7 +114,8 @@ def test_task_type_inferred_from_category_when_omitted(b3):
     )
     assert task["task_type"] == "project"
     assert task["category_type"] == "project"
-    assert task["status"] == "open", "专项任务走旧 6 态"
+    # v1.17 两类任务流程统一：专项任务也走 7 态（建单默认「由我负责」→ received），不再有旧 6 态 open
+    assert task["status"] == "received", "专项任务走统一的 7 态（v1.17）"
 
 
 # ====================================================================== 落库字段
@@ -215,9 +216,10 @@ def test_project_template_goes_to_content_md(b3):
     assert task["progress"] == [], "专项任务没有处理记录"
 
 
-def test_project_without_explicit_status_is_open(b3):
+def test_project_without_explicit_status_is_received(b3):
+    """v1.17：专项任务建单默认走 7 态的第一个有效态（这里「由我负责」→ received）。"""
     task = _create(b3, task_type="project", category_id=category_id_of(b3, "project_other"))
-    assert task["status"] == "open"
+    assert task["status"] == "received"
     assert task["content_md"] == "", "「其他工作」兜底分类不预填正文"
 
 

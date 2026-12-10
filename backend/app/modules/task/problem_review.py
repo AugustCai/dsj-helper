@@ -191,8 +191,12 @@ def _get_task(db: Session, user: CurrentUser, task_id: int) -> Task:
 
 
 def _assert_ops(row: Task) -> None:
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        raise conflict("NOT_OPS_TASK", "专项任务的问题描述请在正文编辑器中修改", {"task_type": row.task_type})
+    """问题描述闸门。
+
+    ⚠️ v1.17：专项任务也使用「问题描述」（不再用正文编辑器），因此同样支持 AI 评审。
+    函数名保留（调用点较多），当前不拦截任何任务类型。
+    """
+    return None
 
 
 def can_edit_problem(db: Session, user: CurrentUser, row: Task) -> bool:
@@ -295,9 +299,6 @@ def review_brief(db: Session, row: Task, user: CurrentUser | None = None) -> dic
         "session": None,
         "max_turns": MAX_TURNS,
     }
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        out["can_review_reason"] = "专项任务不支持"
-        return out
 
     if user is not None and not can_edit_problem(db, user, row):
         out["can_review_reason"] = "仅接收人、组长或管理员可评审"

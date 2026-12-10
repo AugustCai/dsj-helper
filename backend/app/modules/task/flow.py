@@ -86,9 +86,12 @@ def _assert_no_subtasks_for_assign(db: Session, row: Task) -> None:
 
     取的是**未取消**的步骤数（与 `subtask_stats` 的 `total` 同口径）：
     步骤全被取消 = 视同没有步骤，允许整单派发作为兜底。
+
+    ⚠️ v1.17 两类任务流程统一后，**专项任务同样支持实施步骤**，所以这里**不再按 task_type 放行**。
+    早先写着 `if task_type != "ops": return  # 专项任务没有实施步骤`，统一流程后该前提已不成立，
+    专项任务会绕过这道校验、重新出现双重派发（真实漏洞，`test_project_task_also_blocked_by_subtasks` 守）。
+    现在唯一例外只有"确实没有任何步骤"——由下面的 total == 0 分支自然覆盖。
     """
-    if (getattr(row, "task_type", None) or "ops") != "ops":
-        return  # 专项任务没有实施步骤，不受此限
     try:
         from app.modules.task import subtasks as subtask_service
 
@@ -285,6 +288,100 @@ def _notify_creator_activity(db: Session, row: Task, user: CurrentUser, title: s
         _notify(db, user_ids=[int(row.created_by)], title=title, content=content, biz_id=row.id, link=f"/task/{row.id}")
 
 
+def _last_submit_actor_id(db: Session, task_id: int) -> int | None:
+    """取**最近一次提交完成**（`ACT_SUBMIT`）的处理记录作者 id（`task_progress.actor_id`）。
+
+    `task_progress` 记操作人的字段名是 **`actor_id`**（不是 created_by / user_id），
+    写入口是 `_write_progress()`，其 `actor_id=user.id`。
+    排序与 `flow_reject` 里定位 `rejected_from` 的口径保持一致（`created_at desc, id desc`）。
+    """
+    from app.modules.task.models import TaskProgress
+
+    row = (
+        db.execute(
+            select(TaskProgress)
+            .where(TaskProgress.task_id == task_id, TaskProgress.action == ACT_SUBMIT)
+            .order_by(TaskProgress.created_at.desc(), TaskProgress.id.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if row is None or not row.actor_id:
+        return None
+    return int(row.actor_id)
+
+
+def _reject_target_id(db: Session, row: Task, user: CurrentUser) -> int:
+    """**打回给谁**——打回后任务应该挂在哪个「处理人」上（docs/19 v1.6 / 本任务）。
+
+    判定规则（按优先级，**先命中先返回**）：
+
+    1. **最近一次「提交完成」的处理记录作者**（`task_progress` 里最后一条 `ACT_SUBMIT` 的
+       `actor_id`）—— 真正的"实际处理人"。打回是"我不认可你交上来的结果"，责任就该回到
+       **交结果的那个人**身上，让他接着改，而不是回到负责人重新分派一圈。
+    2. 没有提交记录时（理论上不该出现：`resolved` 状态之前必经 `submit`，
+       但历史数据/直改状态可能留下空洞）→ **降级为原处理人 `row.assignee_id`**，
+       记一条 warning，不抛错（打回这个动作本身不应因数据脏而失败）。
+    3. 再兜底 → **操作人自己**（能走到确认/打回说明他是接收人/组长/管理员，责任至少有人扛）。
+
+    ⚠️ **绝不等于 `received_by`**：`received_by` 是"接收人/负责人（确认人）"，
+    `assignee_id` 才是"处理人"。把任务退回负责人会让「负责人确认打回 → 又回到负责人 →
+    负责人再派发」多绕一圈，这正是本任务要修的问题。
+    """
+    actor = _last_submit_actor_id(db, row.id)
+    if actor is not None:
+        return actor
+    if row.assignee_id:
+        logger.warning(
+            "任务 %s 打回时找不到 submit 处理记录，降级为原处理人 assignee_id=%s",
+            getattr(row, "id", "?"),
+            row.assignee_id,
+        )
+        return int(row.assignee_id)
+    logger.warning(
+        "任务 %s 打回时既无 submit 记录也无 assignee_id，降级为当前操作人 %s",
+        getattr(row, "id", "?"),
+        getattr(user, "id", "?"),
+    )
+    return int(user.id)
+
+
+def _reject_reset_subtasks(db: Session, row: Task) -> list[int]:
+    """打回时把**已完成**的实施步骤退回到「进行中」，返回被退回的步骤 id 列表。
+
+    为什么必须联动（否则数据自相矛盾）：
+    - 主任务被打回 → `resolved → processing`，但子任务若全是 `done`，
+      `compute_progress()` 会算出 `40 + 完成率×40 = 80`（"处理中却已 80%"），
+      详情页出现"主任务被打回、子任务全打勾"的矛盾画面；
+    - 被退回的步骤正是"提交人自认为做完了、负责人不认可"的那部分，让它们回到 `doing`
+      才能表达"这些活得返工"。
+
+    口径（**保守，只退不回进**）：
+    - **只退 `done`**，`todo` / `doing` / `canceled` 一律不动（canceled 是"这条不做了"，不能复活）；
+    - **不清 `finished_at` 以外的任何数据**（标题/说明/备注/附件/实施人全部保留）；
+    - 不写 `task_progress`（一条主任务的 reject 记录已足够，逐步骤再写会刷屏）；
+      也不调 `_auto_advance_main()`（主任务已由 reject 推进，不需要再推）。
+    """
+    from app.modules.task.models import SUBTASK_STATUS_DOING, SUBTASK_STATUS_DONE, TaskSubtask
+
+    rows = (
+        db.execute(select(TaskSubtask).where(TaskSubtask.task_id == row.id))
+        .scalars()
+        .all()
+    )
+    reverted: list[int] = []
+    for sub in rows:
+        if sub.status != SUBTASK_STATUS_DONE:
+            continue
+        sub.status = SUBTASK_STATUS_DOING
+        sub.finished_at = None
+        reverted.append(int(sub.id))
+    if reverted:
+        logger.info("任务 %s 打回：%d 个已完成步骤退回进行中 %s", getattr(row, "id", "?"), len(reverted), reverted)
+    return reverted
+
+
 def _apply_status(
     db: Session,
     row: Task,
@@ -318,11 +415,11 @@ def _apply_status(
         row.rejected_count = int(row.rejected_count or 0) + 1
         row.resolved_at = None
         row.submitted_at = None
-        # 打回 → 退给**接收人**处理（docs/19 v1.4 / 需求 3）：
-        # 打回是"接收人不认可结果"，责任回到他手上，由他决定是自己改还是再派给别人。
-        if row.received_by:
-            row.assignee_id = int(row.received_by)
-            row.assigned_at = now
+        # 打回 → 退给**实际处理人**（docs/19 v1.6 / 本任务；旧口径 v1.4 是退回 received_by，已废弃）：
+        # 判定见 `_reject_target_id()`——优先"最近一次 submit 的提交人"，**绝不用 received_by**，
+        # 否则「负责人确认打回 → 又退给负责人 → 负责人重新派发」多绕一圈。
+        row.assignee_id = _reject_target_id(db, row, user)
+        row.assigned_at = now
     elif action in (ACT_REOPEN, ACT_CANCEL):
         row.closed_at = None
         row.resolved_at = None
@@ -602,7 +699,11 @@ def flow_reject(
     file_ids: list[int] | None = None,
     request: Any | None = None,
 ) -> dict[str, Any]:
-    """打回（`resolved → processing`）：**打回理由必填**，`rejected_count + 1`（docs/18 §4.4）。"""
+    """打回（`resolved → processing`）：**打回理由必填**，`rejected_count + 1`（docs/18 §4.4）。
+
+    **打回后任务退回「实际处理人」而不是负责人**（本任务）：具体目标由 `_reject_target_id()`
+    判定（优先最近一次 submit 的提交人），落库在 `_apply_status` 的 `ACT_REJECT` 分支。
+    """
     row = get_task_or_404(db, task_id, user)
     _assert_flow_task(row)
     if row.status != TASK_STATUS_RESOLVED:
@@ -618,8 +719,9 @@ def flow_reject(
         .limit(1)
     ).scalars().first()
     now = now_utc()
-    uids_before = [row.assignee_id]  # 打回前的处理人（要通知他）
+    assignee_before = row.assignee_id  # 打回前的处理人（用于日志与"处理人变了"提示）
     _apply_status(db, row, user, action=ACT_REJECT, to_status=TASK_STATUS_PROCESSING, now=now, request=request)
+    target_id = int(row.assignee_id) if row.assignee_id else None  # 打回后应处理的人
     _write_progress(
         db,
         row,
@@ -631,12 +733,20 @@ def flow_reject(
         file_ids=files,
         rejected_from=last_submit.id if last_submit is not None else None,
     )
-    # 打回通知：接收人（现在是处理人）+ 原处理人，让他们都知道被退了
+    # 子任务联动：已完成步骤退回「进行中」，避免"主任务被打回但子任务全打勾 / 进度显示 80%"的矛盾
+    _reject_reset_subtasks(db, row)
+    # 打回通知：**打回后的处理人**（真正要返工的人）+ 接收人（负责人要知道被打回了）。
+    # 刻意也带上打回前的处理人：当时的 assignee 与 submit 人可能不同，别让他"莫名其妙就没了通知"。
     _notify(
         db,
-        user_ids=sorted({u for u in [row.received_by, row.assignee_id, *uids_before] if u} - {user.id}),
+        user_ids=sorted(
+            {u for u in [target_id, row.received_by, assignee_before] if u} - {user.id}
+        ),
         title=f"任务被打回：{row.task_no}",
-        content=f"{_actor_name(db, user)} 打回了任务「{row.title}」的处理结果，已退回接收人处理：{text[:120]}",
+        content=(
+            f"{_actor_name(db, user)} 打回了任务「{row.title}」的处理结果，"
+            f"已退回处理人 {_user_name_map(db, [target_id]).get(target_id, f'#{target_id}')} 处理：{text[:120]}"
+        ),
         biz_id=row.id,
         link=f"/task/{row.id}",
     )
@@ -706,8 +816,13 @@ def flow_cancel(
 
 # ------------------------------------------------------------------ 辅助
 def _assert_flow_task(row: Task) -> None:
-    if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-        raise conflict("NOT_OPS_TASK", "专项任务不走运维流程，请使用状态流转接口", {"task_type": row.task_type})
+    """流程闸门。
+
+    ⚠️ v1.17：**两类任务统一走 7 态闭环**，不再按 `task_type` 拒绝专项任务。
+    保留下这个函数是因为各 `flow_*` 入口都在调用它（将来若要加"已归档专项不可流转"
+    之类的新闸门，加在这里一处即可），但当前**不拦截任何任务类型**。
+    """
+    return None
 
 
 def flow_snapshot(db: Session, row: Task, user: CurrentUser) -> dict[str, Any]:

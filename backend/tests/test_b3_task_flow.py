@@ -49,7 +49,8 @@ def _add_member(ctx, task_id, user_key, by="alice"):
 def test_create_task_renders_template_and_owner_member(b3):
     out = _create_task(b3, owner_id=b3.users["alice"]["id"])
     assert out["task_no"].startswith("TSK-")
-    assert out["status"] == "open"
+    # v1.17：两类任务流程统一，专项分类建单默认走 7 态（receive_by_self=True → received）
+    assert out["status"] == "received"
     assert out["content_version"] == 0
     # 分类正文模板渲染初稿（docs/22 §3.4「专项治理」四段式）：章节齐全、无未替换变量
     assert "#### 背景" in out["content_md"] and "#### 治理范围" in out["content_md"]
@@ -299,29 +300,34 @@ def test_create_version_snapshot(b3):
 
 # ====================================================================== 4. 状态 / 评论 / 成员
 def test_status_flow_requires_note_on_resolve(b3):
+    """`PUT /tasks/{id}/status` 兼容入口：按目标状态推断动作，走 7 态闭环。
+
+    v1.17：专项任务同样走 7 态，`open/in_progress` 等旧状态已不再出现。
+    流转链路：received →(start)→ processing →(submit)→ resolved →(confirm)→ closed →(reopen)→ processing。
+    """
     task = _create_task(b3)
     tid = task["id"]
     h = b3.headers("alice")
+    assert task["status"] == "received"
 
-    api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "in_progress"}, headers=h))
+    # 开始处理：received → processing（由动作推断）
+    api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "processing"}, headers=h))
+    # 提交完成必须写处理说明
     bad = b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "resolved"}, headers=h)
-    assert bad.status_code == 422, bad.text  # 已解决必须填处理结果
+    assert bad.status_code == 422, bad.text
 
     ok = api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "resolved", "note": "重跑补数完成"}, headers=h))
     assert ok["status"] == "resolved" and ok["resolved_at"]
-    # 处理结论写进「## 处理结果」章节（docs/22 §4.8：append_to_result_section 迁到 categories.py）
-    detail = api_ok(b3.client().get(f"{BASE}/tasks/{tid}", headers=h))
-    assert "重跑补数完成" in detail["content_md"]
 
-    # 非法流转
+    # 确认关闭
     closed = api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "closed"}, headers=h))
     assert closed["status"] == "closed"
-    reopened = api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "in_progress"}, headers=h))
-    assert reopened["status"] == "in_progress"  # closed → in_progress 允许重开
-    api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "resolved", "note": "二次确认"}, headers=h))
-    assert api_ok(b3.client().get(f"{BASE}/tasks/{tid}", headers=h))["status"] == "resolved"
+    # closed → processing 允许重开
+    reopened = api_ok(b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "processing"}, headers=h))
+    assert reopened["status"] == "processing"
+    # 7 态以外的状态一律拒绝
     invalid = b3.client().put(f"{BASE}/tasks/{tid}/status", json={"status": "draft"}, headers=h)
-    assert invalid.status_code == 409 and invalid.json()["code"] == "INVALID_TRANSITION"
+    assert invalid.status_code in (409, 422), invalid.text
 
 
 def test_comments_members_activity(b3):

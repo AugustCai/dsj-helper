@@ -134,7 +134,8 @@ def test_special_alert_creates_project_task(b3):
     task = _from_alert(b3, _alert(category="SPECIAL"))
     assert task["task_type"] == "project"
     assert task["category_id"] == category_id_of(b3, "project_other")
-    assert task["status"] == "open", "专项任务走旧 6 态"
+    # v1.17 两类任务流程统一：专项任务也走 7 态，不再有旧 6 态 open
+    assert task["status"] == "received"
     assert task["template_code"] == "project_other"
 
 
@@ -152,7 +153,7 @@ def test_explicit_project_category_for_ops_alert(b3):
     task = _from_alert(b3, _alert(category="NO_UPDATE"), category_id=explicit)
     assert task["category_id"] == explicit
     assert task["task_type"] == "project", "显式传专项分类时 task_type 必须跟随分类一级"
-    assert task["status"] == "open"
+    assert task["status"] == "received", "v1.17：专项任务走统一 7 态"
 
 
 def test_explicit_ops_category_for_project_alert(b3):

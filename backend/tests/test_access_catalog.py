@@ -838,3 +838,82 @@ class TestTaskCategoryCatalog:
         assert used, "未解析到任何 task.* 的 require_action"
         unknown = {k for k in used if k not in pd.ACTION_BY_KEY}
         assert not unknown, f"路由引用了未定义的 action key：{sorted(unknown)}"
+
+
+# ====================================================================== 9. 无码页面（真实事故回归）
+class TestNoCodePages:
+    """工作台 / 个人中心是**无码页面**（所有登录用户可进）——踩过的坑必须钉死。
+
+    事故（2026-12-10，chenht 账号登录不了）：
+    `PageDef.page_code` 早期无条件返回 `menu:<key>`，因此 `me.profile` 也生成了
+    `menu:me.profile`，但**没有任何内置角色持有它**（`DEFAULT_NAV` 里没有个人中心菜单）。
+    于是非管理员打开 `/profile` → 前端 `hasPage('me.profile')` 判 false → 跳 `/403`；
+    而"强制改密"守卫又把 `/403` 弹回 `/profile` → **无限往返**，每轮都把上一跳的完整
+    URL 塞进 `redirect` query 再 URL 编码一次，字符串指数膨胀，最终 vue-router 的
+    `encodeQueryValue` 占满主线程 —— 登录后页面直接卡死，`GET /nav/menu` 看起来"卡住"。
+    管理员不受影响（`is_admin` 短路），所以只在普通账号上暴露。
+    """
+
+    def test_no_code_pages_have_empty_page_code(self):
+        """`group=""` 的页面（人人可进）页面码必须是空串，不能生成 `menu:<key>`。"""
+        no_code = {p.key for p in pd.PAGES if not p.page_code}
+        assert no_code == {"wb.home", "me.profile"}, (
+            f"无码页面集变了：{sorted(no_code)}；新增/删除人人可进的页面必须同步 "
+            "web/src/stores/auth.ts 的 NO_CODE_PAGES，否则前端守卫会判 403"
+        )
+
+    def test_coded_pages_still_have_page_code(self):
+        """其余页面照常生成页面码（不能因为修 bug 把权限闸门整体放开）。"""
+        for key in ("task.list", "task.detail", "res.list", "proj.detail", "sys.user"):
+            page = pd.PAGE_BY_KEY[key]
+            assert page.page_code == f"menu:{key}", f"{key} 的页面码生成异常：{page.page_code!r}"
+
+    def test_non_admin_has_page_on_no_code_pages(self, seeded):
+        """普通角色（operator）也必须有工作台/个人中心的页面权。"""
+        user = _current(seeded, _make_user(seeded, "op_nocode", "operator"))
+        assert user.has_page("wb.home") is True
+        assert user.has_page("me.profile") is True
+        # 有码页面仍受权限约束（operator 没有系统管理的页面码）
+        assert user.has_page("sys.user") is False
+
+    def test_leader_and_admin_has_page_on_no_code_pages(self, seeded):
+        for role, uname in (("leader", "lead_nocode"), ("admin", "adm_nocode")):
+            user = _current(seeded, _make_user(seeded, uname, role, is_admin=(role == "admin")))
+            assert user.has_page("me.profile") is True, f"{role} 访问个人中心被拒"
+
+    def test_frontend_no_code_pages_match_backend(self):
+        """前端 `NO_CODE_PAGES` 必须与后端 `group=""` 的页面集合**完全一致**。
+
+        两边任何一边漏改，都会重现"强制改密 → 403 → /profile 无限往返"的死循环。
+        """
+        auth_ts = BACKEND.parent / "web" / "src" / "stores" / "auth.ts"
+        assert auth_ts.exists(), "找不到前端 stores/auth.ts"
+        src = auth_ts.read_text(encoding="utf-8")
+        m = re.search(r"NO_CODE_PAGES[^=]*=\s*new Set\(\[(.*?)\]\)", src, re.S)
+        assert m, "stores/auth.ts 里找不到 NO_CODE_PAGES 定义"
+        fe = set(re.findall(r"['\"]([\w.]+)['\"]", m.group(1)))
+        be = {p.key for p in pd.PAGES if not p.page_code}
+        assert fe == be, f"前后端无码页面不一致：前端={sorted(fe)} 后端={sorted(be)}"
+
+    def test_frontend_guard_terminates_on_profile_and_403(self):
+        """前端守卫必须把 `/profile` 与 `/403` 当作强制改密的**终止页**。
+
+        只判 `/profile` 不够：`/profile` 自己若被判无权限就会跳 `/403`，
+        而 `/403` 再被强制改密逻辑弹回 `/profile` —— 这就是死循环的闭环。
+        """
+        router_ts = BACKEND.parent / "web" / "src" / "router" / "index.ts"
+        src = router_ts.read_text(encoding="utf-8")
+        assert "isProfileOrForbidden" in src, "守卫缺少 /profile 与 /403 的终止判断"
+        assert "/403" in src and "/profile" in src
+        # redirect 不能直接塞 to.fullPath（会套娃），必须经过 originalTarget
+        assert "originalTarget(" in src, "守卫的 redirect 未做去套娃处理"
+
+    def test_frontend_has_page_short_circuits_no_code_pages(self):
+        """前端 `hasPage()` 必须对无码页面直接放行，不能只查 `menu:<page_key>`。"""
+        auth_ts = BACKEND.parent / "web" / "src" / "stores" / "auth.ts"
+        src = auth_ts.read_text(encoding="utf-8")
+        page_fn = re.search(r"hasPage\(pageKey[^)]*\)\s*\{(.*?)\n    \},", src, re.S)
+        assert page_fn, "找不到 hasPage 实现"
+        body = page_fn.group(1)
+        assert "NO_CODE_PAGES" in body, "hasPage 未对无码页面放行（会重现 403 死循环）"
+        assert "return true" in body

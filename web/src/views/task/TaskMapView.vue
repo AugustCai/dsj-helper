@@ -111,6 +111,7 @@ import TaskMindMap from '@/components/task/TaskMindMap.vue'
 import { getTaskMap, type MapLeaf, type MapNode, type TaskMapData } from '@/api/taskMap'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_STATUS, statusHex } from '@/utils/constants'
+import { copyText } from '@/utils/clipboard'
 import { downloadDataUrl, downloadText } from '@/utils/common'
 
 const route = useRoute()
@@ -263,17 +264,12 @@ async function copyOutline() {
     ElMessage.info('当前范围没有任务')
     return
   }
-  try {
-    // 内网 HTTP 非安全上下文下 clipboard 可能不可用
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-      ElMessage.success('大纲已复制到剪贴板')
-      return
-    }
-  } catch {
-    /* 落到降级 */
+  // 内网 HTTP 非安全上下文下 navigator.clipboard 不可用，统一走 utils/clipboard 的 textarea 兜底
+  if (await copyText(text)) {
+    ElMessage.success('大纲已复制到剪贴板')
+    return
   }
-  // 降级：弹只读 textarea 让用户手动复制
+  // 兜底也失败：弹只读 textarea 让用户手动复制
   ElMessageBox.alert(
     `<textarea readonly style="width:100%;height:240px;font-family:monospace;font-size:12px">${escapeAttr(text)}</textarea>`,
     '复制大纲（Ctrl+C 后关闭）',

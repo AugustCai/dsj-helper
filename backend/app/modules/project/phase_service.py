@@ -868,10 +868,11 @@ def link_project_tasks(db: Session, project_id: int, task_ids: list[int], user: 
 
     规则（docs/20 §3.11 / §7.1）：
     - 只能关联"我可见且我有权编辑归属"的任务（创建人/接收人/负责人，或组长/管理员）；
-    - `task_type=project` 的任务**不能**挂专项 → 422 `PROJECT_TASK_TYPE`（专项任务必须 `ops`）；
+    - **任务类型不限**（v1.16）：`project_id` 只是"归属哪个专项"，
+      与 `task_type`（走哪套状态机/正文形态）正交，ops 与 project 类任务都可挂专项；
     - 已属于本专项的幂等跳过；属于**其它**专项 → 422 `TASK_IN_OTHER_PROJECT`（转移归属要显式做，防误操作）。
     """
-    from app.modules.task.models import TASK_TYPE_OPS, Task
+    from app.modules.task.models import Task
     from app.modules.task.service import can_view
 
     project = _project_or_404(db, project_id, user)
@@ -884,7 +885,6 @@ def link_project_tasks(db: Session, project_id: int, task_ids: list[int], user: 
         raise validation_error("单次最多关联 200 条任务")
     linked: list[int] = []
     skipped: list[int] = []
-    type_error: list[int] = []
     other_project: list[int] = []
     invisible: list[int] = []
     denied: list[int] = []
@@ -896,9 +896,6 @@ def link_project_tasks(db: Session, project_id: int, task_ids: list[int], user: 
         if not _may_edit_task_ownership(db, row, user):
             denied.append(tid)
             continue
-        if (getattr(row, "task_type", None) or TASK_TYPE_OPS) != TASK_TYPE_OPS:
-            type_error.append(tid)
-            continue
         if row.project_id == project.id:
             skipped.append(tid)
             continue
@@ -907,9 +904,7 @@ def link_project_tasks(db: Session, project_id: int, task_ids: list[int], user: 
             continue
         row.project_id = project.id
         linked.append(tid)
-    # 错误码优先级：类型错 > 其它专项 > 不可见 > 无归属权（都汇总在 detail 里，前端逐条展示）
-    if type_error:
-        raise _err("PROJECT_TASK_TYPE", "专项任务必须使用运维任务类型（ops）", 422, {"task_ids": type_error})
+    # 错误码优先级：其它专项 > 不可见 > 无归属权（都汇总在 detail 里，前端逐条展示）
     if other_project:
         raise _err("TASK_IN_OTHER_PROJECT", "这些任务已属于其它专项", 422, {"task_ids": other_project})
     if invisible:

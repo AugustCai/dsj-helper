@@ -104,11 +104,21 @@ export interface TaskCategoryAiDraft {
 
 /* ====================================================================== 查询（登录即可） */
 
+/**
+ * 任务分类列表。
+ *
+ * ⚠️ 后端 `GET /task-categories` 返回的是**分页外壳** `{items, total}`，
+ * 不是裸数组。这里统一解包成数组，保证调用方拿到的永远是 `TaskCategory[]`
+ * （历史上声明成 `Promise<TaskCategory[]>` 却直接返回分页对象，
+ * 导致专项建单弹窗 `categories.value.filter is not a function` 整页白屏）。
+ */
 export function listTaskCategories(query: TaskCategoryListQuery = {}): Promise<TaskCategory[]> {
   const params: Record<string, unknown> = {}
   if (query.task_type) params.task_type = query.task_type
   if (query.include_disabled) params.include_disabled = 1
-  return get<TaskCategory[]>('/task-categories', params)
+  return get<TaskCategory[] | { items?: TaskCategory[] }>('/task-categories', params).then((res) =>
+    Array.isArray(res) ? res : (res?.items ?? []),
+  )
 }
 
 export function getTaskCategory(id: number): Promise<TaskCategory> {

@@ -99,30 +99,13 @@ export function cronText(expr?: string | null) {
   return map[expr.trim()] || expr
 }
 
-/** 复制到剪贴板（离线环境兜底 execCommand） */
-export async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    /* fallthrough */
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    ta.remove()
-    return ok
-  } catch {
-    return false
-  }
-}
+/**
+ * 复制到剪贴板 —— **兼容实现已移到 `utils/clipboard.ts`**（内网 HTTP 非安全上下文兜底）。
+ *
+ * 这里保留同名导出只为兼容既有 `import { copyText } from '@/utils/format'` 的调用点；
+ * **新代码请直接从 `@/utils/clipboard` 引入**，不要再用这个中转。
+ */
+export { copyText } from '@/utils/clipboard'
 
 /** 行数差异百分比：delta / base */
 export function deltaPct(delta?: number | null, base?: number | null) {

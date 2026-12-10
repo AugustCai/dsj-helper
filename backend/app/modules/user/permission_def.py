@@ -56,7 +56,17 @@ class PageDef:
 
     @property
     def page_code(self) -> str:
-        return menu_code(self.key)
+        """页面码；**空字符串表示"无码页面"（所有登录用户可见）**。
+
+        `group=""` 是本文件里"不属于任何模块分组"的写法，专用于工作台 / 个人中心这类
+        人人可进的页面（见 PAGES 顶部的注释）。早期这里无条件 `menu_code(self.key)`，
+        导致 `menu:me.profile` 这类码根本没有角色持有 —— 后端 `CurrentUser.has_page()`
+        的 `if not page.page_code: return True` 分支永远走不到（死代码），
+        前端守卫据此判 false 跳 403，再叠加"强制改密"重定向形成 **403 ↔ /profile 无限往返**
+        （URL 里 query 被反复 URL 编码，指数膨胀直到浏览器主线程卡死，真实事故）。
+        诊断隐患：别再让 page_code 无条件非空，否则 `has_page` 的"无码页面"语义彻底失效。
+        """
+        return menu_code(self.key) if self.group else ""
 
 
 PAGES: list[PageDef] = [

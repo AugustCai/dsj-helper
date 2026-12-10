@@ -9,7 +9,7 @@
     ref="imgRef"
     :src="objectUrl || undefined"
     :preview-src-list="previewUrls.length ? previewUrls : undefined"
-    :initial-index="previewStartIdx"
+    :initial-index="selfIndex"
     :preview-teleported="true"
     @show="onShow"
     @hide="onHide"
@@ -49,18 +49,52 @@ const props = withDefaults(
 )
 
 const imgRef = ref<any>(null)
-const previewStartIdx = ref(0)
 
-/** 父组件请求打开预览 */
+/**
+ * **直接点缩略图**打开预览时用的起始下标：就是「自己」在已加载列表里的位置。
+ *
+ * `el-image` 点图时会用 `initial-index` + 它自己按 `preview-src-list` 算出的下标；
+ * 我们的列表只含**已加载**的图（见 `previewUrls`），所以这里必须给"自己"的位置，
+ * 不能沿用父组件的 `previewStart`（那是「查看大图」按钮用的受控预览下标）。
+ */
+const selfIndex = computed(() => {
+  const idx = previewUrls.value.indexOf(objectUrl.value)
+  return idx >= 0 ? idx : 0
+})
+
+/**
+ * 父组件请求打开预览（受控预览：点「查看大图」按钮时置 `previewVisible=true`）。
+ *
+ * 预览列表里**只放已加载完成的图**，所以打开前要先把目标图拿到 blob，
+ * 否则 `showPreview()` 那一刻列表里可能还没有目标图，会打开成"第一张"或空白。
+ */
 watch(
   () => props.previewVisible,
-  (v) => {
-    if (v) {
-      previewStartIdx.value = props.previewStart ?? 0
-      nextTick(() => imgRef.value?.showPreview?.())
-    }
+  async (v) => {
+    if (!v) return
+    await warmPreview()
+    await nextTick()
+    imgRef.value?.showPreview?.(resolveStartIndex(props.previewStart ?? 0))
   },
 )
+
+/** 把预览需要的图都加载好（目标图优先，其余并行预热） */
+async function warmPreview() {
+  const ids = props.previewIds && props.previewIds.length ? props.previewIds : [props.fileId]
+  const targetId = ids[props.previewStart ?? 0] ?? props.fileId
+  const first = ensureLoaded(targetId)
+  for (const id of ids) if (id !== targetId) void ensureLoaded(id)
+  await first
+}
+
+/** 把「previewIds 下标」映射到「previewUrls 下标」；目标图没加载出来时退回第一张 */
+function resolveStartIndex(want: number) {
+  const ids = props.previewIds && props.previewIds.length ? props.previewIds : [props.fileId]
+  const targetId = ids[want] ?? props.fileId
+  const idx = previewIdsLoaded.value.indexOf(targetId)
+  return idx >= 0 ? idx : 0
+}
+
 function onShow() {
   emit('update:previewVisible', true)
 }
@@ -74,44 +108,61 @@ const objectUrl = ref<string>('')
 const urlCache = ref<Record<number, string>>({})
 let revoked: string[] = []
 
-const previewIndex = computed(() => {
-  const idx = (props.previewIds || []).indexOf(props.fileId)
-  return idx >= 0 ? idx : 0
+/**
+ * 预览列表：**只放已真正拿到 blob 的 id**。
+ *
+ * 不能用「未加载的先用自身 URL」兜底：那样 `preview-src-list` 里会出现一串**同一个 URL**，
+ * 用户点开大图后按左右箭头只会在同一张图上原地打转（任务详情处理记录多张截图时必现）。
+ * 暂时没加载完的图在 pop 出来之前预热，等 URL 到齐列表自然补齐。
+ *
+ * ⚠️ 列表可能比 `previewIds` **短**（有图还在加载/加载失败），所以 `initial-index` 必须按
+ * 列表里**实际存在的**那个位置算，不能直接用父组件按 `previewIds` 算出的下标，否则会指错图。
+ */
+const previewIdsLoaded = computed(() => {
+  const ids = props.previewIds && props.previewIds.length ? props.previewIds : [props.fileId]
+  return ids.filter((id) => !!urlCache.value[id])
 })
 
-/** 预览列表：已加载过的用缓存 URL，未加载的先用自身 */
 const previewUrls = computed(() => {
   if (!props.preview) return []
-  const ids = props.previewIds && props.previewIds.length ? props.previewIds : [props.fileId]
-  return ids.map((id) => urlCache.value[id] || objectUrl.value).filter(Boolean)
+  return previewIdsLoaded.value.map((id) => urlCache.value[id])
 })
 
 async function load(url: string) {
-  const resp = await http.get(url, { responseType: 'blob' } as never)
+  // silent=true：图片加载失败由本组件的 error 插槽（占位图）兜底，
+  // 不能让全局拦截器弹「加载失败」红条 —— 一个记录里坏一张图就刷满 toast。
+  const resp = await http.get(url, { responseType: 'blob' } as never, true)
   return URL.createObjectURL(resp.data as Blob)
+}
+
+const loadingIds = new Set<number>()
+
+/** 加载某张图并写入缓存（并发去重，已加载过的直接返回） */
+async function ensureLoaded(id: number): Promise<string> {
+  const cached = urlCache.value[id]
+  if (cached) return cached
+  if (loadingIds.has(id)) return ''
+  loadingIds.add(id)
+  try {
+    const u = await load(`/files/${id}`)
+    revoked.push(u)
+    urlCache.value = { ...urlCache.value, [id]: u }
+    return u
+  } catch {
+    return ''
+  } finally {
+    loadingIds.delete(id)
+  }
 }
 
 async function loadSelf() {
   if (!props.fileId) return
-  if (urlCache.value[props.fileId]) {
-    objectUrl.value = urlCache.value[props.fileId]
-    return
-  }
-  try {
-    const u = await load(`/files/${props.fileId}`)
-    revoked.push(u)
-    urlCache.value = { ...urlCache.value, [props.fileId]: u }
-    objectUrl.value = u
-    // 预热预览列表里的其它图片（点开大图时不用再等）
-    for (const id of props.previewIds || []) {
-      if (urlCache.value[id]) continue
-      load(`/files/${id}`).then((x) => {
-        revoked.push(x)
-        urlCache.value = { ...urlCache.value, [id]: x }
-      })
-    }
-  } catch {
-    // 加载失败由 error 插槽兜底
+  const u = await ensureLoaded(props.fileId)
+  if (u) objectUrl.value = u
+  else objectUrl.value = '' // 失败时走 error 插槽，不要留着上一张的 URL
+  // 预热预览列表里的其它图片（点开大图时不用再等，也保证预览列表能左右切换）
+  for (const id of props.previewIds || []) {
+    if (id !== props.fileId) void ensureLoaded(id)
   }
 }
 

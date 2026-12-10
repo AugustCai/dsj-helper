@@ -7,15 +7,16 @@
     这里按 **运维任务（ops，7 态闭环）** 的口径做一个独立弹窗，行为与任务列表建单保持一致：
 
     - 字段顺序仍按"填资料逻辑"：什么事 → 多急 → 谁报的/什么时候要 → 具体问题 → 我怎么跟进（docs/18 §13.4）
-    - 专项任务一律 `task_type=ops`（docs/20 §3.11：`project` 类型不能挂专项，后端会 422 `PROJECT_TASK_TYPE`）
+    - v1.16：与任务列表建单口径统一——分类**只列「专项任务」**一级，固定提交 `task_type=project`，
+      `project_id` 由本弹窗固定带入（后端已放开「project 类型挂专项」）
     - 建单时带 `project_id`，后端即把任务归属到专项；**创建人天然可见**（任务可见性走参与口径）
     - 成功后 emit `created`，由父组件刷新列表（**不自动跳任务详情**，避免用户刚建完就被带走）
   -->
   <el-dialog
     :model-value="modelValue"
     title="新建专项任务"
-    width="640px"
-    top="6vh"
+    width="680px"
+    top="5vh"
     destroy-on-close
     @update:model-value="(v: boolean) => emit('update:modelValue', v)"
     @closed="reset"
@@ -24,6 +25,28 @@
       <el-alert type="info" :closable="false" show-icon class="tip">
         任务会归属到当前专项。任务只对<b>参与人</b>（创建人 / 接收人 / 处理人 / 协作者）可见。
       </el-alert>
+
+      <!-- ⓪ 任务分类（必填）：专项内建单**只列「专项任务」类分类**。
+           口径（v1.16）：专项里的任务统一用 `project` 类分类，`project_id` 由本弹窗固定带入，
+           两者正交（后端已放开 project 类型挂专项）。 -->
+      <el-form-item label="任务分类" prop="category_id">
+        <el-select v-model="form.category_id" filterable placeholder="请选择专项任务分类" style="width: 100%" :loading="catLoading" popper-class="cat-opt-dropdown">
+          <el-option v-for="c in projectCategories" :key="c.id" :label="c.name" :value="c.id">
+            <div class="cat-opt">
+              <span>{{ c.name }}</span>
+              <span v-if="c.description" class="co-help">{{ c.description }}</span>
+            </div>
+          </el-option>
+        </el-select>
+        <div class="form-hint term-hint">本弹窗只列「专项任务」分类；任务自动归属当前专项，并决定正文模板骨架</div>
+      </el-form-item>
+
+      <!-- 所属专项：**固定为当前专项，只读**（用户要求"所属专项也固定填上"）。
+           用 el-input disabled 而不是下拉，避免用户误改成别的专项。 -->
+      <el-form-item label="所属专项">
+        <el-input :model-value="projectName || `专项 #${projectId}`" disabled />
+        <div class="form-hint term-hint">由「专项管理」带入，不可修改；创建后该任务出现在本专项的任务列表</div>
+      </el-form-item>
 
       <!-- ① 什么事、多急 -->
       <el-form-item label="标题" prop="title">
@@ -145,6 +168,7 @@ import { ElMessage, type UploadFile } from 'element-plus'
 import { computed, reactive, ref, watch } from 'vue'
 
 import { downloadFile, post, upload } from '@/api/http'
+import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AuthImage from '@/components/common/AuthImage.vue'
 import { SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
@@ -152,6 +176,8 @@ import { SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
 const props = defineProps<{
   modelValue: boolean
   projectId: number
+  /** 所属专项名称：弹窗里「所属专项」只读展示用（不传则回落到 `专项 #id`） */
+  projectName?: string
   /** 可选的期（里程碑）id：建完直接归到该期 */
   phaseId?: number | null
 }>()
@@ -163,10 +189,44 @@ const emit = defineEmits<{
 const formRef = ref()
 const creating = ref(false)
 
+/* ---------------- 任务分类（必填，docs/22） ---------------- */
+const catLoading = ref(false)
+const categories = ref<TaskCategory[]>([])
+
+/** 只取「专项任务」一级下的分类，停用的不出现（不能新建到停用分类）。
+ *  v1.16：专项内建单固定使用 project 类分类（用户要求"任务分类只能选专项任务的分类"）。 */
+const projectCategories = computed(() =>
+  categories.value.filter((c) => c.task_type === 'project' && c.enabled !== false),
+)
+
+async function loadCategories() {
+  catLoading.value = true
+  try {
+    // listTaskCategories 已解包分页外壳；这里再兜一层，避免接口返回结构变化时
+    // `categories.value.filter` 抛 TypeError 把整个弹窗（乃至整页）打崩
+    const list = await listTaskCategories()
+    categories.value = Array.isArray(list) ? list : []
+  } catch {
+    categories.value = []
+  } finally {
+    catLoading.value = false
+  }
+}
+
+// 弹窗每次打开都刷新一次分类（管理员可能刚加过分类）
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open && !categories.value.length) void loadCategories()
+  },
+  { immediate: true },
+)
+
 const users = ref<UserOption[]>([])
 const userLoading = ref(false)
 
 const form = reactive({
+  category_id: undefined as number | undefined,
   title: '',
   priority: 'P2',
   reporter_name: '',
@@ -177,6 +237,7 @@ const form = reactive({
 })
 
 const rules = computed(() => ({
+  category_id: [{ required: true, message: '请选择任务分类', trigger: 'change' }],
   title: [{ required: true, message: '请输入标题', trigger: 'blur' }],
   priority: [{ required: true, message: '请选择优先级', trigger: 'change' }],
   reporter_name: [{ required: true, message: '请填写提出人', trigger: 'blur' }],
@@ -319,6 +380,7 @@ async function onDropFiles(evt: DragEvent) {
 function reset() {
   formRef.value?.clearValidate?.()
   Object.assign(form, {
+    category_id: undefined,
     title: '',
     priority: 'P2',
     reporter_name: '',
@@ -339,15 +401,18 @@ async function submit() {
   try {
     const payload: Record<string, unknown> = {
       title: form.title.trim(),
-      // 专项任务一律 ops（`project` 类型不能挂专项，后端 422 PROJECT_TASK_TYPE）
-      task_type: 'ops',
+      // v1.16：专项内建单用「专项任务」类分类 → task_type=project。
+      // 后端已允许 project 类型挂专项（两者正交），不再 422 PROJECT_TASK_TYPE。
+      task_type: 'project',
       priority: form.priority,
-      // 任务分类（必填）：后端缺分类 → 422 CATEGORY_REQUIRED
+      // 任务分类（必填）：后端缺分类 → 422 CATEGORY_REQUIRED（v1.13 修复：之前这里漏了）
+      category_id: form.category_id,
       reporter_name: form.reporter_name.trim(),
       description: form.description.trim() || undefined,
       receive_by_self: form.receive_by_self,
       assignee_id: form.receive_by_self ? form.assignee_id || undefined : undefined,
       due_at: dueAtToIso(form.due_at),
+      // 所属专项固定带入（用户要求"所属专项也固定填上"），界面只读不可改
       project_id: props.projectId,
       phase_id: props.phaseId || undefined,
       // 需求 5：问题描述附件（后端 `TaskCreateIn.file_ids` 已支持，≤10）
@@ -446,5 +511,38 @@ async function submit() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 分类选项：纵向两行（名称 + 说明），避免横向排版把下拉撑宽。
+ * ⚠️ 说明文字不要用全局 `.opt-help`：它是 `flex-shrink:0` + nowrap，
+ * 长句无法收缩会把下拉面板撑出弹窗。这里用自己的 `.co-help`，宽度受下拉面板约束。
+ * ⚠️ 必须同时把选项行高放开（`.el-select-dropdown__item` 默认固定 34px），
+ * 否则两行文字会挤在一起重叠。 */
+.cat-opt {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  line-height: 1.35;
+  min-width: 0;
+  padding: 4px 0;
+}
+.cat-opt > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cat-opt .co-help {
+  font-size: 11px;
+  color: var(--dsj-text-3);
+}
+
+/* 分类下拉的选项：高度改为自适应，容纳「名称 + 说明」两行 */
+:global(.cat-opt-dropdown .el-select-dropdown__item) {
+  height: auto;
+  min-height: 34px;
+  line-height: 1.35;
+  padding-top: 4px;
+  padding-bottom: 4px;
 }
 </style>

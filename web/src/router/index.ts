@@ -89,6 +89,40 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
+/**
+ * 强制改密逻辑的"终止页"：个人中心（改密页）与 403（无权限页）。
+ *
+ * 这两个页面**不能再被强制改密逻辑弹走**，否则会形成
+ * `/profile → 403 → /profile → 403 ...` 的无限往返：每轮都把上一跳的完整 URL
+ * 塞进 `redirect` query 再 URL 编码一次，字符串长度指数膨胀，
+ * 几十轮后 vue-router 的 `encodeQueryValue` 会占满主线程 —— 页面彻底卡死，
+ * 表现为"登录后白屏/卡住，nav/menu 一直在转圈"（真实事故：非管理员首次登录必现）。
+ */
+function isProfileOrForbidden(path: string): boolean {
+  return path.startsWith('/profile') || path.startsWith('/403') || path.startsWith('/forbidden')
+}
+
+/**
+ * 从 `fullPath` 里取出**最原始的目标**，避免重定向套娃。
+ *
+ * 若 `fullPath` 本身是 `/profile?...redirect=X` 或 `/403?...from=X`，
+ * 就直接解析出里面那层 X，而不是把整个带 query 的路径再包一层。
+ */
+function originalTarget(fullPath: string): string {
+  const inner = /[?&](?:redirect|from)=([^&]*)/.exec(fullPath)
+  if (!inner) return fullPath
+  try {
+    const decoded = decodeURIComponent(inner[1])
+    // 只接受站内绝对路径，防止把外部地址塞进 redirect
+    if (decoded.startsWith('/') && !decoded.startsWith('//')) {
+      return originalTarget(decoded)
+    }
+  } catch {
+    /* 解码失败：退回原值 */
+  }
+  return '/workbench'
+}
+
 router.beforeEach(async (to) => {
   const auth = useAuthStore()
   if (to.meta.public) return true
@@ -101,8 +135,13 @@ router.beforeEach(async (to) => {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
   // 首次登录 / 管理员重置密码后：强制先去个人中心改密，并记住原目标，改完跳回
-  if (auth.mustChangePassword && !to.path.startsWith('/profile')) {
-    return { path: '/profile', query: { tab: 'pwd', redirect: to.fullPath } }
+  // ⚠️ 三个例外（缺一个就会形成 403 ↔ /profile 的无限往返，把 URL query 指数级撑大直到主线程卡死）：
+  //   1) 已经在 `/profile` / `/403` 上 —— 这两个页面本身就是"目的地"，不能再被弹走；
+  //   2) `/403` 无权限页必须能正常显示，否则用户永远看不到"联系管理员"的提示；
+  //   3) 每次重定向都把 `to.fullPath` 塞进 redirect，若目标本身已带 redirect 会**套娃**，
+  //      所以 redirect 只取"最原始的目标"，不能再把带 redirect 的 fullPath 包一层。
+  if (auth.mustChangePassword && !isProfileOrForbidden(to.path)) {
+    return { path: '/profile', query: { tab: 'pwd', redirect: originalTarget(to.fullPath) } }
   }
   // 页面级权限（三层模型的"页面层"）：无权限跳 403（菜单已由服务端过滤，此为直链兜底）
   const pageKey = to.meta.page_key as string | undefined

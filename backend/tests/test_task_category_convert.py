@@ -1,15 +1,18 @@
 """分类变更的单向约束与副作用（docs/22 §4.6，测试计划 §9）。
 
-规则（§4.6.1 / §4.6.2）：
+规则（v1.17：两类任务流程已统一，`task_type` 只是分类语义）：
 
 | 方向 | 结果 |
 |---|---|
 | 同 `task_type` 内换二级分类 | 允许（直接换） |
-| `ops → project` | 允许（7 态 → 旧 6 态） |
-| `project → ops` | 409 `CATEGORY_TYPE_DOWNGRADE`，**唯一例外**：`project_id IS NULL` 且从未产生过 7 态处理记录 |
-| `ops → project` 且有未取消子任务 | 409 `HAS_SUBTASKS_CANNOT_CONVERT` |
-| `ops → project` 且 `project_id` 非空 | 409 `TASK_IN_PROJECT`（任务已归入专项） |
+| `ops → project` | 允许，**状态保持不变**（不再映射到旧 6 态） |
+| `project → ops` | 允许（流程统一后无技术障碍），状态保持不变 |
+| `ops → project` 且有未取消子任务 | **允许**（专项任务同样支持实施步骤） |
+| `ops → project` 且 `project_id` 非空 | **允许**（`project_id` 与 `task_type` 正交） |
 | 已关闭任务 | 409 `TASK_CLOSED_IMMUTABLE` |
+
+⚠️ 本文件原先是「单向 + 状态映射」口径的回归用例；v1.17 把旧限制与状态映射全部取消，
+相应断言已改为"状态不变、允许双向转换"。
 
 副作用（§4.6.4，**缺一项都算 bug**）：不重排正文（`content_md` 一字不动）+ 写
 `task_activity(action=change_category)` + 审计 `task.category.change` + 通知相关人（排除操作人）。
@@ -158,8 +161,9 @@ def test_ops_to_project_allowed_and_status_mapped(b3):
     out = _change(b3, task["id"], category_id_of(b3, "project_governance"))
     assert out["task_type"] == "project"
     assert out["task_type_changed"] is True
-    assert out["status_changed"] is True
-    assert out["status"] == "open", "received → open（OPS_TO_PROJECT_STATUS）"
+    # v1.17：转换只改分类语义，**状态不变**
+    assert out["status_changed"] is False
+    assert out["status"] == "received", "状态保持原样，不映射到旧 6 态"
     detail = _detail(b3, task["id"])
     assert detail["task_type"] == "project"
     assert detail["category_type"] == "project"
@@ -171,18 +175,18 @@ def test_ops_pending_receive_to_project_maps_to_draft(b3):
     task = _create_ops(b3, receive_by_self=False, category_id=category_id_of(b3, "ops_other"))
     assert task["status"] == "pending_receive"
     out = _change(b3, task["id"], category_id_of(b3, "project_advance"))
-    assert out["status"] == "draft", "pending_receive → draft"
+    assert out["status"] == "pending_receive", "状态保持原样（v1.17 不再映射）"
 
 
 def test_ops_processing_to_project_maps_to_in_progress(b3):
     task = _create_ops(b3, category_id=category_id_of(b3, "ops_other"), assignee_id=b3.users["alice"]["id"])
     assert task["status"] == "processing"
     out = _change(b3, task["id"], category_id_of(b3, "project_data_access"))
-    assert out["status"] == "in_progress"
+    assert out["status"] == "processing", "状态保持原样（v1.17 不再映射）"
 
 
-def test_ops_to_project_with_subtasks_rejected(b3):
-    """§4.6.5：有实施步骤的运维任务不能转专项（步骤只在 ops 上可用）。"""
+def test_ops_to_project_with_subtasks_allowed(b3):
+    """v1.17：专项任务同样支持实施步骤，因此**有步骤也能转**（旧 409 HAS_SUBTASKS_CANNOT_CONVERT 已取消）。"""
     task = _create_ops(b3, category_id=category_id_of(b3, "ops_other"))
     api_ok(
         b3.client().post(
@@ -190,12 +194,12 @@ def test_ops_to_project_with_subtasks_rejected(b3):
         ),
         201,
     )
-    resp = _change_raw(b3, task["id"], {"category_id": category_id_of(b3, "project_governance")})
-    assert resp.status_code == 409, resp.text
-    code, detail = _err(resp)
-    assert code == "HAS_SUBTASKS_CANNOT_CONVERT"
-    assert detail["task_id"] == task["id"]
-    assert _detail(b3, task["id"])["task_type"] == "ops", "失败不能改半截"
+    out = _change(b3, task["id"], category_id_of(b3, "project_governance"))
+    assert out["task_type"] == "project"
+    detail = _detail(b3, task["id"])
+    assert detail["task_type"] == "project"
+    # 实施步骤保留（不因转换被清空）
+    assert len(detail.get("subtasks", {}).get("items", [])) >= 1
 
 
 def test_ops_to_project_with_canceled_subtasks_allowed(b3):
@@ -218,8 +222,11 @@ def test_ops_to_project_with_canceled_subtasks_allowed(b3):
     assert out["task_type"] == "project"
 
 
-def test_ops_task_in_project_cannot_become_project_category(b3):
-    """挂在专项下的运维任务不能改成专项分类（§4.6.5：先移出专项）。"""
+def test_ops_task_in_project_can_become_project_category(b3):
+    """v1.17：`project_id` 与 `task_type` 正交，挂在专项下的运维任务**也可以**改成专项分类。
+
+    旧口径（§4.6.5）要求"先移出专项"，返回 409 `TASK_IN_PROJECT`；该限制已取消。
+    """
     from app.modules.task.models import Task
 
     project_id = _make_project(b3, "测试专项")
@@ -228,84 +235,80 @@ def test_ops_task_in_project_cannot_become_project_category(b3):
     db.get(Task, task["id"]).project_id = project_id
     db.commit()
 
-    resp = _change_raw(b3, task["id"], {"category_id": category_id_of(b3, "project_governance")})
-    assert resp.status_code == 409, resp.text
-    assert _err(resp)[0] == "TASK_IN_PROJECT"
-    assert _err(resp)[1]["project_id"] == project_id
+    out = _change(b3, task["id"], category_id_of(b3, "project_governance"))
+    assert out["task_type"] == "project"
+    # 专项归属保留
+    assert b3.db.get(Task, task["id"]).project_id == project_id
 
 
-# ====================================================================== project → ops（禁止 + 唯一例外）
-def test_project_to_ops_rejected_when_entered_flow(b3):
-    """§4.6.1：**专项任务不能改回运维任务**（用户原话「不能反过来」）。"""
+# ====================================================================== project → ops（v1.17：允许）
+def test_project_to_ops_allowed_even_after_flow(b3):
+    """v1.17：流程统一后**专项任务可以改回运维任务**，即使已进过工单闭环。
+
+    旧口径（§4.6.1/§4.6.2）是单向禁止 + 409 `CATEGORY_TYPE_DOWNGRADE`，已取消。
+    """
     task = _create_project(b3, category_id=category_id_of(b3, "project_other"))
     _add_flow_record(b3, task["id"], "receive")
     from app.modules.task.models import Task
 
     assert b3.db.get(Task, task["id"]).project_id is None
 
-    resp = _change_raw(b3, task["id"], {"category_id": category_id_of(b3, "ops_auth")})
-    assert resp.status_code == 409, resp.text
-    code, detail = _err(resp)
-    assert code == "CATEGORY_TYPE_DOWNGRADE"
-    assert detail["reason"] == "has_flow_progress"
+    out = _change(b3, task["id"], category_id_of(b3, "ops_auth"))
+    assert out["task_type"] == "ops"
+    # 状态保持原样（不做旧 6 态 → 7 态映射）
+    assert out["status"] == b3.db.get(Task, task["id"]).status
 
 
-def test_project_to_ops_allowed_when_never_entered_flow(b3):
-    """唯一例外（§4.6.2）：`project_id IS NULL` 且从未产生 7 态处理记录 → 允许，并做状态映射。"""
-    task = _create_project(b3, category_id=category_id_of(b3, "project_other"), status="open")
+def test_project_to_ops_keeps_status_unchanged(b3):
+    """v1.17：`project → ops` 允许，且**状态保持不变**（不再做 6 态 → 7 态映射）。"""
+    from app.modules.task.models import Task
+
+    task = _create_project(b3, category_id=category_id_of(b3, "project_other"))
+    db = b3.db
+    # 直接置成历史旧状态（建单时旧值已自动映射，这里模拟存量数据）
+    db.get(Task, task["id"]).status = "open"
+    db.commit()
+
     out = _change(b3, task["id"], category_id_of(b3, "ops_auth"))
     assert out["task_type"] == "ops"
     assert out["task_type_changed"] is True
-    assert out["status"] == "received", "open → received"
+    assert out["status"] == "open", "状态原样保留，不映射"
+    assert out["status_changed"] is False
     detail = _detail(b3, task["id"])
-    assert detail["received_by"] == b3.users["alice"]["id"], "open → received 需补「谁接收的」（D5）"
     assert detail["category_path"] == "运维任务 / 数据授权"
 
 
-@pytest.mark.parametrize(
-    ("legacy_status", "expected"),
-    [
-        ("open", "received"),
-        ("in_progress", "processing"),
-        ("pending", "received"),
-        ("resolved", "resolved"),
-        ("draft", "pending_receive"),
-    ],
-)
-def test_project_to_ops_status_mapping(b3, legacy_status, expected):
-    """§4.6.2 的 6 条状态映射（`PROJECT_TO_OPS_STATUS`；closed 在入口就被拦）。"""
+@pytest.mark.parametrize("status", ["open", "in_progress", "pending", "resolved", "draft"])
+def test_project_to_ops_never_remaps_status(b3, status):
+    """v1.17：任何旧状态在做 `project → ops` 时都**原样保留**（映射表已清空）。"""
     from app.modules.task.models import Task
 
+    assert category_service.PROJECT_TO_OPS_STATUS == {}, "v1.17 起不再有状态映射"
     task = _create_project(b3, category_id=category_id_of(b3, "project_other"), status="open")
     db = b3.db
-    db.get(Task, task["id"]).status = legacy_status
+    db.get(Task, task["id"]).status = status
     db.commit()
 
-    assert category_service.PROJECT_TO_OPS_STATUS[legacy_status] == expected
     out = _change(b3, task["id"], category_id_of(b3, "ops_service"))
-    assert out["status"] == expected
-    if expected == "received":
-        assert _detail(b3, task["id"])["received_by"] == b3.users["alice"]["id"]
+    assert out["status"] == status
+    assert out["status_changed"] is False
     assert _detail(b3, task["id"])["category_code"] == "ops_service"
 
 
-def test_project_in_project_cannot_downgrade(b3):
-    """挂在专项下的任务必须保持 ops（§4.6.2 末段：请先移出专项）。"""
+def test_project_in_project_can_downgrade(b3):
+    """v1.17：挂在专项下的任务也可以改回运维分类（`project_id` 与 `task_type` 正交）。"""
     from app.modules.task.models import Task
 
     project_id = _make_project(b3, "专项A")
-    # 直接造一条「project 类型但挂在专项下」的脏数据（正常链路不会产生，用于验证防御）
     task = _create_project(b3, category_id=category_id_of(b3, "project_other"))
     db = b3.db
     db.get(Task, task["id"]).project_id = project_id
     db.commit()
 
-    resp = _change_raw(b3, task["id"], {"category_id": category_id_of(b3, "ops_other")})
-    assert resp.status_code == 409, resp.text
-    code, detail = _err(resp)
-    assert code == "CATEGORY_TYPE_DOWNGRADE"
-    assert detail["reason"] == "in_project"
-    assert detail["project_id"] == project_id
+    out = _change(b3, task["id"], category_id_of(b3, "ops_other"))
+    assert out["task_type"] == "ops"
+    # 专项归属保留
+    assert b3.db.get(Task, task["id"]).project_id == project_id
 
 
 def test_project_to_ops_keeps_content_md(b3):
@@ -464,7 +467,8 @@ def test_cross_type_change_activity_records_task_type(b3):
         assert detail["from_task_type"] == "ops"
         assert detail["to_task_type"] == "project"
         assert detail["from_status"] == "received"
-        assert detail["to_status"] == "open"
+        # v1.17：状态不映射，from/to 相同
+        assert detail["to_status"] == "received"
     finally:
         db.close()
 
@@ -514,7 +518,11 @@ def test_no_activity_when_unchanged(b3):
 
 # ====================================================================== PATCH /tasks/{id} 通道
 def test_patch_task_meta_category_uses_same_rules(b3):
-    """`PATCH /tasks/{id}` 的 `category_id` 走同一套单向规则（不能绕开 §4.6）。"""
+    """`PATCH /tasks/{id}` 的 `category_id` 与专门接口走同一套规则。
+
+    v1.17：规则本身已放宽（不再有单向约束），但**两个通道必须一致**——
+    这条断言守的就是"同一逻辑、不能一个接口允许一个接口拒绝"。
+    """
     task = _create_ops(b3, category_id=category_id_of(b3, "ops_other"))
     out = api_ok(
         b3.client().patch(
@@ -525,15 +533,17 @@ def test_patch_task_meta_category_uses_same_rules(b3):
     )
     assert out["category_id"] == category_id_of(b3, "ops_auth")
 
+    # project → ops 经 PATCH 通道同样允许（与 POST /category 一致）
     project_task = _create_project(b3, category_id=category_id_of(b3, "project_other"))
     _add_flow_record(b3, project_task["id"], "receive")
-    resp = b3.client().patch(
-        f"{BASE}/tasks/{project_task['id']}",
-        json={"category_id": category_id_of(b3, "ops_other")},
-        headers=b3.headers("alice"),
+    out2 = api_ok(
+        b3.client().patch(
+            f"{BASE}/tasks/{project_task['id']}",
+            json={"category_id": category_id_of(b3, "ops_other")},
+            headers=b3.headers("alice"),
+        )
     )
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["code"] == "CATEGORY_TYPE_DOWNGRADE"
+    assert out2["category_id"] == category_id_of(b3, "ops_other")
 
 
 # ====================================================================== 详情按钮判定（后端算）
@@ -560,7 +570,8 @@ def test_can_change_category_false_when_closed(b3):
     assert "已关闭" in flag["reason"]
 
 
-def test_can_change_category_false_when_in_project(b3):
+def test_can_change_category_true_when_in_project(b3):
+    """v1.17：挂在专项下的任务**也可以**变更分类（按钮不再置灰）。"""
     from app.modules.task.models import Task
 
     project_id = _make_project(b3, "专项B")
@@ -569,36 +580,26 @@ def test_can_change_category_false_when_in_project(b3):
     db.get(Task, task["id"]).project_id = project_id
     db.commit()
     flag = _detail(b3, task["id"])["can_change_category"]
-    assert flag["allowed"] is False
-    assert "专项" in flag["reason"]
+    assert flag["allowed"] is True
 
 
-def test_can_change_category_false_when_has_flow_progress(b3):
+def test_can_change_category_true_when_has_flow_progress(b3):
+    """v1.17：已产生处理记录的任务**也可以**变更分类（流程统一，不再限制方向）。"""
     task = _create_project(b3, category_id=category_id_of(b3, "project_other"))
     _add_flow_record(b3, task["id"], "start")
     flag = _detail(b3, task["id"])["can_change_category"]
-    assert flag["allowed"] is False
-    assert "处理记录" in flag["reason"]
+    assert flag["allowed"] is True
 
 
 # ====================================================================== 单元：状态映射表
-def test_status_mapping_tables_match_spec():
-    assert category_service.OPS_TO_PROJECT_STATUS == {
-        "pending_receive": "draft",
-        "received": "open",
-        "assigned": "open",
-        "processing": "in_progress",
-        "resolved": "resolved",
-        "closed": "closed",
-    }
-    assert category_service.PROJECT_TO_OPS_STATUS == {
-        "open": "received",
-        "in_progress": "processing",
-        "pending": "received",
-        "resolved": "resolved",
-        "closed": "closed",
-        "draft": "pending_receive",
-    }
+def test_status_mapping_tables_are_empty():
+    """v1.17：变更分类**不做状态映射**（流程统一后状态一律保持原样）。
+
+    旧实现把 7 态映射回旧 6 态（`processing → in_progress` 等），转换后任务会卡在非法状态。
+    """
+    assert category_service.OPS_TO_PROJECT_STATUS == {}
+    assert category_service.PROJECT_TO_OPS_STATUS == {}
+    # 7 态动作集合仍然保留导出（兼容旧 import），但当前没有业务调用方
     assert set(category_service.SEVEN_STATE_ACTIONS) == {
         "receive",
         "assign",

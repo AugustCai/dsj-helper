@@ -141,38 +141,88 @@ const treeData = computed(() => {
  * - 富文本 `label.rich`：标题 + 计数/进度 + ⚠/★；
  * - L4 节点若 `leaf_truncated`，追加一个"查看更多"伪叶子（点击抛 `leaf-more` 交给父组件跳转）。
  */
-function toEchartsNode(n: TreeNode, depth: number): Record<string, unknown> {
+/**
+ * 把后端树转成 ECharts tree 节点（**XMind 视觉口径**，v1.13）。
+ *
+ * 与普通树图的关键差别：
+ * 1. **每个节点是圆角矩形卡片**，不是一个小圆点 —— 文字直接画在卡片上（`label.background`）；
+ * 2. **一级分支各有一个主题色**，连线与卡片底色都用它，几条主线一眼可分；
+ * 3. 层级深浅用底色透明度区分：L1 实色白字 → L2 浅底 → L3+ 更浅；
+ * 4. 叶子保留状态色做左侧竖条（逾期红边 / 置顶星标）。
+ *
+ * `branchIdx` 是一级分支序号，向下透传，保证整条路径同色。
+ */
+function toEchartsNode(n: TreeNode, depth: number, branchIdx: number): Record<string, unknown> {
+  const color = branchColor(branchIdx)
+
   if (isLeaf(n)) {
     return {
       name: n.label,
       id: n.id,
       taskId: n.task_id,
-      leaf: n, // 供 tooltip / 点击取完整信息
+      leaf: n,
       depth,
+      // 叶子：浅底卡片 + 左侧状态色条（用 borderColor 表达状态）
       label: {
         formatter: [
-          `{name|${truncate(n.label, 18)}}`,
+          `{name|${truncate(n.label, 16)}}`,
           `{progress|${n.progress}%}`,
           n.overdue ? '{warn|⚠}' : '',
           n.pinned ? '{pin|★}' : '',
         ].join(' '),
         rich: RICH,
+        backgroundColor: '#ffffff',
+        borderColor: n.overdue ? '#dc2626' : tint(color, 0.35),
+        borderWidth: 1,
+        borderRadius: 6,
+        padding: [3, 8, 3, 8],
+        position: 'right',
+        distance: 6,
+        align: 'left',
       },
-      itemStyle: { color: nodeDotColor(n), borderWidth: n.overdue ? 2 : 0, borderColor: '#dc2626' },
+      // 叶子节点本体缩小成连接点，视觉主体是右边的卡片
+      symbol: 'circle',
+      symbolSize: 5,
+      itemStyle: { color: n.overdue ? '#dc2626' : color },
     }
   }
 
   const node = n as MapNode
-  const kids: Record<string, unknown>[] = (node.children || []).map((c) => toEchartsNode(c as TreeNode, depth + 1))
+  const kids: Record<string, unknown>[] = (node.children || []).map((c) =>
+    toEchartsNode(c as TreeNode, depth + 1, branchIdx),
+  )
   if (node.leaf_truncated) {
     kids.push({
       name: `查看更多 ${node.leaf_total} 条`,
       id: `${node.id}:more`,
       leafMore: { nodeId: node.id },
-      label: { formatter: `{more|查看更多 ${node.leaf_total} 条 →}`, rich: RICH },
-      itemStyle: { color: '#9ca3af' },
+      depth: depth + 1,
+      label: {
+        formatter: `{more|查看更多 ${node.leaf_total} 条 →}`,
+        rich: RICH,
+        backgroundColor: tint(color, 0.1),
+        borderColor: tint(color, 0.4),
+        borderWidth: 1,
+        borderRadius: 6,
+        position: 'right',
+        distance: 6,
+      },
+      symbol: 'circle',
+      symbolSize: 4,
+      itemStyle: { color: tint(color, 0.6) },
     })
   }
+
+  // L1 = 实色卡片白字；L2 = 浅底深字；L3+ 更浅
+  const isL1 = depth === 1
+  const formatter = isL1
+    ? [`{l1|${node.label}}`].join('')
+    : [
+        `{mid|${truncate(node.label, 14)}}`,
+        `{count|${node.total}}`,
+        node.overdue ? `{warn|⚠${node.overdue}}` : '',
+      ]
+        .join(' ')
 
   return {
     name: node.label,
@@ -180,27 +230,64 @@ function toEchartsNode(n: TreeNode, depth: number): Record<string, unknown> {
     depth,
     nodeRef: node,
     label: {
-      formatter: [
-        depth === 1 ? `{nameL1|${node.label}}` : `{name|${truncate(node.label, 16)}}`,
-        `{count|${node.total}}`,
-        node.overdue ? `{warn|⚠${node.overdue}}` : '',
-        `{progress|${node.progress}%}`,
-      ].join(' '),
+      formatter,
       rich: RICH,
+      backgroundColor: isL1 ? color : tint(color, depth === 2 ? 0.14 : 0.07),
+      borderColor: isL1 ? color : tint(color, depth === 2 ? 0.45 : 0.28),
+      borderWidth: 1,
+      borderRadius: isL1 ? 8 : 6,
+      padding: isL1 ? [6, 12, 6, 12] : [4, 10, 4, 10],
+      position: 'right',
+      distance: isL1 ? 10 : 7,
+      align: isL1 ? 'center' : 'left',
     },
-    itemStyle: { color: nodeDotColor(node) },
+    symbol: 'circle',
+    symbolSize: isL1 ? 8 : 5,
+    itemStyle: { color: isL1 ? color : tint(color, 0.75) },
     children: kids,
   }
 }
 
+/**
+ * XMind 风格配色（v1.13）：每条一级分支一个主题色，整条路径（连线 + 节点底色）都用它。
+ * 这样"再大的图也能一眼分出几条主线"，这是 XMind 与普通树图最大的视觉差别。
+ */
+const BRANCH_COLORS = [
+  '#3B82F6', // 蓝
+  '#10B981', // 绿
+  '#F59E0B', // 琥珀
+  '#8B5CF6', // 紫
+  '#EF4444', // 红
+  '#06B6D4', // 青
+  '#EC4899', // 粉
+  '#84CC16', // 黄绿
+] as const
+
+/** 一级分支 → 主题色（按子节点顺序取色，超出循环） */
+function branchColor(index: number): string {
+  return BRANCH_COLORS[index % BRANCH_COLORS.length]
+}
+
+/** 把 hex 转成带透明度的 rgba（节点浅底色用），保持色相一致 */
+function tint(hex: string, alpha: number): string {
+  const h = hex.replace('#', '')
+  const n = parseInt(h.length === 3 ? h.replace(/(.)/g, '$1$1') : h, 16)
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`
+}
+
 const RICH = {
+  // 中心主题（根）
+  root: { fontSize: 16, fontWeight: 'bold', color: '#ffffff', padding: [8, 16, 8, 16], align: 'center' },
+  // 一级分支：白字实色底
+  l1: { fontSize: 14, fontWeight: 'bold', color: '#ffffff', padding: [6, 12, 6, 12], align: 'center' },
+  // 二三级：深色字 + 浅色底
+  mid: { fontSize: 12.5, color: '#1f2937', padding: [4, 10, 4, 10], align: 'center' },
+  // 叶子任务
   name: { fontSize: 12, color: '#111827' },
-  nameL1: { fontSize: 15, fontWeight: 'bold', color: '#2f6bff' },
-  count: { fontSize: 11, color: '#6b7280' },
-  progress: { fontSize: 11, color: '#2f6bff' },
+  progress: { fontSize: 10.5, color: '#6b7280' },
   warn: { fontSize: 12, color: '#dc2626' },
   pin: { fontSize: 12, color: '#d97706' },
-  more: { fontSize: 12, color: '#2563eb' },
+  more: { fontSize: 12, color: '#2563eb', padding: [3, 8, 3, 8] },
 } as const
 
 function truncate(s: string, n: number): string {
@@ -254,17 +341,48 @@ const option = computed<echarts.EChartsCoreOption>(() => {
         orient: 'LR',
         roam: true,
         initialTreeDepth: props.treeDepth,
-        // 直角折线：curveness>0 的曲线会让 5 层树糊成一团
-        lineStyle: { color: '#d0d5dd', width: 1, curveness: 0 },
+        edgeShape: 'curve',
+        // XMind 式平滑贝塞尔曲线（之前是 curveness:0 直角折线，观感像目录树不像思维导图）
+        edgeForkPosition: '55%',
+        lineStyle: { color: '#cbd5e1', width: 1.6, curveness: 0.5 },
         symbol: 'circle',
         symbolSize: 7,
         expandAndCollapse: true,
-        emphasis: { focus: 'descendant' },
-        left: 24,
-        right: 160,
-        top: 12,
-        bottom: 12,
-        data: (props.root.children || []).map((c) => toEchartsNode(c as TreeNode, 1)),
+        emphasis: {
+          focus: 'descendant',
+          // 悬停时整条分支加粗，便于在大图里追踪
+          lineStyle: { width: 3 },
+        },
+        left: 40,
+        right: 200,
+        top: 24,
+        bottom: 24,
+        // 根节点（中心主题）+ 各一级分支，一级分支各自带主题色
+        data: [
+          {
+            name: props.root.label || '任务全景',
+            id: props.root.id || 'root',
+            nodeRef: props.root,
+            depth: 0,
+            // 中心主题：白字深底大圆角
+            label: {
+              formatter: `{root|${props.root.label || '任务全景'}}`,
+              rich: RICH,
+              backgroundColor: '#1e293b',
+              borderRadius: 10,
+              padding: [8, 16, 8, 16],
+              position: 'inside',
+              align: 'center',
+            },
+            itemStyle: { color: '#1e293b' },
+            children: (props.root.children || []).map((c, i) => ({
+              ...toEchartsNode(c as TreeNode, 1, i),
+              // 每个一级分支一条独立 series 才能分别着色，但 tree 只支持单 series；
+              // 这里用节点级 lineStyle 覆盖实现分支着色
+              lineStyle: { color: branchColor(i), width: 2.2, curveness: 0.5 },
+            })),
+          },
+        ],
       },
     ],
   }
