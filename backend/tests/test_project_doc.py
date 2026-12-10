@@ -321,7 +321,10 @@ class TestUploadDownload:
         assert r.headers["content-disposition"].startswith("inline;")
         assert quote(name, safe="") in r.headers["content-disposition"]
         assert r.headers["x-content-type-options"] == "nosniff"
-        assert r.headers["content-security-policy"] == "sandbox"
+        # ⚠️ 2026-12-10 起**不再是** `sandbox`：`sandbox` 会劫持源，让浏览器内置 PDF 阅读器渲染失败
+        # （用户实测「2020年下半年上午试卷.pdf」打不开）。详见 `router_doc._SAFE_HEADERS`，
+        # 完整断言（含 PDF 等场景）在 `tests/test_project_doc_preview.py`。
+        assert "sandbox" not in r.headers.get("content-security-policy", "")
 
     def test_tar_gz_uploaded_is_binary(self, as_member, env):
         r = _upload(as_member, env["project_id"], "备份.tar.gz", b"\x1f\x8b\x08\x00data")

@@ -1324,14 +1324,22 @@ def read_document_bytes(db: Session, doc_id: int, user: CurrentUser, *, limit: i
 
 def content_disposition(filename: str, *, inline: bool = False) -> str:
     """RFC 6266 / RFC 5987 双写（**中文文件名必须走 `filename*`**，否则 Starlette 编码响应头
-    抛 `UnicodeEncodeError` → 下载 500）。与 `file/router._content_disposition` 同口径。"""
+    抛 `UnicodeEncodeError` → 下载 500）。与 `file/router._content_disposition` 同口径。
+
+    ⚠️ **inline（预览）分支只发 `filename*=`，不带 ascii 兜底名**（2026-12-10 用户实测：
+    「2020年下半年上午试卷.pdf」在专项里打不开）。浏览器的文件名解析按 RFC 6266 **先读
+    `filename=` 再看 `filename*=`**，一旦拿到可用的 ascii 名（中文被替换成 `2020________.pdf`）
+    就不再回退 → PDF 被当成"有名字的附件"而**触发下载/白框**。
+    下载（`attachment`）方向必须保留兜底名：那是给"另存为"用的默认名，老客户端没有 `filename*` 支持。
+    """
     from urllib.parse import quote
 
     name = (filename or "download").replace("\r", "").replace("\n", "")
-    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\/' else "_" for ch in name) or "download"
     encoded = quote(name, safe="")
-    disp = "inline" if inline else "attachment"
-    return f"{disp}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
+    if inline:
+        return f"inline; filename*=UTF-8''{encoded}"
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\/' else "_" for ch in name) or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
 
 
 # ====================================================================== 文本：编码 / 换行 / NUL

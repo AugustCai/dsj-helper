@@ -546,6 +546,11 @@ dsj-helper/
       任务附件**不能复用** `/documents/{id}/raw|content` 的鉴权（`_capability` 是专项成员口径，附件走 `file_service.can_read`），
       要新增 `GET /files/{id}/raw`；其中 `Content-Disposition` 的 **inline 分支只发 `filename*=UTF-8''`、不带 ascii 兜底名**
       （否则中文名 PDF 被当附件下载），且 `_content_disposition()` 的默认行为必须是 `attachment`（下载接口不受影响）。
+    - **文档库的 PDF 已按 20a P0-1 修好（2026-12-10）**：`/documents/{did}/raw` 现在只发
+      `inline; filename*=UTF-8''真实名`（**无 ascii 兜底名**）+ 不劫持源的 CSP（**不再是 `sandbox`**），
+      与任务附件的 `/files/{id}/raw` 完全同口径。两个头**缺一不可**——兜底名会让浏览器把 PDF 当"有名字的附件"
+      直接下载，`CSP: sandbox` 会让内置阅读器在不透明源里渲染失败。回归：`tests/test_project_doc_preview_pdf.py`。
+      **下载方向（`/download`）必须保留 ascii 兜底名**（"另存为"默认名 + 老客户端），`content_disposition(inline=)` 用它区分。
     - **"能预览"≠"能编辑"（第 9 轮踩坑）**：`DocPreviewDialog` 的编辑按钮必须 `canEdit && docEditable`——
       `canEdit` 只是"这个人在本专项有 edit 权限位"，不代表"这个**文件类型**可编辑"。
       只用前者会让 xlsx/csv（可预览档）在预览窗出现「编辑」按钮，点进去编辑器又打不开（用户实测反馈）。
