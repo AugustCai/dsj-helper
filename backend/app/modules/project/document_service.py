@@ -80,19 +80,23 @@ EDITABLE_EXTS = {
     "txt", "md", "markdown", "sql", "yml", "yaml", "json", "xml", "ini", "conf", "cfg",
     "log", "sh", "py", "js", "ts", "java", "go", "properties", "toml", "env",
 }
-PREVIEW_EXTS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "pdf", "xlsx", "csv", "docx"}
+PREVIEW_EXTS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "pdf", "xlsx", "csv", "docx", "pptx"}
 LEGACY_EXTS = {"doc", "xls", "ppt", "wps", "et", "dps"}
 # **含宏容器硬性归 binary**（即使本质是 docx/xlsx）：宏是本链路唯一能"执行"的东西，绝不在线渲染
 MACRO_CONTAINER_EXTS = {"docm", "xlsm", "pptm", "dotm", "xltm", "potm"}
-# 明确只下载的容器格式（P0/P1 不渲染，docs/20 §6.3）
-BINARY_ONLY_EXTS = {"pptx", "odt", "ods", "odp", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "exe", "bin"}
+# 明确只下载的容器格式（docs/20a §3.6：老格式与 ODF 容器没有可用的渲染路线）
+# ⚠️ `pptx` **已从本清单移出**（docs/20a P2 已落地 `pptx-preview`）：它现在归 `preview` 档，
+# 由前端 `PptxViewer.vue` 自己解析；放到这里就等于"永远只下载"，两者互斥。
+BINARY_ONLY_EXTS = {"odt", "ods", "odp", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "exe", "bin"}
 
-# 渲染方式（前端按此选预览组件）
+# 渲染方式（前端按此选预览组件；`client_*` = 前端自己解析，服务端不参与）
 RENDER = {
     "xlsx": "server_html",
     "csv": "server_html",
     "docx": "server_html",
-    "pptx": "none",
+    # pptx 由前端 `PptxViewer.vue`（pptx-preview）渲染：**服务端没有 PPT 渲染器**，
+    # 所以它必须自带降级链（解析失败 / 超时 → 下载），见 `DocPreviewDialog`
+    "pptx": "client_pptx",
     "odt": "none",
     "ods": "none",
     "odp": "none",
@@ -121,6 +125,9 @@ MAX_TAGS = 10
 RENDER_MAX_ROWS = 5000                       # 单 sheet 渲染行上限
 RENDER_MAX_COLS = 100                        # 单 sheet 渲染列上限
 CSV_MAX_ROWS = 2000                          # csv 渲染行上限（安全：防超大 csv 打爆内存）
+# xlsx **带样式**渲染的字节分界（docs/20a §3.1 P0）：`read_only=False` 才拿得到 merged_cells / 样式对象，
+# 但它会把整本工作簿读进内存 → 只对"小表"开放；超过就走 read_only=True 的无样式快速路径。
+XLSX_STYLE_MAX_BYTES = 8 * 1024 * 1024       # 8MB
 # ---- docx → HTML（零依赖：zipfile + xml.etree.ElementTree，**不引 python-docx / lxml**） ----
 DOCX_MAX_BLOCKS = 3000                       # docx 段落/表格块渲染上限（与 xlsx 5000 行同口径）
 DOCX_MAX_IMAGE_BYTES = 5 * 1024 * 1024       # 单张内联图片上限（超限跳过）
@@ -219,7 +226,16 @@ def doc_kinds_payload(*, html_preview: bool = False) -> dict[str, Any]:
         "version_keep": DOC_VERSION_KEEP,
         "trash_days": DOC_TRASH_DAYS,
         "lock": {"ttl_seconds": DOC_LOCK_TTL_SECONDS, "heartbeat_seconds": DOC_HEARTBEAT_SECONDS},
-        "features": {"html_preview": bool(html_preview), "lo_convert": lo_convert_enabled()},
+        "features": {
+            "html_preview": bool(html_preview),
+            "lo_convert": lo_convert_enabled(),
+            # 前端渲染能力位（docs/20a §4 的口径）：前端按能力位决定用哪个渲染器，
+            # **不要另外按扩展名硬编码**。这三个都已在 `web/` 里实现（P1/P2 落地）。
+            "pdf_js": True,          # PdfViewer.vue（pdfjs-dist，老浏览器兜底）
+            "docx_client": False,    # 预留：docx 目前走服务端渲染，客户端 docx-preview 未接入时保持 False
+            "pptx_client": True,     # PptxViewer.vue（pptx-preview）
+            "xlsx_client": True,     # ExcelViewer.vue（exceljs 高保真档）
+        },
     }
 
 
@@ -1324,14 +1340,22 @@ def read_document_bytes(db: Session, doc_id: int, user: CurrentUser, *, limit: i
 
 def content_disposition(filename: str, *, inline: bool = False) -> str:
     """RFC 6266 / RFC 5987 双写（**中文文件名必须走 `filename*`**，否则 Starlette 编码响应头
-    抛 `UnicodeEncodeError` → 下载 500）。与 `file/router._content_disposition` 同口径。"""
+    抛 `UnicodeEncodeError` → 下载 500）。与 `file/router._content_disposition` 同口径。
+
+    ⚠️ **inline（预览）分支只发 `filename*=`，不带 ascii 兜底名**（2026-12-10 用户实测：
+    「2020年下半年上午试卷.pdf」在专项里打不开）。浏览器的文件名解析按 RFC 6266 **先读
+    `filename=` 再看 `filename*=`**，一旦拿到可用的 ascii 名（中文被替换成 `2020________.pdf`）
+    就不再回退 → PDF 被当成"有名字的附件"而**触发下载/白框**。
+    下载（`attachment`）方向必须保留兜底名：那是给"另存为"用的默认名，老客户端没有 `filename*` 支持。
+    """
     from urllib.parse import quote
 
     name = (filename or "download").replace("\r", "").replace("\n", "")
-    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\/' else "_" for ch in name) or "download"
     encoded = quote(name, safe="")
-    disp = "inline" if inline else "attachment"
-    return f"{disp}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
+    if inline:
+        return f"inline; filename*=UTF-8''{encoded}"
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\/' else "_" for ch in name) or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
 
 
 # ====================================================================== 文本：编码 / 换行 / NUL
@@ -1882,42 +1906,319 @@ def _safe_cell(value: Any) -> str:
     return html.escape(text, quote=True)
 
 
-def _table_html(rows: list[list[str]], *, truncated: bool) -> str:
+# ---------------------------------------------------------------- xlsx 样式（docs/20a §3.1 P0）
+#
+# ⚠️ **安全硬约束（不可放宽）**：样式只允许**白名单枚举值**转成 CSS，
+# **绝不把 `number_format`、字体名等任意字符串拼进 `style`**——它们是用户上传的内容，直接拼就是 CSS 注入。
+# 具体做法见下面每个 `_style_*()`：先从 openpyxl 对象里取值，再映射成固定字面量，拼不出来的当没有。
+
+# Excel 内置主题色（theme index）在预览里只能近似，取 Office 默认主题前 10 色
+_THEME_COLORS = ["#ffffff", "#000000", "#e7e6e6", "#44546a", "#4472c4", "#ed7d31", "#a5a5a5", "#ffc000", "#5b9bd5", "#70ad47"]
+# 命名颜色 → 十六进制（只收常用几个；其余一律忽略，**不要尝试解析任意颜色串**）
+_NAMED_COLORS = {
+    "black": "000000", "white": "ffffff", "red": "ff0000", "green": "008000", "blue": "0000ff",
+    "yellow": "ffff00", "gray": "808080", "grey": "808080", "orange": "ffa500", "purple": "800080",
+}
+
+
+def _rgb_of(color: Any) -> str:
+    """openpyxl `Color` → `#rrggbb`（失败返回空串 = 不设样式）。
+
+    只接受 `rgb`（ARGB 八位，丢掉 alpha 与 `FF` 前缀）与 `theme+indexed` 的近似映射；
+    **任何异常/非法值都返回空串**，绝不把原始字符串透出。
+    """
+    if color is None:
+        return ""
+    try:
+        rgb = getattr(color, "rgb", None)
+        if isinstance(rgb, str) and len(rgb) in (6, 8):
+            hexpart = rgb[-6:].lower()
+            if all(ch in "0123456789abcdef" for ch in hexpart):
+                return f"#{hexpart}"
+        theme = getattr(color, "theme", None)
+        if isinstance(theme, int) and 0 <= theme < len(_THEME_COLORS):
+            return _THEME_COLORS[theme]
+        indexed = getattr(color, "indexed", None)
+        if isinstance(indexed, int) and 0 <= indexed < 64:
+            # 索引色不做完整映射（含义随调色板变），只认 64/65 号"自动"=不设
+            return ""
+        named = getattr(color, "type", None)
+        if named == "rgb":
+            return ""
+    except Exception:  # noqa: BLE001 - 样式读不出来就当没有，不能影响正文
+        return ""
+    return ""
+
+
+def _is_on(flag: Any) -> bool:
+    return bool(flag)
+
+
+def _cell_css(cell: Any) -> str:
+    """单元格 → CSS 声明串（只含白名单属性，值全部来自固定枚举/数字）。
+
+    覆盖：粗体、字号、颜色、填充色、水平/垂直对齐、换行、边框。
+    ⚠️ 数字格式**不转 CSS**（那是 Excel 的格式串，用于值本身），只调 `_format_number()`。
+    """
+    parts: list[str] = []
+    try:
+        font = cell.font
+        if font is not None:
+            if _is_on(font.bold):
+                parts.append("font-weight:700")
+            # **默认值不输出**：Calibri 11 号黑字是 Excel 的出厂默认，几十万个格子都带一串
+            # `font-size:11px;color:#000000` 只会撑大 HTML、还会盖掉 CSS 里给表头/斑马纹准备的样式。
+            if isinstance(font.sz, (int, float)) and 1 <= float(font.sz) <= 200:
+                sz = float(font.sz)
+                if abs(sz - 11.0) > 0.01:
+                    parts.append(f"font-size:{sz:.1f}px")
+            color = _rgb_of(font.color)
+            if color and color.lower() not in ("#000000",):
+                parts.append(f"color:{color}")
+            if _is_on(font.italic):
+                parts.append("font-style:italic")
+            if _is_on(font.underline):
+                parts.append("text-decoration:underline")
+        fill = cell.fill
+        if fill is not None and getattr(fill, "fill_type", None) == "solid":
+            bg = _rgb_of(getattr(fill, "fgColor", None))
+            if bg and bg.lower() not in ("#ffffff", "#000000"):  # 纯白填充没有意义，省掉
+                parts.append(f"background-color:{bg}")
+        align = cell.alignment
+        if align is not None:
+            h = str(getattr(align, "horizontal", "") or "").lower()
+            if h in ("left", "center", "right", "justify"):
+                parts.append(f"text-align:{h}")
+            v = str(getattr(align, "vertical", "") or "").lower()
+            v_map = {"top": "top", "center": "middle", "bottom": "bottom"}
+            if v in v_map:
+                parts.append(f"vertical-align:{v_map[v]}")
+            if _is_on(getattr(align, "wrap_text", False)):
+                parts.append("white-space:pre-wrap")
+        border = cell.border
+        if border is not None and any(getattr(border, side, None) is not None and
+                                      getattr(getattr(border, side), "style", None) for side in ("left", "right", "top", "bottom")):
+            # 边框样式只区分"有/无"，不还原线条类型（虚线实线差异对预览价值低、易错）
+            parts.append("border:1px solid var(--el-border-color,#dcdfe6)")
+    except Exception:  # noqa: BLE001 - 单格样式异常不影响整表
+        return ""
+    return ";".join(parts)
+
+
+# 数字格式 → `(千分位?, 小数位, 百分比?, 货币符)`；只认最常见的几类，其余原样输出
+_NUM_FMT_PERCENT = re.compile(r"^0(?:\.(0+))?%$")
+_NUM_FMT_DECIMAL = re.compile(r"^[#0,]*0(?:\.(0+))?$")
+_NUM_FMT_THOUSANDS = re.compile(r"^#,##0(?:\.(0+))?$")
+
+
+def _format_number(value: Any, number_format: str | None) -> str:
+    """按 Excel 的数字格式渲染**显示文本**（不改变数据类型）。
+
+    为什么不用 `openpyxl` 的格式化：它只支持"Excel 格式串"的一个子集且对 locale 敏感；
+    这里只覆盖**千分位 / 百分比 / 小数位 / 日期**四类（业务表格 99% 用这些），
+    其余格式（自定义串、货币符号、会计格式）**原样返回 str(value)**——宁可朴素，不能乱。
+    """
+    if value is None:
+        return ""
+    fmt = (number_format or "").strip()
+    if isinstance(value, bool):
+        return _safe_cell(value)
+    if isinstance(value, datetime):
+        return _safe_cell(value)
+    if isinstance(value, (int, float)) and fmt:
+        try:
+            m = _NUM_FMT_PERCENT.match(fmt)
+            if m:
+                digits = len(m.group(1) or "")
+                return html.escape(f"{float(value) * 100:.{max(digits, 0)}f}%")
+            m = _NUM_FMT_THOUSANDS.match(fmt)
+            if m:
+                digits = len(m.group(1) or "")
+                return html.escape(f"{float(value):,.{digits}f}")
+            m = _NUM_FMT_DECIMAL.match(fmt)
+            if m:
+                digits = len(m.group(1) or "")
+                s = f"{float(value):.{digits}f}"
+                return html.escape(s if not fmt.startswith("#,##") else f"{float(value):,.{digits}f}")
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return _safe_cell(value)
+
+
+def _col_width_px(width: Any) -> int:
+    """Excel 列宽（字符数）→ 像素。`0`/非法值返回 0（不设宽）。"""
+    try:
+        w = float(width)
+    except (TypeError, ValueError):
+        return 0
+    if not (0 < w <= 255):
+        return 0
+    # 经验换算：1 个字符宽 ≈ 7px + 5px padding（Excel 默认 8.43 字符 ≈ 64px）
+    return int(min(600, max(20, w * 7 + 5)))
+
+
+def _row_height_px(height: Any) -> int:
+    try:
+        h = float(height)
+    except (TypeError, ValueError):
+        return 0
+    if not (0 < h <= 409):
+        return 0
+    return int(min(500, max(12, h * 4 / 3)))  # Excel 行高单位是磅（1pt ≈ 1.333px）
+
+
+def _col_letters(idx: int) -> str:
+    """0 基列号 → Excel 列字母（0→A、26→AA）。"""
+    letters = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _table_html(rows: list[list[str]], *, truncated: bool, **kwargs: Any) -> str:
+    """渲染 `<table>`（无样式路线，csv 与超大 xlsx 用）。
+
+    `col_widths` / `row_heights` 可选：给定时输出 `<colgroup>` 与 `height`，
+    这样即便拿不到单元格样式，表格也不会退化成"所有列等宽"。
+    """
+    col_widths: list[int] = kwargs.get("col_widths") or []
+    row_heights: list[int] = kwargs.get("row_heights") or []
     parts = ['<table class="dsj-sheet">']
-    for row in rows:
-        parts.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>")
+    if col_widths:
+        parts.append("<colgroup>")
+        for w in col_widths:
+            parts.append(f'<col style="width:{w}px">' if w else "<col>")
+        parts.append("</colgroup>")
+    for ridx, row in enumerate(rows):
+        h = row_heights[ridx] if ridx < len(row_heights) else 0
+        row_attr = f' style="height:{h}px"' if h else ""
+        parts.append(f"<tr{row_attr}>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>")
     parts.append("</table>")
     if truncated:
         parts.append(f'<p class="dsj-sheet-truncated">仅预览前 {RENDER_MAX_ROWS} 行 / {RENDER_MAX_COLS} 列</p>')
     return "".join(parts)
 
 
+def _sheet_html_styled(ws: Any) -> tuple[str, bool]:
+    """带样式的 sheet 渲染（P0：合并单元格 / 列宽 / 行高 / 粗体 / 字号 / 颜色 / 对齐 / 数字格式）。
+
+    ⚠️ 一切都经白名单：单元格文本 `_safe_cell`、CSS 只出固定属性、合并区域只出整数坐标。
+    """
+    # 合并单元格：左上角格承载内容，其余格在 HTML 里**不输出**（用 colspan/rowspan 占位）
+    covered: set[tuple[int, int]] = set()
+    spans: dict[tuple[int, int], tuple[int, int]] = {}
+    try:
+        for rng in ws.merged_cells.ranges:
+            min_col, min_row = int(rng.min_col), int(rng.min_row)  # 1 基
+            max_col, max_row = int(rng.max_col), int(rng.max_row)
+            rowspan = max_row - min_row + 1
+            colspan = max_col - min_col + 1
+            if rowspan > 1 or colspan > 1:
+                spans[(min_row, min_col)] = (rowspan, colspan)
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    if (r, c) != (min_row, min_col):
+                        covered.add((r, c))
+    except Exception:  # noqa: BLE001 - 合并信息坏了就当没有
+        spans, covered = {}, set()
+
+    max_row = min(int(ws.max_row or 0), RENDER_MAX_ROWS)
+    max_col = min(int(ws.max_column or 0), RENDER_MAX_COLS)
+    truncated = (ws.max_row or 0) > RENDER_MAX_ROWS or (ws.max_column or 0) > RENDER_MAX_COLS
+
+    # 列宽 / 行高（Excel 里是 0 基字母 → dimension，行号 1 基）
+    col_widths: list[int] = []
+    for ci in range(max_col):
+        dim = ws.column_dimensions.get(_col_letters(ci)) if hasattr(ws, "column_dimensions") else None
+        col_widths.append(_col_width_px(getattr(dim, "width", None)) if dim is not None else 0)
+    row_heights: list[int] = []
+    for ri in range(1, max_row + 1):
+        dim = ws.row_dimensions.get(ri) if hasattr(ws, "row_dimensions") else None
+        row_heights.append(_row_height_px(getattr(dim, "height", None)) if dim is not None else 0)
+
+    parts = ['<table class="dsj-sheet">']
+    if any(col_widths):
+        parts.append("<colgroup>")
+        for w in col_widths:
+            parts.append(f'<col style="width:{w}px">' if w else "<col>")
+        parts.append("</colgroup>")
+
+    for ri in range(1, max_row + 1):
+        h = row_heights[ri - 1] if ri - 1 < len(row_heights) else 0
+        row_attr = f' style="height:{h}px"' if h else ""
+        cells_html: list[str] = []
+        for ci in range(1, max_col + 1):
+            if (ri, ci) in covered:
+                continue  # 被上方/左侧的合并区吃掉
+            cell = ws.cell(row=ri, column=ci)
+            text = _format_number(cell.value, getattr(cell, "number_format", None))
+            css = _cell_css(cell)
+            rowspan, colspan = spans.get((ri, ci), (1, 1))
+            attrs = []
+            if colspan > 1:
+                attrs.append(f'colspan="{colspan}"')
+            if rowspan > 1:
+                attrs.append(f'rowspan="{rowspan}"')
+            if css:
+                attrs.append(f'style="{css}"')  # css 只含白名单字面量，无引号字符
+            cells_html.append(f"<td{' ' + ' '.join(attrs) if attrs else ''}>{text}</td>")
+        parts.append(f"<tr{row_attr}>" + "".join(cells_html) + "</tr>")
+    parts.append("</table>")
+    if truncated:
+        parts.append(f'<p class="dsj-sheet-truncated">仅预览前 {RENDER_MAX_ROWS} 行 / {RENDER_MAX_COLS} 列</p>')
+    return "".join(parts), truncated
+
+
+def _sheet_html_plain(ws: Any) -> tuple[str, bool]:
+    """**无样式**快速路径（`read_only=True`）：超大表格用，只出文本，避免吃内存。"""
+    rows: list[list[str]] = []
+    truncated = False
+    for idx, raw in enumerate(ws.iter_rows(values_only=True)):
+        if idx >= RENDER_MAX_ROWS:
+            truncated = True
+            break
+        cells = list(raw[:RENDER_MAX_COLS])
+        if len(raw) > RENDER_MAX_COLS:
+            truncated = True
+        while cells and cells[-1] is None:  # 去掉行尾空列，否则每行都是 100 个空格子
+            cells.pop()
+        rows.append([_safe_cell(c) for c in cells])
+    return _table_html(rows, truncated=truncated), truncated
+
+
 def render_xlsx(data: bytes) -> list[dict[str, Any]]:
-    """xlsx → 每个 sheet 一段 HTML。`read_only=True, data_only=True`（只读缓存值，不执行公式）。"""
+    """xlsx → 每个 sheet 一段 HTML（含样式，docs/20a §3.1 P0）。
+
+    **两条路线**（`XLSX_STYLE_MAX_BYTES` 为分界）：
+    - `≤ 8MB`：`read_only=False` —— 只有非只读模式才拿得到 `merged_cells` / `column_dimensions` /
+      `cell.font` 等样式对象，这是"能看样式"的前提；
+    - `> 8MB`：`read_only=True` —— 样式全丢，只保证不 OOM 且能看数据（与旧行为一致）。
+
+    `data_only=True` 两条路线都一样：公式只显示**缓存值**（上一次在 Excel 里保存时的计算结果）。
+    """
     from openpyxl import load_workbook
 
+    styled = len(data) <= XLSX_STYLE_MAX_BYTES
     try:
-        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        wb = load_workbook(io.BytesIO(data), read_only=not styled, data_only=True)
     except Exception as exc:  # noqa: BLE001 - 文件损坏 / 非 xlsx
         raise AppError("RENDER_FAILED", "表格文件无法解析（可能已损坏或不是真正的 xlsx）", 422,
                        {"reason": type(exc).__name__}) from exc
     out: list[dict[str, Any]] = []
     try:
         for ws in wb.worksheets:
-            rows: list[list[str]] = []
-            truncated = False
-            for idx, raw in enumerate(ws.iter_rows(values_only=True)):
-                if idx >= RENDER_MAX_ROWS:
-                    truncated = True
-                    break
-                cells = list(raw[:RENDER_MAX_COLS])
-                if len(raw) > RENDER_MAX_COLS:
-                    truncated = True
-                while cells and cells[-1] is None:  # 去掉行尾空列，否则每行都是 100 个空格子
-                    cells.pop()
-                rows.append([_safe_cell(c) for c in cells])
-            out.append({"name": html.escape(str(ws.title), quote=True), "html": _table_html(rows, truncated=truncated),
-                        "truncated": truncated, "rows": len(rows)})
+            try:
+                if styled:
+                    sheet_html, truncated = _sheet_html_styled(ws)
+                else:
+                    sheet_html, truncated = _sheet_html_plain(ws)
+            except Exception as exc:  # noqa: BLE001 - 某张表样式异常不能连累其它表
+                logger.warning("xlsx sheet 渲染异常 sheet=%s: %s", getattr(ws, "title", "?"), type(exc).__name__)
+                sheet_html, truncated = _table_html([["（该工作表预览失败）"]], truncated=False), False
+            out.append({"name": html.escape(str(ws.title), quote=True), "html": sheet_html,
+                        "truncated": truncated, "styled": styled})
     finally:
         try:
             wb.close()

@@ -81,9 +81,15 @@ class TestKind:
     def test_macro_always_binary(self, name):
         assert svc.classify(name)[1] == "binary"
 
-    @pytest.mark.parametrize("name", ["a.pptx", "a.odt", "a.ods", "a.odp"])
+    # ⚠️ `pptx` 已于 2026-12-11 移出（docs/20a P2：前端 `PptxViewer.vue` 能预览），
+    # 只有 ODF 容器仍归 `binary`（没有可用渲染路线）。
+    @pytest.mark.parametrize("name", ["a.odt", "a.ods", "a.odp"])
     def test_office_containers_binary(self, name):
         assert svc.classify(name)[1] == "binary"
+
+    def test_pptx_is_preview(self):
+        """pptx 归 preview 档（前端 pptx-preview 渲染），**不再只下载**。"""
+        assert svc.classify("a.pptx")[1] == "preview"
 
     def test_csv_is_preview(self):
         assert svc.classify("a.csv") == ("csv", "preview")

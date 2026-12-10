@@ -36,9 +36,19 @@ ACT_EDIT = "proj.doc.edit"
 ACT_DELETE = "proj.doc.delete"
 
 # 预览端点安全响应头（docs/20 §5.7：预览 = 攻击面扩大）
+#
+# ⚠️ **不能加 `Content-Security-Policy: sandbox`**（2026-12-10 用户实测：「2020年下半年上午试卷.pdf」打不开）。
+# `sandbox`（不带任何 allow-*）会把文档丢进**不透明源**，浏览器内置 PDF 阅读器在那里渲染不稳：
+# 表现为白框或直接触发下载。这条与 `filename=` 的 ascii 兜底名是两个独立成因，**必须一起修才对**
+# （见 `document_service.content_disposition` 的 inline 分支与 docs/20a §3.3.2）。
+#
+# 现在改用的策略**不劫持源**（不加 sandbox），但把能"执行/外连"的路都掐死：
+# - 内联图片（docx 正文里的 base64 图）要 `img-src data: blob:`；
+# - docx 的排版是内联 style，要 `style-src 'unsafe-inline'`（只影响样式，不影响脚本）；
+# - 不要脚本、不要表单、不要插件（PDF 阅读器是浏览器内建能力，不受 `object-src` 影响）。
 _SAFE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": "sandbox",
+    "Content-Security-Policy": "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "private, max-age=60",
 }
@@ -363,8 +373,12 @@ def raw_document(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_project_action(ACT_DOWNLOAD)),
 ) -> StreamingResponse:
-    """内联字节（预览用）：`Content-Disposition: inline` + `X-Content-Type-Options: nosniff`
-    + `Content-Security-Policy: sandbox`（docs/20 §5.7 / 任务要求 8）。"""
+    """内联字节（预览用）：`Content-Disposition: inline`（**只发 `filename*=`**）+
+    `X-Content-Type-Options: nosniff` + 不劫持源的 CSP（**不是 `sandbox`**，原因见 `_SAFE_HEADERS`）。
+
+    ⚠️ 这两个头是"PDF 能不能在弹窗里显示"的**唯一决定因素**，改任何一个都会让专项文档与
+    任务附件（`/files/{id}/raw`）表现不一致；回归用例见 `tests/test_project_doc_preview.py`。
+    """
     fp, doc, mime = svc.open_document_stream(db, doc_id, current, count_download=False)
     db.commit()
     headers = {

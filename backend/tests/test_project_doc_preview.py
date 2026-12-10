@@ -203,7 +203,10 @@ class TestRenderEdge:
         render = svc.doc_kinds_payload()["render"]
         # docx 改走服务端渲染（原 `client_mammoth` 前端从未接入 mammoth → 等于没人处理）
         assert render["docx"] == "server_html"
-        for ext in ("pptx", "odt", "ods", "odp"):
+        # ⚠️ 2026-12-11（docs/20a P2）：pptx 改为 `client_pptx`（前端 pptx-preview 渲染），
+        # 不再是 `none`；ODF 三个容器仍没有渲染路线，保持 `none`。
+        assert render["pptx"] == "client_pptx"
+        for ext in ("odt", "ods", "odp"):
             assert render[ext] == "none"
         assert render["xlsx"] == "server_html" and render["csv"] == "server_html"
 

@@ -30,9 +30,57 @@
           ⚠️ 必须 `canEdit && docEditable`：`canEdit` 只表示"这个人在本专项有 edit 能力"，
           不表示"这个**文件类型**能编辑"。只用前者会让 xlsx/csv（可预览档）在预览窗里
           出现「编辑」按钮，点下去编辑器又打不开（用户实测反馈的 bug）。
+          任务附件（`source='file'`）**永远只读**，压根不显示编辑按钮（§3.23.10 明确不做在线编辑）。
         -->
-        <el-button v-if="canEdit && docEditable" size="small" type="primary" plain :icon="EditPen" @click="$emit('edit', doc)">编辑</el-button>
+        <el-button v-if="source === 'project' && canEdit && docEditable" size="small" type="primary" plain :icon="EditPen" @click="$emit('edit', doc)">编辑</el-button>
         <el-button size="small" :icon="Download" :loading="downloading" @click="onDownload">下载</el-button>
+      </div>
+
+      <!--
+        ================================================================ 客户端渲染档（docs/20a P1/P2）
+        三个渲染器都是**懒加载**（`defineAsyncComponent`）：Excel/PPT/PDF 的解析库加起来接近 2MB，
+        静态 import 会拖慢所有页面的首屏，而"点开一个附件"是低频操作。
+
+        统一契约：`blob` 由本弹窗负责取（带 token），组件只管渲染；渲染失败一律 `@error` → 降级。
+        **降级链**（每一档都必须让用户有路可走）：
+          Word  客户端 docx-preview → 失败/超时 → 服务端 `render_docx`（"内容模式"） → 下载
+          Excel 客户端 exceljs       → 失败/超时 → 服务端 `render_xlsx`（含样式基线） → 下载
+          PPT   客户端 pptx-preview  → 失败/超时 → 下载（服务端没有 PPT 渲染器）
+          PDF   客户端 pdfjs         → 能力不支持 → 原生 iframe → 下载
+      -->
+      <div v-if="mode === 'docx-client'" class="dp-client">
+        <div v-if="clientWarn" class="dp-trunc">
+          <el-alert type="warning" :closable="false" show-icon :title="clientWarn" />
+        </div>
+        <AsyncDocxViewer v-if="clientBlob" :blob="clientBlob" :filename="doc.name" @error="onClientError('docx')" />
+        <div v-else class="dp-center"><el-icon class="is-loading"><Loading /></el-icon> 文档加载中…</div>
+        <div class="dp-note text-3">
+          Word 分页预览（docx-preview）；页眉页脚/文本框/批注可能与本机 Word 有差异，以「下载」为准。
+        </div>
+      </div>
+
+      <div v-else-if="mode === 'sheet-client'" class="dp-client">
+        <div v-if="clientWarn" class="dp-trunc">
+          <el-alert type="warning" :closable="false" show-icon :title="clientWarn" />
+        </div>
+        <AsyncExcelViewer v-if="clientBlob" :blob="clientBlob" :filename="doc.name" height="66vh" @error="onClientError('xlsx')" />
+        <div v-else class="dp-center"><el-icon class="is-loading"><Loading /></el-icon> 表格加载中…</div>
+      </div>
+
+      <div v-else-if="mode === 'pptx-client'" class="dp-client">
+        <div v-if="clientWarn" class="dp-trunc">
+          <el-alert type="warning" :closable="false" show-icon :title="clientWarn" />
+        </div>
+        <AsyncPptxViewer v-if="clientBlob" :blob="clientBlob" :filename="doc.name" height="70vh" @error="onClientError('pptx')" />
+        <div v-else class="dp-center"><el-icon class="is-loading"><Loading /></el-icon> 演示文稿加载中…</div>
+      </div>
+
+      <div v-else-if="mode === 'pdf-client'" class="dp-client">
+        <div v-if="clientWarn" class="dp-trunc">
+          <el-alert type="warning" :closable="false" show-icon :title="clientWarn" />
+        </div>
+        <AsyncPdfViewer v-if="clientBlob" :blob="clientBlob" height="72vh" @error="onClientError('pdf')" />
+        <div v-else class="dp-center"><el-icon class="is-loading"><Loading /></el-icon> PDF 加载中…</div>
       </div>
 
       <!-- 服务端渲染的表格：多 sheet 切换 -->
@@ -74,12 +122,17 @@
       </div>
 
       <!-- 图片 / PDF / HTML：走鉴权 blob（严禁 iframe src 直连 API） -->
+      <!--
+        `source='file'`（任务附件）必须换成 `/files/{id}/raw`：文档库的 `/documents/{id}/raw`
+        走 `project._capability()` 鉴权，任务附件走 `file.can_read()`，**两套鉴权不能互换**
+        （docs/19 §3.23.4 / 20a §4.1）——拿错端点就是 403。
+      -->
       <AuthBlobFrame
         v-else-if="mode === 'blob'"
         :key="`${doc.id}-${reloadKey}`"
         :mime="doc.mime || ''"
         :filename="doc.name"
-        :url="`/documents/${doc.id}/raw`"
+        :url="source === 'file' ? `/files/${doc.id}/raw` : `/documents/${doc.id}/raw`"
         height="72vh"
         :mode="doc.ext === 'pdf' ? 'pdf' : undefined"
         @error="onBlobError"
@@ -115,14 +168,16 @@
 <script setup lang="ts">
 import { Download, EditPen, Loading } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 
-import { errorMessage } from '@/api/http'
+import { downloadFile, errorMessage } from '@/api/http'
 import {
   downloadDocument,
   fetchDocumentBlob,
+  fetchFileBlob,
   getDocumentText,
   renderDocumentHtml,
+  renderFileHtml,
   type ProjectDocument,
   type SheetHtml,
 } from '@/api/project'
@@ -142,6 +197,18 @@ import {
 } from '@/views/project/components/docMeta'
 
 /**
+ * 三个客户端渲染器**懒加载**（docs/20a P1/P2）。
+ *
+ * ⚠️ 必须用 `defineAsyncComponent` 而不是静态 import：`exceljs`（~1MB）+ `pptx-preview`（含自带
+ * echarts 5）+ `pdfjs-dist`（worker ~1.4MB）+ `docx-preview` 加起来接近 3MB，静态引入会让
+ * **所有页面**的首屏都背上这个体积，而点开附件是低频操作。Vite 会自动把它们切成独立 chunk。
+ */
+const AsyncDocxViewer = defineAsyncComponent(() => import('@/components/common/DocxViewer.vue'))
+const AsyncExcelViewer = defineAsyncComponent(() => import('@/components/common/ExcelViewer.vue'))
+const AsyncPptxViewer = defineAsyncComponent(() => import('@/components/common/PptxViewer.vue'))
+const AsyncPdfViewer = defineAsyncComponent(() => import('@/components/common/PdfViewer.vue'))
+
+/**
  * 专项文档预览器（docs/20 §6.4 统一链路）。
  *
  * | 情况 | 渲染方式 |
@@ -152,15 +219,36 @@ import {
  * | `render=client_mammoth`（docx，mammoth 未接入）/ `none` | 友好提示「暂不支持在线预览，请下载」+ 下载按钮 |
  * | 失败 / 超限 | 降级为下载，**带提示**（不静默） |
  *
- * 所有字节都经 `api/project.ts` 的鉴权函数取得；objectURL 的生命周期在 `AuthBlobFrame`
+ * **第二处消费方：任务附件（docs/19 §3.23 F5 / 20a §4.1，`source='file'`）**
+ * 同一套渲染器服务两个"文件来源"，但它们**不是同一个资源**，字节端点与鉴权都不同：
+ *
+ * | | 文档库 `source='project'`（默认） | 任务附件 `source='file'` |
+ * |---|---|---|
+ * | 字节 | `/documents/{id}/raw`（专项成员 `_capability()`） | `/files/{id}/raw`（`file.can_read()`） |
+ * | 文本 | `/documents/{id}/content`（编码探测，需 edit 能力）→ 失败回退 blob | **只能** `/files/{id}/raw` → `blob.text()` |
+ * | 表格 / Word | `/documents/{id}/render/html`（服务端渲染） | 无对应接口 → 提示"暂不支持在线预览，请下载查看" |
+ * | 编辑 | 有（`edit` 能力 + 可编辑档） | 永远没有（§3.23.10） |
+ *
+ * ⚠️ 文本**绝不能**挪用到 `/documents/{id}/content`：它要 `edit` 能力，任务附件没有，
+ * 而且用文件 id 去查文档只会 404（§3.23.5 坑 3）。
+ * 所有字节都经 `api/http.ts` 的鉴权实例取得；objectURL 的生命周期在 `AuthBlobFrame`
  * 内部释放，文本模式取完即 `blob.text()`，不留 objectURL。
  */
-const props = defineProps<{
-  modelValue: boolean
-  doc: ProjectDocument | null
-  /** 是否可进入编辑（由父页面按 `capabilities.edit` 计算） */
-  canEdit?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean
+    /** 文档库用 `ProjectDocument`；任务附件由 `AttachmentList` 适配成同形状的轻量对象 */
+    doc: ProjectDocument | null
+    /** 是否可进入编辑（由父页面按 `capabilities.edit` 计算） */
+    canEdit?: boolean
+    /**
+     * 文件来源：`project` 文档库（默认，行为与改造前**逐行一致**）/ `file` 任务附件（`file_object`）。
+     * 默认值必须是 `'project'`——文档库那些调用点一个都没传这个 prop。
+     */
+    source?: 'project' | 'file'
+  }>(),
+  { canEdit: false, source: 'project' },
+)
 
 /** 当前文档这个**文件类型**是否可编辑（与 `canEdit` 权限位是两件事：xlsx 可预览不可编辑） */
 const docEditable = computed(() => canEditDoc(props.doc))
@@ -174,7 +262,45 @@ const visible = computed({
   set: (v: boolean) => emit('update:modelValue', v),
 })
 
-type Mode = 'blob' | 'sheet' | 'doc' | 'text' | 'unsupported' | 'failed' | 'idle'
+type Mode =
+  | 'blob'
+  | 'sheet'
+  | 'doc'
+  | 'text'
+  | 'unsupported'
+  | 'failed'
+  | 'idle'
+  // 客户端渲染档（docs/20a P1/P2）：懒加载组件自己解析文件，失败降级到上面的服务端档
+  | 'docx-client'
+  | 'sheet-client'
+  | 'pptx-client'
+  | 'pdf-client'
+
+/** 客户端渲染器要的字节（带 token 取回；失效 / 关闭时释放） */
+const clientBlob = ref<Blob | null>(null)
+/** 降级提示（只在"客户端档失败过"时显示，正常用户看不到） */
+const clientWarn = ref('')
+
+/**
+ * 取客户端渲染器需要的字节。
+ *
+ * 文档库走 `/documents/{id}/raw`、任务附件走 `/files/{id}/raw`——**两套鉴权不可互换**
+ * （`_capability()` vs `file.can_read`）。这里统一用「当前 `source`」决定端点，
+ * 客户端渲染器本身不关心来源，只吃 blob。
+ */
+async function loadClientBlob(doc: ProjectDocument, my: number) {
+  clientBlob.value = null
+  try {
+    const blob = props.source === 'file' ? await fetchFileBlob(doc.id) : await fetchDocumentBlob(doc.id)
+    if (my !== seq || disposed) return
+    clientBlob.value = blob
+  } catch (e) {
+    if (my !== seq || disposed) return
+    // 取字节失败等价于"渲染失败"：交给同一条降级链，别让用户停在转圈
+    clientWarn.value = `文件读取失败（${errorMessage(e)}），已改用备用预览。`
+    onClientError(doc.ext === 'docx' ? 'docx' : doc.ext === 'xlsx' ? 'xlsx' : doc.ext === 'pptx' ? 'pptx' : 'pdf')
+  }
+}
 const mode = ref<Mode>('idle')
 const sheets = ref<SheetHtml[]>([])
 const limits = ref<{ max_rows: number; max_cols: number } | undefined>(undefined)
@@ -197,6 +323,7 @@ let seq = 0
 const fallbackTitle = computed(() => (mode.value === 'failed' ? '预览失败' : '该格式暂不支持在线预览'))
 const fallbackSub = computed(() => {
   if (mode.value === 'failed') return failMsg.value || '文件读取失败，可能已损坏或超出在线预览上限，请下载查看。'
+  if (props.source === 'file') return `该格式暂不支持在线预览，请下载查看「${props.doc?.name || ''}」。`
   return `「${extLabel(props.doc)}」文件需要下载后用本地软件打开。`
 })
 
@@ -207,27 +334,99 @@ function kindTagType(k: string): 'primary' | 'success' | 'warning' | 'info' {
   return 'info'
 }
 
-/** 依据后端口径决定渲染方式 */
+/**
+ * 依据后端口径决定渲染方式（docs/20a P1/P2 之后的完整链路）。
+ *
+ * **优先级**：客户端渲染器优先（真样式/真分页）→ 失败降级服务端（内容级）→ 下载。
+ * 这样"有能力的浏览器看到最好的效果，老浏览器/坏文件也不会白屏"。
+ */
 function resolveMode(doc: ProjectDocument | null): Mode {
   if (!doc) return 'idle'
   if (!canPreviewDoc(doc)) return 'unsupported'
+  const ext = extNorm(doc.ext)
   const render = renderOfDoc(doc)
-  // Word 文档：服务端同样走 `render/html`（返回 `sheets[0].html` 为**正文 HTML**），
-  // 但**不能用表格的 sheet 分支**——那会多一个无意义的 tab、底部还写着"Excel 公式"的注释，
-  // 而且 `.dp-sheet` 的样式是按表格单元格做的（含边框/nowrap），Word 正文会被挤成一行行。
+  // ① 客户端渲染档（懒加载组件，失败会自动降级，见 `onClientError()`）
+  //    docx 用 docx-preview 是为了**分页与样式**（服务端渲染器只出内容流，样式表整张忽略）
+  if (ext === 'docx') return 'docx-client'
+  //    xlsx 用 exceljs：比服务端基线更接近 Excel（行内富文本、更真实的列宽/换行）
+  if (ext === 'xlsx' || render === 'server_html' && ext === 'xlsx') return 'sheet-client'
+  //    pptx **只能**走客户端：服务端没有 PPT 渲染器（`RENDER['pptx'] = 'client_pptx'`）
+  if (ext === 'pptx' || render === 'client_pptx') return 'pptx-client'
+  //    pdf 用 pdfjs：内网老浏览器可能没有内置阅读器（P1 兜底）
+  if (ext === 'pdf') return 'pdf-client'
+  // ② 服务端渲染档（csv 没有客户端解析器，且它是纯文本表格，服务端够用）
   if (render === 'server_html') {
-    if (extNorm(doc.ext) === 'docx') return 'doc'
+    if (ext === 'docx') return 'doc'
     return 'sheet'
   }
   // 文本档必须最先判定：字典里文本没有 `render` 条目（= 'none'），不能落到 `unsupported`
   if (isTextKind(doc)) return 'text'
   if (render === 'editable') return 'text'
-  // 图片 / PDF：鉴权 blob → 浏览器原生渲染
+  // 图片 / 其它 native：鉴权 blob → 浏览器原生渲染
   if (isImageDoc(doc) || extNorm(doc?.ext) === 'pdf') return 'blob'
   if (render === 'native') return 'blob'
   return 'unsupported'
 }
 
+/**
+ * 任务附件（`source='file'`）的渲染方式。
+ *
+ * 与服务端渲染的差别只在数据来源（`/files/{id}/raw|render/html`），**模式判定完全共用**——
+ * 两处若各判一套，就会出现"专项能看、任务只能下载"（docs/20a §4.1 明令禁止）。
+ *
+ * ⚠️ 这里**不重算**"能不能预览"，那份矩阵在 `utils/docIcon.attachKind()`，两处必须同口径：
+ * 那边返回 `download` 的格式（doc / xls / 压缩包），`AttachmentList` 根本不会打开本弹窗。
+ */
+function resolveFileMode(doc: ProjectDocument | null): Mode {
+  if (!doc) return 'idle'
+  return resolveMode(doc)
+}
+
+/**
+ * 客户端渲染器失败 → **降级**（P1/P2 的降级链，不允许白屏）。
+ *
+ * | 失败的是 | 降级到 |
+ * |---|---|
+ * | Word（docx-preview） | 服务端 `render_docx`「内容模式」（正文/表格/图片都在，只丢分页与样式） |
+ * | Excel（exceljs）    | 服务端 `render_xlsx`（合并/列宽/粗体/数字格式基线） |
+ * | PDF（pdfjs）        | 原生 `<iframe>` blob（新版浏览器内置阅读器）→ 它再失败就整体 `failed` |
+ * | PPT（pptx-preview） | 只能下载——服务端**没有** PPT 渲染器 |
+ *
+ * 降级一次后若再失败，`mode` 会落到 `failed`（带原因 + 下载按钮），**不会来回弹**。
+ */
+function onClientError(kind: 'docx' | 'xlsx' | 'pdf' | 'pptx') {
+  clientBlob.value = null
+  if (kind === 'docx') {
+    clientWarn.value = 'Word 客户端渲染失败，已降级为「内容模式」（无分页/样式差异）。'
+    mode.value = 'doc'
+    void loadSheets(props.doc as ProjectDocument)
+    return
+  }
+  if (kind === 'xlsx') {
+    clientWarn.value = '表格客户端渲染失败，已降级为服务端基线预览（样式可能有差异）。'
+    mode.value = 'sheet'
+    void loadSheets(props.doc as ProjectDocument)
+    return
+  }
+  if (kind === 'pdf') {
+    clientWarn.value = '当前浏览器不支持 PDF.js 预览，已改用浏览器内置阅读器。'
+    mode.value = 'blob'
+    return
+  }
+  // pptx：没有任何服务端兜底，直接给"下载"路径
+  mode.value = 'failed'
+  failMsg.value = '该 PPT 无法在线解析（可能文件损坏或版本过新），请下载后用 PowerPoint 打开。'
+}
+
+/**
+ * 文本预览：`source='file'`（任务附件）**只能**走 `GET /files/{id}/raw` + `blob.text()`
+ * （§3.23.5 坑 3：`/documents/{id}/content` 要 `edit` 能力、且按文档 id 查，拿文件 id 只会 404）；
+ * 文档库维持原样（`/documents/{id}/content` 带编码探测 → 失败回退鉴权 blob）。
+ *
+ * 字节统一经 `fetchFileBlob` / `fetchDocumentBlob`（`api/http.ts` 的鉴权实例，自动带 token），
+ * **禁止**把 `/api/v1/files/{id}` 写进 `<img src>` / `<iframe src>`：原生请求不带 token
+ * → 401 → 拦截器判"会话过期"跳登录。
+ */
 async function loadText(doc: ProjectDocument) {
   const my = ++seq
   textLoading.value = true
@@ -235,19 +434,27 @@ async function loadText(doc: ProjectDocument) {
   textContent.value = ''
   textTruncated.value = false
   try {
-    // 优先走 `GET /documents/{id}/content`：它做了编码探测（utf-8 → gb18030）与 BOM/换行处理，
-    // 中文文本不会乱码。但该接口需要 `edit` 能力（只读成员/viewer 会被 403）→ 回退鉴权 blob。
     let raw = ''
-    try {
-      const content = await getDocumentText(doc.id)
-      if (my !== seq || disposed) return
-      raw = content.text || ''
-      textTruncated.value = !!content.truncated || raw.length > TEXT_PREVIEW_MAX
-    } catch {
-      const blob = await fetchDocumentBlob(doc.id)
+    if (props.source === 'file') {
+      // 任务附件**只有** `/files/{id}/raw` 一条路（§3.23.5 坑 3：content 接口要 edit 能力且按文档 id 查）
+      const blob = await fetchFileBlob(doc.id)
       if (my !== seq || disposed) return
       raw = await blob.text()
       textTruncated.value = raw.length > TEXT_PREVIEW_MAX
+    } else {
+      // 优先走 `GET /documents/{id}/content`：它做了编码探测（utf-8 → gb18030）与 BOM/换行处理，
+      // 中文文本不会乱码。但该接口需要 `edit` 能力（只读成员/viewer 会被 403）→ 回退鉴权 blob。
+      try {
+        const content = await getDocumentText(doc.id)
+        if (my !== seq || disposed) return
+        raw = content.text || ''
+        textTruncated.value = !!content.truncated || raw.length > TEXT_PREVIEW_MAX
+      } catch {
+        const blob = await fetchDocumentBlob(doc.id)
+        if (my !== seq || disposed) return
+        raw = await blob.text()
+        textTruncated.value = raw.length > TEXT_PREVIEW_MAX
+      }
     }
     if (my !== seq || disposed) return
     textContent.value = raw.length > TEXT_PREVIEW_MAX ? raw.slice(0, TEXT_PREVIEW_MAX) : raw
@@ -262,7 +469,9 @@ async function loadText(doc: ProjectDocument) {
 async function loadSheets(doc: ProjectDocument) {
   const my = ++seq
   try {
-    const res = await renderDocumentHtml(doc.id)
+    // `source='file'` 走任务附件的渲染端点（同一个渲染器、同样的响应结构），
+    // 文档库仍走 `/documents/{id}/render/html`——两套鉴权不可互换（docs/19 §3.23.4）。
+    const res = props.source === 'file' ? await renderFileHtml(doc.id) : await renderDocumentHtml(doc.id)
     if (my !== seq || disposed) return
     if (!res.supported || !res.sheets?.length) {
       // 服务端明确不支持 / 渲染失败：降级为下载，**必须有提示**
@@ -276,7 +485,7 @@ async function loadSheets(doc: ProjectDocument) {
   } catch (e) {
     if (my !== seq || disposed) return
     mode.value = 'failed'
-    failMsg.value = `表格渲染失败：${errorMessage(e)}。请下载查看。`
+    failMsg.value = `渲染失败：${errorMessage(e)}。请下载查看。`
   }
 }
 
@@ -285,26 +494,41 @@ function init() {
   if (!doc || !props.modelValue) return
   sheets.value = []
   failMsg.value = ''
-  const m = resolveMode(doc)
+  clientWarn.value = ''
+  clientBlob.value = null
+  const m = props.source === 'file' ? resolveFileMode(doc) : resolveMode(doc)
   mode.value = m
+  // 客户端渲染档：先取字节，拿到后由懒加载组件自己渲染（失败 → `onClientError` 降级）
+  if (m === 'docx-client' || m === 'sheet-client' || m === 'pptx-client' || m === 'pdf-client') {
+    void loadClientBlob(doc, ++seq)
+    return
+  }
   if (m === 'sheet' || m === 'doc') void loadSheets(doc)
   else if (m === 'text') void loadText(doc)
 }
 
 watch(
-  () => [props.modelValue, props.doc?.id],
+  () => [props.modelValue, props.doc?.id, props.source],
   () => {
     if (props.modelValue) init()
   },
   { immediate: true },
 )
 
+/**
+ * 下载的端点必须跟着 `source` 走：`downloadDocument()` 固定打 `/documents/{id}/download`
+ * （文档库鉴权），拿任务附件 id 去打会 403/404。任务侧用 `file_object` 的
+ * `GET /files/{id}?download=1`（见 `http.ts` 的 `downloadFile`）。
+ */
 async function onDownload() {
   const doc = props.doc
   if (!doc) return
   downloading.value = true
   try {
-    await downloadDocument(doc.id, doc.name)
+    // `downloadFile`（任务附件）内部自己 catch 错误并 toast，返回值是 `Promise<void>`
+    // → 不判断成败；`downloadDocument`（文档库）失败会 reject → 由下面的 catch 兜。
+    if (props.source === 'file') await downloadFile(doc.id, doc.name)
+    else await downloadDocument(doc.id, doc.name)
     ElMessage.success(`已开始下载「${doc.name}」`)
   } catch (e) {
     ElMessage.error(`下载失败：${errorMessage(e)}`)

@@ -60,38 +60,18 @@
 
       <EmptyState v-if="!files.length" description="暂无附件（可上传截图、日志、导出的明细等）" :image-size="40" />
 
-      <div v-else class="file-list">
-        <div v-for="f in files" :key="f.id" class="file-item">
-          <AuthImage
-            v-if="f.is_image"
-            :file-id="f.id"
-            :preview-i-ds="imageIdList"
-            :preview-start="previewStart"
-            v-model:preview-visible="previewVisible"
-            fit="cover"
-            cls="thumb"
-          />
-          <el-icon v-else class="doc-icon"><Document /></el-icon>
-
-          <div class="file-meta">
-            <!-- 点击文件名 → 鉴权下载（直接 href 会 401） -->
-            <a class="fname" href="javascript:void(0)" @click="onOpen(f)">{{ f.name || `#${f.id}` }}</a>
-            <span class="text-3 fsize">{{ fmtSize(f.size) }}</span>
-          </div>
-
-          <!-- 图标按钮（查看大图 / 下载）用的是通用图标，没有 tooltip 就无文字线索 → 保留但走 DENSE 延迟 -->
-          <el-tooltip v-bind="TOOLTIP_DENSE" :content="f.is_image ? '查看大图' : '下载'" placement="top">
-            <el-button
-              size="small"
-              text
-              :icon="f.is_image ? View : Download"
-              :loading="downloading === f.id"
-              @click="onOpen(f)"
-            />
-          </el-tooltip>
-          <el-button v-if="editing" size="small" text type="danger" :icon="Delete" @click="removeExisting(f)">移除</el-button>
-        </div>
-      </div>
+      <!--
+        附件统一渲染（docs/19 §3.23 F6/F7）：图片缩略图、非图片彩色扩展名徽标，
+        点击「预览优先、不能预览才下载」。原来的通用 `<Document/>` 灰图标已删除
+        —— `.docx/.xlsx/.pdf/.zip` 长得一模一样，用户只能靠读文件名猜类型。
+      -->
+      <AttachmentList
+        v-else
+        :files="files"
+        variant="list"
+        :editable="editing"
+        @remove="removeExisting"
+      />
     </div>
 
     <!-- AI 评审弹窗（docs/19 §3.7.1）：仅「一键并入」才会写问题描述 -->
@@ -100,25 +80,25 @@
 </template>
 
 <script setup lang="ts">
-import { ChatDotRound, Delete, Document, Download, EditPen, MagicStick, Paperclip, View } from '@element-plus/icons-vue'
+import { ChatDotRound, EditPen, MagicStick, Paperclip } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import type { UploadFile } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 
-import { downloadFile, patch, upload } from '@/api/http'
+import { patch, upload } from '@/api/http'
 import { fmtDate } from '@/utils/format'
-import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
 import TaskProblemReview from '@/components/task/TaskProblemReview.vue'
-import { TOOLTIP_DELAY, TOOLTIP_DENSE } from '@/utils/tooltip'
+import { isImageAttachment } from '@/utils/docIcon'
+import { TOOLTIP_DELAY } from '@/utils/tooltip'
 
-export interface TaskFile {
-  id: number
-  name?: string
-  size?: number | null
-  is_image?: boolean
-  url: string
-}
+/**
+ * 任务附件的字段口径与 `AttachmentList` 的 `AttachmentFile` **完全一致**（同一份数据来源）。
+ * 这里用别名而不是再声明一遍接口：两处字段一旦分叉，`TaskOpsDetail` 传进来的
+ * `task.screenshots` 就会在类型上对不上（`url` 必填 vs 可选）。
+ */
+export type TaskFile = AttachmentFile
 
 export interface ProblemReviewInfo {
   status?: 'none' | 'completed'
@@ -179,9 +159,6 @@ const files = computed(() => {
   return [...(props.files || []).filter((f) => !removedIds.value.includes(f.id)), ...pendingFiles.value]
 })
 
-/** 可预览的图片 id 列表（AuthImage 内部再转 objectURL） */
-const imageIdList = computed(() => files.value.filter((f) => f.is_image).map((f) => f.id))
-
 watch(
   () => props.content,
   (v) => {
@@ -206,12 +183,18 @@ async function onPick(file: UploadFile) {
   if (!file.raw) return
   uploading.value = true
   try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>('/files', file.raw)
+    // `mime` 一并带回来：徽标/大图判定在 `AttachmentList` 里按 `name` + `mime` 兜底，
+    // 没有扩展名的文件（如导出时被截断的名字）靠 mime 才认得出是图片。
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
+      '/files',
+      file.raw,
+    )
     pendingFiles.value.push({
       id: res.id,
       name: res.filename || file.name,
       size: res.size ?? file.size,
       is_image: res.is_image ?? /^image\//.test(file.raw.type),
+      mime: res.mime || file.raw.type || null,
       url: `/api/v1/files/${res.id}`,
     })
   } catch {
@@ -221,30 +204,10 @@ async function onPick(file: UploadFile) {
   }
 }
 
-const downloading = ref<number | null>(null)
-/** 图片在线查看：控制 el-image 大图预览的开关 */
-const previewVisible = ref(false)
-const previewStart = ref(0)
-
-/** 图片 → 在线查看大图；非图片 → 下载（需求 2） */
-function onOpen(f: TaskFile) {
-  if (f.is_image) {
-    previewStart.value = Math.max(0, imageIdList.value.indexOf(f.id))
-    previewVisible.value = true
-    return
-  }
-  void onDownload(f)
-}
-
-async function onDownload(f: TaskFile) {
-  downloading.value = f.id
-  try {
-    await downloadFile(f.id, f.name)
-  } finally {
-    downloading.value = null
-  }
-}
-
+/**
+ * 移除附件（编辑态）：本次新传的直接从待提交列表里去掉，**已存在的**记为待删除，
+ * 保存时随 `remove_file_ids` 一起提交（后端才真正解绑）。
+ */
 function removeExisting(f: TaskFile) {
   if (pendingFiles.value.some((p) => p.id === f.id)) {
     pendingFiles.value = pendingFiles.value.filter((p) => p.id !== f.id)
@@ -252,6 +215,8 @@ function removeExisting(f: TaskFile) {
     removedIds.value.push(f.id)
   }
 }
+
+/** 可左右切换的图片 id（`AttachmentList` 内的 `AuthImage` 用它做 previewIds 定位） */
 
 async function save() {
   saving.value = true
@@ -340,61 +305,6 @@ function fmtSize(size?: number | null) {
 .count {
   font-weight: 400;
   margin-left: 2px;
-}
-
-.file-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.file-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: 4px;
-  background: var(--el-fill-color-lighter, #fafafa);
-}
-
-.thumb {
-  width: 30px;
-  height: 30px;
-  border-radius: 3px;
-  flex: 0 0 30px;
-  cursor: zoom-in;
-}
-
-.doc-icon {
-  font-size: 20px;
-  color: var(--el-text-color-secondary, #909399);
-  flex: 0 0 20px;
-}
-
-.file-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-
-.fname {
-  font-size: 12px;
-  color: var(--el-color-primary, #2f6bff);
-  text-decoration: none;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.fname:hover {
-  text-decoration: underline;
-}
-
-.fsize {
-  font-size: 11px;
-  flex: 0 0 auto;
 }
 
 .text-3 {

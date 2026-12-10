@@ -12,6 +12,7 @@
 import type { DocKind, DocRenderMode, ProjectDocument } from '@/api/project'
 import { useDocKindStore } from '@/stores/docKind'
 import { DOC_KINDS } from '@/utils/constants'
+import { docIcon as docIconOf } from '@/utils/docIcon'
 
 /** 图片类扩展名（`<img>` 渲染；SVG 也走 `<img>`——img 不执行脚本，docs/20 §5.7） */
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'])
@@ -58,7 +59,7 @@ export function isTextKind(doc: MaybeDoc): boolean {
 export function renderOfDoc(doc: MaybeDoc): DocRenderMode {
   if (!doc) return 'none'
   const r = doc?.render as DocRenderMode | undefined
-  if (r && ['native', 'editable', 'server_html', 'client_mammoth', 'none'].includes(r)) return r
+  if (r && ['native', 'editable', 'server_html', 'client_mammoth', 'client_pptx', 'none'].includes(r)) return r
   return (useDocKindStore().renderOf(doc?.ext) as DocRenderMode) || 'none'
 }
 
@@ -143,14 +144,14 @@ export function canPreviewDoc(doc: MaybeDoc): boolean {
   if (!doc || doc.in_trash === true) return false
   const ext = extNorm(doc.ext)
   const render = renderOfDoc(doc)
-  // ① 需要特殊渲染的（xlsx/csv）→ 服务端 HTML
-  if (render === 'server_html') return true
-  // ② 明确"不渲染"的（docx 未接 mammoth、pptx/odt/含宏容器）→ 只有下载
+  // ① 服务端 HTML（xlsx / csv / docx）与前端客户端渲染（pptx，docs/20a P2）→ 都能预览
+  if (render === 'server_html' || render === 'client_pptx') return true
+  // ② 明确"不渲染"的（odt/ods/odp、含宏容器等）→ 只有下载
   if (render === 'client_mammoth' || render === 'none') {
     // 但 `none` 也可能只是"默认渲染"（文本/图片/PDF 在字典里没有条目），继续往下判
     if (!(isTextKind(doc) || isImageDoc(doc) || ext === 'pdf')) return false
   }
-  // ③ 文本（editable 档）→ 只读渲染；图片 / PDF → 鉴权 blob + 浏览器内置
+  // ③ 文本（editable 档）→ 只读渲染；图片 / PDF → 鉴权 blob + 浏览器内置（pdf 另有 pdfjs 兜底）
   return isTextKind(doc) || isImageDoc(doc) || ext === 'pdf'
 }
 
@@ -159,17 +160,17 @@ export function canEditDoc(doc: MaybeDoc): boolean {
   return !!doc && !doc.in_trash && kindOfDoc(doc) === 'editable'
 }
 
-/** 文件图标：扩展示意 + 颜色类（表格/文档/图片/压缩包/文本/其他） */
+/**
+ * 文件图标：扩展示意 + 颜色类（表格/文档/图片/压缩包/文本/其他）。
+ *
+ * ⚠️ 实现已抽到 `@/utils/docIcon`（docs/19 §3.23 A3）：任务详情也要同一套徽标，
+ * 不该反向依赖专项页面的模块。**导出名与签名保持不变**，`ProjectDetailView` / `DocGrid` /
+ * `DocTrashDialog` 三处调用点零改动。这里改成 `function` 再转调（而不是纯 `export {...} from`），
+ * 是为了给 TypeScript 留下**局部绑定**：纯 re-export 的同名标识符没有本地声明，
+ * 避不避得开同名冲突全靠编译器版本，留个局部函数更稳。
+ */
 export function docIcon(doc: MaybeDoc): { text: string; cls: string } {
-  const e = extNorm(doc?.ext)
-  if (IMAGE_EXTS.has(e)) return { text: 'IMG', cls: 'i-img' }
-  if (e === 'pdf') return { text: 'PDF', cls: 'i-pdf' }
-  if (e === 'xlsx' || e === 'xls' || e === 'csv') return { text: 'XLS', cls: 'i-sheet' }
-  if (e === 'docx' || e === 'doc') return { text: 'DOC', cls: 'i-doc' }
-  if (e === 'pptx' || e === 'ppt') return { text: 'PPT', cls: 'i-ppt' }
-  if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(e)) return { text: 'ZIP', cls: 'i-zip' }
-  if (TEXT_EXTS.has(e)) return { text: e ? e.slice(0, 3).toUpperCase() : 'TXT', cls: 'i-txt' }
-  return { text: e ? e.slice(0, 3).toUpperCase() : 'FILE', cls: 'i-other' }
+  return docIconOf(doc)
 }
 
 /** 大小（B → KB/MB/GB），未知返回 `-` */

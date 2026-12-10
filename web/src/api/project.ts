@@ -26,7 +26,18 @@ export type LeaderPolicyValue = 'supervise' | 'assist'
 export type ProjectMemberRole = 'owner' | 'manager' | 'member' | 'viewer'
 export type ProjectMemberStatus = 'active' | 'pending' | 'left'
 export type DocKind = 'editable' | 'preview' | 'legacy' | 'binary'
-export type DocRenderMode = 'native' | 'editable' | 'server_html' | 'client_mammoth' | 'none'
+/**
+ * 渲染方式（后端 `GET /projects/doc-kinds` 的 `render` 字段，**唯一事实来源**）。
+ *
+ * - `server_html`：服务端渲染成 HTML（xlsx / csv / docx），前端只负责排版；
+ * - `client_pptx`：**前端**自己解析（`PptxViewer.vue` / pptx-preview），服务端没有 PPT 渲染器；
+ * - `native`：浏览器原生（图片 / PDF / HTML）；
+ * - `editable`：纯文本（只读 `<pre>` 或编辑器）；
+ * - `none`：没有可用的渲染路径，只下载。
+ *
+ * ⚠️ `client_mammoth` 是**历史值**（v1 计划用 mammoth 渲染 docx，最终没用），保留只为兼容老字典缓存。
+ */
+export type DocRenderMode = 'native' | 'editable' | 'server_html' | 'client_mammoth' | 'client_pptx' | 'none'
 export type PhaseStatusValue = 'planned' | 'active' | 'achieved' | 'closed'
 export type PhaseKindValue = 'phase' | 'maintenance'
 export type LockEol = 'lf' | 'crlf'
@@ -709,6 +720,41 @@ export async function fetchDocumentBlob(docId: number): Promise<Blob> {
 /** 取文档内容但不下载（用于"在线查看"）；等价于 {@link fetchDocumentBlob} 的语义别名 */
 export const fetchDocumentBytes = fetchDocumentBlob
 
+/**
+ * 取**任务附件**（`file_object`）字节：`GET /files/{id}/raw`（docs/19 §3.23.4 S1）。
+ *
+ * 为什么不复用 {@link fetchDocumentBlob}：文档库的 `/documents/{id}/raw` 走
+ * `project._capability()`（专项成员能力），任务附件走 `file.can_read()`（上传者 / 管理员 /
+ * 任务可见人）——**两套鉴权不可互换**（20a §4.1），拿文件 id 去打文档端点只会 404。
+ * 放在 `project.ts` 而不是新开 `api/files.ts`：这个函数唯一的调用方是
+ * `DocPreviewDialog` 的 `source='file'` 分支（与文档预览同一个文件、同一套 blob 约定），
+ * 单独建文件反而把"两处预览共用一条链路"的事实拆散了。
+ *
+ * 调用方负责 `URL.createObjectURL` / `blob.text()`，本函数不持有任何 URL。
+ */
+export async function fetchFileBlob(fileId: number): Promise<Blob> {
+  const resp = await http.get<Blob>(`/files/${fileId}/raw`, {
+    responseType: 'blob',
+    timeout: 120000,
+  })
+  await throwIfJsonError(resp.data)
+  return resp.data
+}
+
+/**
+ * 取**任务附件**（`file_object`）的服务端渲染结果：`GET /files/{id}/render/html`
+ * （docs/19 §3.23 补充：Word / Excel 只读预览）。
+ *
+ * 为什么不能复用 {@link renderDocumentHtml}：文档库端点走 `project._capability()` 鉴权、
+ * 吃的是"文档 id"；任务附件走 `file.can_read()`、吃"文件 id"，两套鉴权不可互换。
+ * 后端渲染代码是同一份（`document_service.render_docx/render_xlsx/render_csv`），
+ * 所以**响应结构完全同构**，前端渲染逻辑一行不用分叉。
+ */
+export async function renderFileHtml(fileId: number): Promise<RenderHtmlResult> {
+  const resp = await http.get<RenderHtmlResult>(`/files/${fileId}/render/html`, { timeout: 120000 })
+  return resp.data
+}
+
 /** 从 `Content-Disposition` 取文件名（`filename*=UTF-8''...` 优先，中文名才正确） */
 function filenameFromDisposition(cd: string | undefined, fallback: string): string {
   if (!cd) return fallback
@@ -974,7 +1020,22 @@ export interface DocKindsPayload {
   version_keep: number
   trash_days: number
   lock: DocLockConfig
-  features: { html_preview: boolean; lo_convert: boolean }
+  /**
+   * 前端渲染**能力位**（docs/20a §4）：前端按能力位决定用哪个渲染器，**不要按扩展名硬编码**。
+   * 后端加一个渲染器时只翻这里，前端无需发版即可感知。
+   */
+  features: {
+    html_preview: boolean
+    lo_convert: boolean
+    /** `PdfViewer.vue`（pdfjs-dist）是否可用 */
+    pdf_js?: boolean
+    /** 预留：客户端 docx 渲染器（当前 docx 走服务端） */
+    docx_client?: boolean
+    /** `PptxViewer.vue`（pptx-preview）是否可用 */
+    pptx_client?: boolean
+    /** `ExcelViewer.vue`（exceljs 高保真）是否可用 */
+    xlsx_client?: boolean
+  }
 }
 
 /** 文件类型三档字典（页面一般通过 `useDocKindStore()` 取缓存，不必直接调） */

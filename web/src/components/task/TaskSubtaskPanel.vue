@@ -137,30 +137,12 @@
             <span>{{ s.note }}</span>
           </div>
 
-          <!-- 附件 -->
+          <!--
+            附件（docs/19 §3.23 F8）：统一走 `AttachmentList`，非图片显示彩色扩展名徽标、
+            点击「预览优先」。原来的通用 `<Document/>` 灰图标已删除。
+          -->
           <div v-if="(s.files || []).length" class="step-files">
-            <div v-for="f in s.files" :key="f.id" class="sf-item">
-              <AuthImage
-                v-if="f.is_image"
-                :file-id="f.id"
-                :preview-i-ds="(s.files || []).filter((x) => x.is_image).map((x) => x.id)"
-                :preview-start="previewStart"
-                v-model:preview-visible="previewVisible"
-                fit="cover"
-                cls="sf-thumb"
-              />
-              <el-icon v-else class="sf-doc"><Document /></el-icon>
-              <a class="sf-name" href="javascript:void(0)" @click="onOpen(s, f)">{{ f.name || `#${f.id}` }}</a>
-              <el-tooltip v-bind="TOOLTIP_DENSE" :content="f.is_image ? '查看大图' : '下载'" placement="top">
-                <el-button
-                  size="small"
-                  text
-                  :icon="f.is_image ? View : Download"
-                  :loading="downloading === f.id"
-                  @click="onOpen(s, f)"
-                />
-              </el-tooltip>
-            </div>
+            <AttachmentList :files="s.files || []" variant="list" />
           </div>
 
           <div class="step-foot">
@@ -222,8 +204,9 @@
           </el-upload>
           <div v-if="noteForm.files.length" class="edit-files">
             <div v-for="(f, i) in noteForm.files" :key="f.id" class="ef-item">
-              <el-icon v-if="!f.is_image"><Document /></el-icon>
-              <el-image v-else :src="f.url" fit="cover" class="ef-thumb" />
+              <!-- ⚠️ 只显示徽标，不能 `<el-image :src="f.url">`：`f.url` 是 `/api/v1/files/{id}`，
+                   浏览器原生 src 不带 token → 401 → 看到的就是"加载失败"灰块 -->
+              <span class="doc-icon" :class="[docIcon(f).cls, 'doc-icon--sm']" :title="docIconFullName(f)">{{ docIcon(f).text }}</span>
               <span class="ef-name">{{ f.name }}</span>
               <el-button size="small" text type="danger" @click="noteForm.files.splice(i, 1)">移除</el-button>
             </div>
@@ -254,8 +237,8 @@
           </el-upload>
           <div v-if="form.files.length" class="edit-files">
             <div v-for="(f, i) in form.files" :key="f.id" class="ef-item">
-              <el-icon v-if="!f.is_image"><Document /></el-icon>
-              <el-image v-else :src="f.url" fit="cover" class="ef-thumb" />
+              <!-- 同上：`f.url` 不能进 `<img src>`（401），只显示类型徽标 -->
+              <span class="doc-icon" :class="[docIcon(f).cls, 'doc-icon--sm']" :title="docIconFullName(f)">{{ docIcon(f).text }}</span>
               <span class="ef-name">{{ f.name }}</span>
               <el-button size="small" text type="danger" @click="form.files.splice(i, 1)">移除</el-button>
             </div>
@@ -305,25 +288,23 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowUp, ChatLineSquare, Document, Download, MagicStick, Paperclip, Plus, Rank, View } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, ChatLineSquare, MagicStick, Paperclip, Plus, Rank } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules, UploadFile } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 
-import { del, downloadFile, get, patch, post, put, upload } from '@/api/http'
+import { del, get, patch, post, put, upload } from '@/api/http'
 import { fetchUserOptions, type UserOption } from '@/api/users'
-import AuthImage from '@/components/common/AuthImage.vue'
+import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
+import { docIcon, docIconFullName } from '@/utils/docIcon'
 import { fmtTime } from '@/utils/format'
-import { TOOLTIP_DENSE } from '@/utils/tooltip'
 
-export interface SubtaskFile {
-  id: number
-  name?: string
-  size?: number | null
-  is_image?: boolean
-  url: string
-}
+/**
+ * 子任务附件的字段口径与 `AttachmentList` 的 `AttachmentFile` 一致（同一份数据来源）。
+ * 用别名而不是重声明接口：字段一分叉，后端 `subtasks[].files[]` 就会对不上类型。
+ */
+export type SubtaskFile = AttachmentFile
 
 export interface Subtask {
   id: number
@@ -397,31 +378,6 @@ const STATUS_OPTIONS = [
   { value: 'canceled', label: '已取消' },
 ]
 
-const downloading = ref<number | null>(null)
-/** 图片在线查看（同类图片可左右切换） */
-const previewVisible = ref(false)
-const previewStart = ref(0)
-
-function onOpen(s: Subtask, f: SubtaskFile) {
-  if (f.is_image) {
-    const ids = (s.files || []).filter((x) => x.is_image).map((x) => x.id)
-    previewStart.value = Math.max(0, ids.indexOf(f.id))
-    previewVisible.value = true
-    return
-  }
-  void onDownload(f)
-}
-
-async function onDownload(f: SubtaskFile) {
-  downloading.value = f.id
-  try {
-    await downloadFile(f.id, f.name)
-  } finally {
-    downloading.value = null
-  }
-}
-
-
 async function onPickFile(file: UploadFile) {
   if (!file.raw) return
   if (form.files.length >= 10) {
@@ -430,7 +386,7 @@ async function onPickFile(file: UploadFile) {
   }
   uploading.value = true
   try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>(
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
       '/files',
       file.raw,
       'file',
@@ -443,6 +399,8 @@ async function onPickFile(file: UploadFile) {
       name: res.filename || file.name,
       size: res.size ?? file.size,
       is_image: res.is_image ?? /^image\//.test(file.raw.type),
+      // 徽标/大图判定在 `AttachmentList` 里按 name + mime 兜底，无扩展名的文件名靠它认图片
+      mime: res.mime || file.raw.type || null,
       url: `/api/v1/files/${res.id}`,
     })
   } catch {
@@ -492,7 +450,7 @@ async function onPickNoteFile(file: UploadFile) {
   }
   noteUploading.value = true
   try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>(
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
       '/files',
       file.raw,
       'file',
@@ -505,6 +463,7 @@ async function onPickNoteFile(file: UploadFile) {
       name: res.filename || file.name,
       size: res.size ?? file.size,
       is_image: res.is_image ?? /^image\//.test(file.raw.type),
+      mime: res.mime || file.raw.type || null,
       url: `/api/v1/files/${res.id}`,
     })
   } catch {
@@ -1043,6 +1002,36 @@ async function onDelete(s: Subtask) {
   color: var(--el-text-color-regular, #606266);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* 步骤附件（`AttachmentList variant="list"`）：与说明/备注同缩进，避免看起来挂在序号上 */
+.step-files {
+  margin: 6px 0 0 24px;
+}
+
+/* 弹窗里的"待提交附件"清单（备注/编辑两个弹窗共用）：只显示徽标 + 文件名 + 移除 */
+.edit-files {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.ef-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.ef-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .step-foot {

@@ -752,23 +752,14 @@
               </el-upload>
               <span class="drop-hint">{{ dragActive ? '松开即可上传' : '也可以把截图 / 日志 / 文件拖到这里上传' }}</span>
             </div>
-            <div class="form-hint term-hint">截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载</div>
+            <div class="form-hint term-hint">截图、日志、导出的明细都可以附上；图片可在线查看，PDF 与文本也能直接预览，其它格式请下载后查看</div>
+            <!--
+              建单附件（docs/19 §3.23 F10）：图片 64×64 缩略图、非图片 `--lg` 彩色徽标 +「预览 / 下载」。
+              原来那块 64×64 的通用灰块已删除（`.docx/.pdf/.xlsx` 分不清类型，且只能下载）。
+              ⚠️ 这里只换渲染组件，**上传 / 限额 / 拖拽 / file_ids 的维护逻辑一律不动**。
+            -->
             <div v-if="problemAttachments.length" class="thumbs">
-              <div v-for="(f, i) in problemAttachments" :key="f.id" class="att-item">
-                <AuthImage
-                  v-if="f.is_image"
-                  :file-id="f.id"
-                  :preview-i-ds="previewIdList"
-                  :preview-start="i"
-                  fit="cover"
-                  cls="thumb"
-                />
-                <el-icon v-else class="att-doc"><Document /></el-icon>
-                <div class="att-meta">
-                  <a class="att-name" href="javascript:void(0)" @click="onOpenAttachment(f)">{{ f.name }}</a>
-                  <el-button size="small" text type="danger" :icon="Close" @click="removeAttachment(i)" />
-                </div>
-              </div>
+              <AttachmentList :files="problemAttachments" variant="thumb" editable @remove="onRemoveAttachment" />
             </div>
           </el-form-item>
 
@@ -885,12 +876,12 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, Close, Document, Grid, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, Grid, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { get, post, upload, downloadFile } from '@/api/http'
+import { get, post, upload } from '@/api/http'
 import { listAllProjects, listPhases, projectNameMap, taskTitleWithProject, type Project, type ProjectPhase } from '@/api/project'
 import {
   aiDraftTask,
@@ -904,7 +895,6 @@ import {
   type TaskCategoryVariable,
 } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
-import AuthImage from '@/components/common/AuthImage.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
 import PinIcon from '@/components/common/PinIcon.vue'
@@ -913,6 +903,7 @@ import SeverityTag from '@/components/common/SeverityTag.vue'
 import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
+import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
 import ReporterPicker from '@/components/task/ReporterPicker.vue'
 import ImageTaskDialog from '@/views/task/ImageTaskDialog.vue'
 
@@ -2286,19 +2277,13 @@ function resetCreate() {
 /* ------------------------------------------------ 问题描述附件（v1.8）
  * ⚠️ 缩略图**不能**用 `<el-image :src="/api/v1/files/N">` 直连：文件接口要 Bearer token，
  * 浏览器发 `<img>` 请求不带 token → 401 → 看起来就是「上传图片失败」。
- * 统一走 `AuthImage`（axios 取 blob 再预览）与 `downloadFile()`。
+ * 渲染与点击分发统一交给 `AttachmentList`（docs/19 §3.23 F6/F10）：图片走 `AuthImage`
+ * （axios 取 blob 再预览）、非图片显示文件类型徽标、下载走鉴权 blob。
  */
-interface Attachment {
-  id: number
-  name: string
-  size?: number | null
-  is_image: boolean
-}
+type Attachment = AttachmentFile
 const problemAttachments = ref<Attachment[]>([])
 const uploadingProblem = ref(false)
 const MAX_ATTACHMENTS = 10
-/** 可预览的图片 id 列表（供 AuthImage 左右切换） */
-const previewIdList = computed(() => problemAttachments.value.filter((f) => f.is_image).map((f) => f.id))
 
 async function onPickProblemFile(file: UploadFile) {
   if (!file.raw) return
@@ -2308,13 +2293,18 @@ async function onPickProblemFile(file: UploadFile) {
   }
   uploadingProblem.value = true
   try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>('/files', file.raw)
+    // `mime` 一并带回来：`AttachmentList` 按 name + mime 兜底判图片（无扩展名的文件名靠它）
+    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
+      '/files',
+      file.raw,
+    )
     createForm.file_ids.push(res.id)
     problemAttachments.value.push({
       id: res.id,
       name: res.filename || file.name,
       size: res.size ?? file.size,
       is_image: res.is_image ?? /^image\//.test(file.raw.type),
+      mime: res.mime || file.raw.type || null,
     })
   } catch {
     // http.ts 已 toast
@@ -2378,17 +2368,17 @@ async function onDropFiles(evt: DragEvent) {
   }
 }
 
-function removeAttachment(i: number) {
-  const f = problemAttachments.value[i]
-  if (!f) return
+/**
+ * 移除建单附件（`AttachmentList` 的 `remove` 事件给的是附件对象，不是下标）。
+ *
+ * 两处状态必须一起改：`problemAttachments`（界面）与 `createForm.file_ids`（提交给后端的
+ * 白名单）。**只删界面不删 id**，用户会看到一个已移除的文件仍然被提交上去。
+ */
+function onRemoveAttachment(f: Attachment) {
+  const i = problemAttachments.value.findIndex((x) => x.id === f.id)
+  if (i < 0) return
   problemAttachments.value.splice(i, 1)
   createForm.file_ids = createForm.file_ids.filter((id: number) => id !== f.id)
-}
-
-/** 图片 → 预览由 AuthImage 负责；其它格式 → 下载 */
-async function onOpenAttachment(f: Attachment) {
-  if (f.is_image) return
-  await downloadFile(f.id, f.name)
 }
 
 async function doCreate() {
@@ -2779,62 +2769,15 @@ onMounted(async () => {
   gap: 4px;
 }
 
+/* 附件缩略区（v1.8）：容器只负责占满整行、换行；
+   单张附件的样式（64×64 缩略图 / `--lg` 徽标 / 两行文件名）全在 `AttachmentList` 里，
+   原来这里那套 `.att-item / .att-doc / .att-meta / .att-name` 已随组件一起删掉（F10）。 */
 .thumbs {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   width: 100%;
   margin-top: 6px;
-}
-
-.thumb {
-  width: 64px;
-  height: 64px;
-  border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-}
-
-/* 附件条目（v1.8）：图片显缩略图，其它格式显文件名 */
-.att-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 88px;
-}
-
-.att-doc {
-  width: 64px;
-  height: 64px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 26px;
-  color: var(--el-text-color-secondary, #909399);
-  background: var(--el-fill-color-lighter, #fafafa);
-  border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-}
-
-.att-meta {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.att-name {
-  flex: 1;
-  min-width: 0;
-  font-size: 11px;
-  color: var(--el-color-primary, #2f6bff);
-  text-decoration: none;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.att-name:hover {
-  text-decoration: underline;
 }
 
 .assignee {

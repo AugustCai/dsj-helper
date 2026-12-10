@@ -1209,6 +1209,9 @@ def _task_screenshots(db: Session, row: Task) -> list[dict[str, Any]]:
                 "size": getattr(f, "size", None),
                 # 前端靠 is_image 决定「在线预览」还是「下载」（v1.8 附件化后必须有）
                 "is_image": bool(getattr(f, "is_image", False)),
+                # mime 供前端选文件类型图标（docs/19 §3.23.4）：无扩展名/扩展名不认识时按 MIME 兜底；
+                # 与 progress[].files[] / subtasks[].files[] 同名字段保持一致，前端一处代码吃三处数据
+                "mime": getattr(f, "mime", None),
                 "url": f"/api/v1/files/{f.id}",
                 "created_at": as_iso(getattr(f, "created_at", None)),
             }
