@@ -539,6 +539,13 @@ dsj-helper/
     - **`xlsx` 预览的样式同样全丢**（`read_only=True` 不提供 `merged_cells`，`values_only` 丢掉字体/填充/对齐/列宽）：
       P0 = 后端补"合并/列宽/行高/粗体/字号/颜色/对齐/数字格式"，**样式属性只出白名单值，绝不把 `number_format` 等字符串拼进 `style`**（XSS）；
       P2 可选才引 `exceljs`。`pptx` 目前归 `binary` 只下载，P2 评估 `pptx-preview`（**`pptxjs` 是空壳包，不可用**）。
+    - **任务附件（4 处）的预览与图标必须与专项文档库同一套（v1.10，docs/19 §3.23）**：问题描述 / 子任务 / 处理记录 / 建单弹窗
+      四处附件，**图标统一用专项的彩色扩展名徽标**（`docIcon()` 抽到 `web/src/utils/docIcon.ts`，`.doc-icon` 全局样式必须放
+      `styles/index.scss`——放 `ProjectDetailView.vue` 里靠"路由碰巧加载过"才生效，任务详情不加载专项页）；
+      **能预览的格式必须能点开**（PDF/docx/xlsx/txt 等），不允许"专项能看、任务只能下载"。
+      任务附件**不能复用** `/documents/{id}/raw|content` 的鉴权（`_capability` 是专项成员口径，附件走 `file_service.can_read`），
+      要新增 `GET /files/{id}/raw`；其中 `Content-Disposition` 的 **inline 分支只发 `filename*=UTF-8''`、不带 ascii 兜底名**
+      （否则中文名 PDF 被当附件下载），且 `_content_disposition()` 的默认行为必须是 `attachment`（下载接口不受影响）。
     - **"能预览"≠"能编辑"（第 9 轮踩坑）**：`DocPreviewDialog` 的编辑按钮必须 `canEdit && docEditable`——
       `canEdit` 只是"这个人在本专项有 edit 权限位"，不代表"这个**文件类型**可编辑"。
       只用前者会让 xlsx/csv（可预览档）在预览窗出现「编辑」按钮，点进去编辑器又打不开（用户实测反馈）。
