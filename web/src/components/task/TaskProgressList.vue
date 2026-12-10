@@ -20,52 +20,26 @@
       <!--
         附件（截图 / 日志 / 文件，≤5）：**不能**用 `<el-image :src="/api/v1/files/N">` 直连 ——
         `GET /files/{id}` 要 `Authorization: Bearer`，原生 src 不带 token → 401 → 显示"加载失败"。
-        图片统一走 `AuthImage`（axios 取 blob → objectURL，预览列表也是 blob）；
-        非图片显示「文件名 + 大小 + 下载」，下载走鉴权 blob（`downloadFile`）。
-        第 12 轮：附件元信息由后端 `progress[].files[]` 直接给出（`id/name/size/is_image`），
+        统一交给 `AttachmentList`（docs/19 §3.23 F6/F9）：图片走 `AuthImage`（axios 取 blob → objectURL），
+        非图片显示**文件类型徽标** + 「预览 / 下载」——原来这里只有一个通用 `<Document/>` 图标，
+        `.pdf/.xlsx/.log` 长得一模一样，还只能下载。
+        第 12 轮：附件元信息由后端 `progress[].files[]` 直接给出（`id/name/size/is_image/mime`），
         不再逐个请求 `GET /files/{id}/meta`。
       -->
       <div v-if="filesOf(rec).length" class="rec-files">
-        <template v-for="f in filesOf(rec)" :key="f.id">
-          <AuthImage
-            v-if="f.is_image"
-            :file-id="f.id"
-            :preview-i-ds="previewIds(rec)"
-            :preview-start="Math.max(0, previewIds(rec).indexOf(f.id))"
-            fit="cover"
-            cls="thumb"
-          />
-          <div v-else class="file-chip" :title="f.name">
-            <el-icon class="chip-icon"><Document /></el-icon>
-            <span class="chip-name">{{ f.name }}</span>
-            <span v-if="f.size" class="chip-size">{{ fmtBytes(f.size) }}</span>
-            <el-tooltip content="下载" placement="top">
-              <el-button size="small" text :icon="Download" :loading="downloading === f.id" @click="onDownload(f)" />
-            </el-tooltip>
-          </div>
-        </template>
+        <AttachmentList :files="filesOf(rec)" variant="chip" />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { Document, Download } from '@element-plus/icons-vue'
-import { ref } from 'vue'
-
-import { downloadFile } from '@/api/http'
-import AuthImage from '@/components/common/AuthImage.vue'
 import { fmtTime } from '@/utils/format'
+import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
 import { FLOW_ACTION_LABELS, TASK_STATUS } from '@/utils/constants'
 
 /** 处理记录附件（后端 `progress[].files[]`；第 12 轮新增，**无需前端再查元信息**） */
-export interface ProgressFile {
-  id: number
-  name: string
-  size?: number | null
-  is_image: boolean
-  mime?: string | null
-}
+export type ProgressFile = AttachmentFile
 
 export interface TaskProgressItem {
   id: number
@@ -91,40 +65,12 @@ const props = defineProps<{ items: TaskProgressItem[] }>()
  * 兼容两种数据：① 新接口给 `files[]`（带文件名/是否图片，直接渲染）；
  * ② 只有 `file_ids`（老数据/老接口）→ 用 id 兜底成**图片**（处理记录附件历史上以截图为主，
  * 先按图片渲染不会出现"加载失败"文字块；`AuthImage` 自己会在失败时降级）。
+ *
+ * `is_image: true` 是**显式断言**，`AttachmentList` 的 `isImageAttachment` 会照办、不看文件名。
  */
 function filesOf(rec: TaskProgressItem): ProgressFile[] {
   if (rec.files && rec.files.length) return rec.files.filter((f) => f && f.id)
   return (rec.file_ids || []).filter((id) => !!id).map((id) => ({ id, name: `附件 #${id}`, is_image: true, size: null }))
-}
-
-/** 同一条记录里可左右切换预览的图片 id */
-function previewIds(rec: TaskProgressItem): number[] {
-  return filesOf(rec)
-    .filter((f) => f.is_image)
-    .map((f) => f.id)
-}
-
-const downloading = ref<number | null>(null)
-async function onDownload(f: ProgressFile) {
-  downloading.value = f.id
-  try {
-    await downloadFile(f.id, f.name)
-  } finally {
-    downloading.value = null
-  }
-}
-
-/** 字节数 → 易读大小（后端 size 可能为 null） */
-function fmtBytes(size?: number | null) {
-  if (!size || size <= 0) return ''
-  const units = ['B', 'KB', 'MB', 'GB']
-  let v = size
-  let i = 0
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i += 1
-  }
-  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
 }
 
 function actionLabel(action: string) {
@@ -228,44 +174,5 @@ function tagType(action: string) {
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
-}
-
-.thumb {
-  width: 72px;
-  height: 72px;
-  border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-  cursor: zoom-in;
-}
-
-/* 非图片附件：文件名 + 大小 + 下载，不要把 pdf/日志硬塞进图片预览 */
-.file-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 260px;
-  height: 32px;
-  padding: 0 4px 0 8px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-  border-radius: 4px;
-  background: var(--el-fill-color-lighter, #f5f7fa);
-  font-size: 12px;
-  color: var(--el-text-color-regular, #606266);
-}
-
-.chip-icon {
-  flex: none;
-  color: var(--el-text-color-secondary, #909399);
-}
-
-.chip-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chip-size {
-  flex: none;
-  color: var(--el-text-color-placeholder, #a8abb2);
 }
 </style>

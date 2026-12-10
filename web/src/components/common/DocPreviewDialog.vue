@@ -30,8 +30,9 @@
           ⚠️ 必须 `canEdit && docEditable`：`canEdit` 只表示"这个人在本专项有 edit 能力"，
           不表示"这个**文件类型**能编辑"。只用前者会让 xlsx/csv（可预览档）在预览窗里
           出现「编辑」按钮，点下去编辑器又打不开（用户实测反馈的 bug）。
+          任务附件（`source='file'`）**永远只读**，压根不显示编辑按钮（§3.23.10 明确不做在线编辑）。
         -->
-        <el-button v-if="canEdit && docEditable" size="small" type="primary" plain :icon="EditPen" @click="$emit('edit', doc)">编辑</el-button>
+        <el-button v-if="source === 'project' && canEdit && docEditable" size="small" type="primary" plain :icon="EditPen" @click="$emit('edit', doc)">编辑</el-button>
         <el-button size="small" :icon="Download" :loading="downloading" @click="onDownload">下载</el-button>
       </div>
 
@@ -74,12 +75,17 @@
       </div>
 
       <!-- 图片 / PDF / HTML：走鉴权 blob（严禁 iframe src 直连 API） -->
+      <!--
+        `source='file'`（任务附件）必须换成 `/files/{id}/raw`：文档库的 `/documents/{id}/raw`
+        走 `project._capability()` 鉴权，任务附件走 `file.can_read()`，**两套鉴权不能互换**
+        （docs/19 §3.23.4 / 20a §4.1）——拿错端点就是 403。
+      -->
       <AuthBlobFrame
         v-else-if="mode === 'blob'"
         :key="`${doc.id}-${reloadKey}`"
         :mime="doc.mime || ''"
         :filename="doc.name"
-        :url="`/documents/${doc.id}/raw`"
+        :url="source === 'file' ? `/files/${doc.id}/raw` : `/documents/${doc.id}/raw`"
         height="72vh"
         :mode="doc.ext === 'pdf' ? 'pdf' : undefined"
         @error="onBlobError"
@@ -117,10 +123,11 @@ import { Download, EditPen, Loading } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { errorMessage } from '@/api/http'
+import { downloadFile, errorMessage } from '@/api/http'
 import {
   downloadDocument,
   fetchDocumentBlob,
+  fetchFileBlob,
   getDocumentText,
   renderDocumentHtml,
   type ProjectDocument,
@@ -152,15 +159,36 @@ import {
  * | `render=client_mammoth`（docx，mammoth 未接入）/ `none` | 友好提示「暂不支持在线预览，请下载」+ 下载按钮 |
  * | 失败 / 超限 | 降级为下载，**带提示**（不静默） |
  *
- * 所有字节都经 `api/project.ts` 的鉴权函数取得；objectURL 的生命周期在 `AuthBlobFrame`
+ * **第二处消费方：任务附件（docs/19 §3.23 F5 / 20a §4.1，`source='file'`）**
+ * 同一套渲染器服务两个"文件来源"，但它们**不是同一个资源**，字节端点与鉴权都不同：
+ *
+ * | | 文档库 `source='project'`（默认） | 任务附件 `source='file'` |
+ * |---|---|---|
+ * | 字节 | `/documents/{id}/raw`（专项成员 `_capability()`） | `/files/{id}/raw`（`file.can_read()`） |
+ * | 文本 | `/documents/{id}/content`（编码探测，需 edit 能力）→ 失败回退 blob | **只能** `/files/{id}/raw` → `blob.text()` |
+ * | 表格 / Word | `/documents/{id}/render/html`（服务端渲染） | 无对应接口 → 提示"暂不支持在线预览，请下载查看" |
+ * | 编辑 | 有（`edit` 能力 + 可编辑档） | 永远没有（§3.23.10） |
+ *
+ * ⚠️ 文本**绝不能**挪用到 `/documents/{id}/content`：它要 `edit` 能力，任务附件没有，
+ * 而且用文件 id 去查文档只会 404（§3.23.5 坑 3）。
+ * 所有字节都经 `api/http.ts` 的鉴权实例取得；objectURL 的生命周期在 `AuthBlobFrame`
  * 内部释放，文本模式取完即 `blob.text()`，不留 objectURL。
  */
-const props = defineProps<{
-  modelValue: boolean
-  doc: ProjectDocument | null
-  /** 是否可进入编辑（由父页面按 `capabilities.edit` 计算） */
-  canEdit?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean
+    /** 文档库用 `ProjectDocument`；任务附件由 `AttachmentList` 适配成同形状的轻量对象 */
+    doc: ProjectDocument | null
+    /** 是否可进入编辑（由父页面按 `capabilities.edit` 计算） */
+    canEdit?: boolean
+    /**
+     * 文件来源：`project` 文档库（默认，行为与改造前**逐行一致**）/ `file` 任务附件（`file_object`）。
+     * 默认值必须是 `'project'`——文档库那些调用点一个都没传这个 prop。
+     */
+    source?: 'project' | 'file'
+  }>(),
+  { canEdit: false, source: 'project' },
+)
 
 /** 当前文档这个**文件类型**是否可编辑（与 `canEdit` 权限位是两件事：xlsx 可预览不可编辑） */
 const docEditable = computed(() => canEditDoc(props.doc))
@@ -197,6 +225,7 @@ let seq = 0
 const fallbackTitle = computed(() => (mode.value === 'failed' ? '预览失败' : '该格式暂不支持在线预览'))
 const fallbackSub = computed(() => {
   if (mode.value === 'failed') return failMsg.value || '文件读取失败，可能已损坏或超出在线预览上限，请下载查看。'
+  if (props.source === 'file') return `该格式暂不支持在线预览，请下载查看「${props.doc?.name || ''}」。`
   return `「${extLabel(props.doc)}」文件需要下载后用本地软件打开。`
 })
 
@@ -228,6 +257,32 @@ function resolveMode(doc: ProjectDocument | null): Mode {
   return 'unsupported'
 }
 
+/**
+ * 任务附件（`source='file'`）的渲染方式。
+ *
+ * 与 {@link resolveMode} 的差别**只有一条**：服务端渲染（`render/html`）在 `file` 侧不存在，
+ * 所以 `sheet` / `doc` 两档落 `unsupported`。其余走同一套判定：文本 → `text` 分支
+ * （内部改走 `/files/{id}/raw`），图片 / PDF → `blob` 分支（内部改走 `/files/{id}/raw`）。
+ *
+ * ⚠️ 这里**不重算**"能不能预览"，那份矩阵在 `utils/docIcon.attachKind()`，两处必须同口径：
+ * 那边返回 `download` 的格式，`AttachmentList` 根本不会打开本弹窗（宁可不出预览按钮）。
+ */
+function resolveFileMode(doc: ProjectDocument | null): Mode {
+  if (!doc) return 'idle'
+  const m = resolveMode(doc)
+  if (m === 'sheet' || m === 'doc') return 'unsupported'
+  return m
+}
+
+/**
+ * 文本预览：`source='file'`（任务附件）**只能**走 `GET /files/{id}/raw` + `blob.text()`
+ * （§3.23.5 坑 3：`/documents/{id}/content` 要 `edit` 能力、且按文档 id 查，拿文件 id 只会 404）；
+ * 文档库维持原样（`/documents/{id}/content` 带编码探测 → 失败回退鉴权 blob）。
+ *
+ * 字节统一经 `fetchFileBlob` / `fetchDocumentBlob`（`api/http.ts` 的鉴权实例，自动带 token），
+ * **禁止**把 `/api/v1/files/{id}` 写进 `<img src>` / `<iframe src>`：原生请求不带 token
+ * → 401 → 拦截器判"会话过期"跳登录。
+ */
 async function loadText(doc: ProjectDocument) {
   const my = ++seq
   textLoading.value = true
@@ -235,19 +290,27 @@ async function loadText(doc: ProjectDocument) {
   textContent.value = ''
   textTruncated.value = false
   try {
-    // 优先走 `GET /documents/{id}/content`：它做了编码探测（utf-8 → gb18030）与 BOM/换行处理，
-    // 中文文本不会乱码。但该接口需要 `edit` 能力（只读成员/viewer 会被 403）→ 回退鉴权 blob。
     let raw = ''
-    try {
-      const content = await getDocumentText(doc.id)
-      if (my !== seq || disposed) return
-      raw = content.text || ''
-      textTruncated.value = !!content.truncated || raw.length > TEXT_PREVIEW_MAX
-    } catch {
-      const blob = await fetchDocumentBlob(doc.id)
+    if (props.source === 'file') {
+      // 任务附件**只有** `/files/{id}/raw` 一条路（§3.23.5 坑 3：content 接口要 edit 能力且按文档 id 查）
+      const blob = await fetchFileBlob(doc.id)
       if (my !== seq || disposed) return
       raw = await blob.text()
       textTruncated.value = raw.length > TEXT_PREVIEW_MAX
+    } else {
+      // 优先走 `GET /documents/{id}/content`：它做了编码探测（utf-8 → gb18030）与 BOM/换行处理，
+      // 中文文本不会乱码。但该接口需要 `edit` 能力（只读成员/viewer 会被 403）→ 回退鉴权 blob。
+      try {
+        const content = await getDocumentText(doc.id)
+        if (my !== seq || disposed) return
+        raw = content.text || ''
+        textTruncated.value = !!content.truncated || raw.length > TEXT_PREVIEW_MAX
+      } catch {
+        const blob = await fetchDocumentBlob(doc.id)
+        if (my !== seq || disposed) return
+        raw = await blob.text()
+        textTruncated.value = raw.length > TEXT_PREVIEW_MAX
+      }
     }
     if (my !== seq || disposed) return
     textContent.value = raw.length > TEXT_PREVIEW_MAX ? raw.slice(0, TEXT_PREVIEW_MAX) : raw
@@ -285,26 +348,34 @@ function init() {
   if (!doc || !props.modelValue) return
   sheets.value = []
   failMsg.value = ''
-  const m = resolveMode(doc)
+  const m = props.source === 'file' ? resolveFileMode(doc) : resolveMode(doc)
   mode.value = m
   if (m === 'sheet' || m === 'doc') void loadSheets(doc)
   else if (m === 'text') void loadText(doc)
 }
 
 watch(
-  () => [props.modelValue, props.doc?.id],
+  () => [props.modelValue, props.doc?.id, props.source],
   () => {
     if (props.modelValue) init()
   },
   { immediate: true },
 )
 
+/**
+ * 下载的端点必须跟着 `source` 走：`downloadDocument()` 固定打 `/documents/{id}/download`
+ * （文档库鉴权），拿任务附件 id 去打会 403/404。任务侧用 `file_object` 的
+ * `GET /files/{id}?download=1`（见 `http.ts` 的 `downloadFile`）。
+ */
 async function onDownload() {
   const doc = props.doc
   if (!doc) return
   downloading.value = true
   try {
-    await downloadDocument(doc.id, doc.name)
+    // `downloadFile`（任务附件）内部自己 catch 错误并 toast，返回值是 `Promise<void>`
+    // → 不判断成败；`downloadDocument`（文档库）失败会 reject → 由下面的 catch 兜。
+    if (props.source === 'file') await downloadFile(doc.id, doc.name)
+    else await downloadDocument(doc.id, doc.name)
     ElMessage.success(`已开始下载「${doc.name}」`)
   } catch (e) {
     ElMessage.error(`下载失败：${errorMessage(e)}`)

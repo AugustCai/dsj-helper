@@ -709,6 +709,27 @@ export async function fetchDocumentBlob(docId: number): Promise<Blob> {
 /** 取文档内容但不下载（用于"在线查看"）；等价于 {@link fetchDocumentBlob} 的语义别名 */
 export const fetchDocumentBytes = fetchDocumentBlob
 
+/**
+ * 取**任务附件**（`file_object`）字节：`GET /files/{id}/raw`（docs/19 §3.23.4 S1）。
+ *
+ * 为什么不复用 {@link fetchDocumentBlob}：文档库的 `/documents/{id}/raw` 走
+ * `project._capability()`（专项成员能力），任务附件走 `file.can_read()`（上传者 / 管理员 /
+ * 任务可见人）——**两套鉴权不可互换**（20a §4.1），拿文件 id 去打文档端点只会 404。
+ * 放在 `project.ts` 而不是新开 `api/files.ts`：这个函数唯一的调用方是
+ * `DocPreviewDialog` 的 `source='file'` 分支（与文档预览同一个文件、同一套 blob 约定），
+ * 单独建文件反而把"两处预览共用一条链路"的事实拆散了。
+ *
+ * 调用方负责 `URL.createObjectURL` / `blob.text()`，本函数不持有任何 URL。
+ */
+export async function fetchFileBlob(fileId: number): Promise<Blob> {
+  const resp = await http.get<Blob>(`/files/${fileId}/raw`, {
+    responseType: 'blob',
+    timeout: 120000,
+  })
+  await throwIfJsonError(resp.data)
+  return resp.data
+}
+
 /** 从 `Content-Disposition` 取文件名（`filename*=UTF-8''...` 优先，中文名才正确） */
 function filenameFromDisposition(cd: string | undefined, fallback: string): string {
   if (!cd) return fallback

@@ -190,6 +190,53 @@ a { color: var(--dsj-primary); text-decoration: none; }
   }
 }
 
+// ---------- 文件类型徽标（docs/19 §3.23 F3） ----------
+/*
+ * 文件图标是**跨组件共用**的（专项文档表格 / 回收站 / 预览弹窗 / 任务详情附件），
+ * 所以必须放全局样式。
+ * ⚠️ 它原来写在 `ProjectDetailView.vue` 的**非 scoped** 样式块里 —— 那等于"只有专项详情页
+ * 被加载过才生效"：任务详情页不加载专项页面，徽标会变成没有底色的一串白字（§3.23.5 坑 2）。
+ * 迁到这里之后，任何路由直接进任务详情都有颜色。
+ *
+ * 尺寸三档（A5）：默认 + `--sm` 都是 30×22（列表/时间线 chip），`--lg` 64×56（建单缩略图）。
+ * 用修饰类，不复制样式。命名统一 `doc-icon` 前缀，避免污染全局。
+ */
+.doc-icon {
+  flex-shrink: 0;
+  width: 30px;
+  height: 22px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  letter-spacing: 0.3px;
+  font-family: var(--dsj-font-mono);
+}
+// 列表 / chip 档：与默认尺寸一致，保留修饰类是为了让调用方显式声明"这里要小号"
+.doc-icon--sm {
+  width: 30px;
+  height: 22px;
+  font-size: 9px;
+}
+// 建单弹窗缩略图档：替代原来的 64×64 灰块（图片仍是 64×64，两者并排不会被撑歪）
+.doc-icon--lg {
+  width: 64px;
+  height: 56px;
+  font-size: 12px;
+  border-radius: 4px;
+}
+.doc-icon.i-img { background: #0ea5e9; }
+.doc-icon.i-pdf { background: #dc2626; }
+.doc-icon.i-sheet { background: #16a34a; }
+.doc-icon.i-doc { background: #2f6bff; }
+.doc-icon.i-ppt { background: #ea580c; }
+.doc-icon.i-zip { background: #a16207; }
+.doc-icon.i-txt { background: #64748b; }
+.doc-icon.i-other { background: #94a3b8; }
+
 // ---------- Element Plus 微调 ----------
 .el-button { font-weight: 400; }
 .el-tabs__item { font-size: 13px; }

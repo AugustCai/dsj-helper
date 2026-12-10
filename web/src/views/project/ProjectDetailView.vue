@@ -1637,32 +1637,10 @@ onBeforeUnmount(() => {
 
 <style lang="scss">
 /*
- * 文件图标是**跨组件共用**的（文档表格 / 回收站 / 预览弹窗），
- * 因此放在**非 scoped** 的全局样式里——scoped 会让回收站之类的子组件用不上。
- * 命名统一 `doc-icon` 前缀，避免污染全局。
+ * `.doc-icon` 及 8 个配色类**已迁到 `styles/index.scss`**（docs/19 §3.23 A4）。
+ * 原因：写在这里只能保证"本页面被加载过"才有样式，任务详情页不加载专项页面 → 徽标没底色。
+ * 全局只留一份，**不要**再把它们加回本文件。
  */
-.doc-icon {
-  flex-shrink: 0;
-  width: 30px;
-  height: 22px;
-  border-radius: 3px;
-  font-size: 9px;
-  font-weight: 700;
-  color: #fff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  letter-spacing: 0.3px;
-  font-family: var(--dsj-font-mono);
-}
-.doc-icon.i-img { background: #0ea5e9; }
-.doc-icon.i-pdf { background: #dc2626; }
-.doc-icon.i-sheet { background: #16a34a; }
-.doc-icon.i-doc { background: #2f6bff; }
-.doc-icon.i-ppt { background: #ea580c; }
-.doc-icon.i-zip { background: #a16207; }
-.doc-icon.i-txt { background: #64748b; }
-.doc-icon.i-other { background: #94a3b8; }
 </style>
 
 <style scoped lang="scss">

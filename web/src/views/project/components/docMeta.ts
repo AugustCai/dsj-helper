@@ -12,6 +12,7 @@
 import type { DocKind, DocRenderMode, ProjectDocument } from '@/api/project'
 import { useDocKindStore } from '@/stores/docKind'
 import { DOC_KINDS } from '@/utils/constants'
+import { docIcon as docIconOf } from '@/utils/docIcon'
 
 /** 图片类扩展名（`<img>` 渲染；SVG 也走 `<img>`——img 不执行脚本，docs/20 §5.7） */
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'])
@@ -159,17 +160,17 @@ export function canEditDoc(doc: MaybeDoc): boolean {
   return !!doc && !doc.in_trash && kindOfDoc(doc) === 'editable'
 }
 
-/** 文件图标：扩展示意 + 颜色类（表格/文档/图片/压缩包/文本/其他） */
+/**
+ * 文件图标：扩展示意 + 颜色类（表格/文档/图片/压缩包/文本/其他）。
+ *
+ * ⚠️ 实现已抽到 `@/utils/docIcon`（docs/19 §3.23 A3）：任务详情也要同一套徽标，
+ * 不该反向依赖专项页面的模块。**导出名与签名保持不变**，`ProjectDetailView` / `DocGrid` /
+ * `DocTrashDialog` 三处调用点零改动。这里改成 `function` 再转调（而不是纯 `export {...} from`），
+ * 是为了给 TypeScript 留下**局部绑定**：纯 re-export 的同名标识符没有本地声明，
+ * 避不避得开同名冲突全靠编译器版本，留个局部函数更稳。
+ */
 export function docIcon(doc: MaybeDoc): { text: string; cls: string } {
-  const e = extNorm(doc?.ext)
-  if (IMAGE_EXTS.has(e)) return { text: 'IMG', cls: 'i-img' }
-  if (e === 'pdf') return { text: 'PDF', cls: 'i-pdf' }
-  if (e === 'xlsx' || e === 'xls' || e === 'csv') return { text: 'XLS', cls: 'i-sheet' }
-  if (e === 'docx' || e === 'doc') return { text: 'DOC', cls: 'i-doc' }
-  if (e === 'pptx' || e === 'ppt') return { text: 'PPT', cls: 'i-ppt' }
-  if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(e)) return { text: 'ZIP', cls: 'i-zip' }
-  if (TEXT_EXTS.has(e)) return { text: e ? e.slice(0, 3).toUpperCase() : 'TXT', cls: 'i-txt' }
-  return { text: e ? e.slice(0, 3).toUpperCase() : 'FILE', cls: 'i-other' }
+  return docIconOf(doc)
 }
 
 /** 大小（B → KB/MB/GB），未知返回 `-` */
