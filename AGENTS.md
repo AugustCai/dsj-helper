@@ -314,7 +314,8 @@ dsj-helper/
 | `alert` | `alert_rule_template/alert_rule/alert/alert_event/alert_event_batch/notify_log/sys_heartbeat` | `/alerts*`, `/alert-events/*`, `/alert-rules/*` |
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
-| `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日） |
+| `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日）<br>**按 `biz_type` 分派（`adapters.py`）**：`ImportAdapter` 协议（`biz_type` / `action_code` / `open` / `iter_rows` / `parse_row`）+ `ResourceAdapter`（仅转发 `resource_service`，行为零变化）+ `ADAPTERS` 注册表 + `register_adapter()` / `get_adapter()`。<br>`_run_claimed()` 只做调度（进度/取消/失败明细），解析交给适配器；`create_job` 白名单与鉴权码均由 `ADAPTERS` 驱动。**新增导入业务 = 注册一个适配器，禁止再在 `_run_claimed` 里写 `if biz_type == ...` 分支**；`worker/importer.py` 与 `importer/router.py` 不需要改。 |
+| `ledger` | 框架本身**无表**（各台账自带 `ledger_<code>` 表，见 `specs/`） | `/ledger/meta/{code}`（渲染元数据）、`/ledger/specs`（台账目录），以及**按 `SPECS` 逐台账自动生成**的 `/ledger/<code>` 全套接口（12 个：列表/详情/增改删/template/import/export/task-options/{id}/tasks/bulk-link）。<br>**台账平台化框架（docs/23a，S1 已实施）**：`spec.py`（`FieldDef`/`LedgerSpec`/`TaskLinkSpec`，7 种可编辑 `kind` 封闭集，`link/multilink` 仅作派生列）、`schemas_base.py`（按 spec 动态生成入参模型，**强制 `extra="forbid"`**）、`service_base.py`（通用 CRUD/筛选/排序/分页/序列化/审计，`coerce_value()` 是建改导入筛选**四入口唯一归一**，时间列一律 `local_day_start_utc()`）、`router_base.py`（`build_router()` 工厂，**静态路径恒定先于 `{id}`** + `verify_route_order()` 自检）、`excel.py`（spec 驱动导出）、`import_adapter.py` / `import_service.py`（表头乱序匹配、缺必填列整份 422、逐行 savepoint、`parse_row` **只返回 `{ok,error}` 绝不抛异常**）、`task_link.py`（挂接上限取 `spec.task_link.limit`，**不做全局常量**）。`specs/__init__.py` 的 `SPECS` 登记台账；`ledger/router.py` 的 `_register_adapters()` 自动把 `SPECS` 批量注册进 `importer.ADAPTERS`（注册点必须在 router，放 `import_adapter.py` 顶部会循环导入）。<br>**前端**：唯一通用页 `web/src/views/ledger/LedgerPage.vue`（`props: { code }`，列/表单/筛选全部由 `GET /ledger/meta/{code}` 驱动）+ `LedgerFilterBar` / `LedgerFormDrawer` / `LedgerTaskPicker` / `LedgerImportDialog` + `api/ledger.ts`。**后续新增台账只需一行路由复用 `LedgerPage`，不要写包装组件**。 |
 | `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`）、**`map_service.py`（任务导图：`build_map()` / `can_see_all_tasks()`，只读聚合不写库）**<br>**任务导图（docs/21）**：`GET /tasks/map?scope=mine|all&range=active|month|quarter|custom&start=&end=&task_type=all|ops|project&leaf_limit=30&max_tasks=500`（**必须排在 `/tasks/{task_id}` 之前**）；返回五层树（`type:→cat:→prio:→status:→task:`）+ `kpi` + 两种截断标记 |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
@@ -655,22 +656,39 @@ dsj-helper/
 
 23. **台账一律走平台化框架（docs/23 / docs/23a，约定，强制）**：后续**任何**新台账（报障 / 勘误 / 接入 / …）
     **禁止复制粘贴**现有台账的 CRUD/导入/导出代码，必须按 `docs/23a` §13 的 **7 步 SOP** 填空实现：
-    `LedgerSpec`（字段/校验/列/hint 一份声明）+ 只声明业务列的 model + 一次建表迁移 + 注册两行
-    （`specs/__init__.py` 的 `SPECS` 与 `importer/adapters.py` 的 `ADAPTERS`）+ `permission_def.py` 生成式登记 + **一行前端路由** + 一份业务断言测试。
+    `LedgerSpec`（字段/校验/列/hint 一份声明）+ 只声明业务列的 model + 一次建表迁移 + **`SPECS` 注册一行**
+    + `permission_def.py` 生成式登记 + **一行前端路由** + 一份业务断言测试。
+    > **S1 框架已实施**（2026-12-11，`feat(ledger): 台账平台化框架 S1`，29 文件 / +9569 行 / +254 测试）。
+    > 闸门 G1/G3/G5/G6/G7 已通过，G2/G4 待 S2 装下发台账后验收（详见 docs/23a §14.1）。
     - **`LedgerSpec` 只做声明**：CRUD / 筛选 / 排序 / 分页 / 导入 / 导出 / 权限 / 审计 / 路由顺序全部由框架提供；
       在 spec 里写业务逻辑、或复制 `router_base`/`excel.py` 再改，**视为框架缺扩展点 → 先补框架 + 补通用测试，再装台账**。
     - **字段类型只允许 7 种 `kind`**（`str/int/date/datetime/choice/bool/text`，见 23a §13.4）；要新类型先扩框架、扩表格、扩测试。
       `choice` 字段**必须有中文适配 + `hint`**（§4.0 F1）；`date` 一律经 `core/timeutil.py` 的 `local_day_start_utc()` 归零时点，
-      **禁止另写时区换算**；`str`/`text` 导出**一律 `str()`**（防 `12-3`、`/2026/12` 被 Excel 转换）。
+      **禁止另写时区换算**（`test_ledger_framework.py` 会扫源码禁止 `ZoneInfo(`/`timezone(timedelta`）；
+      `str`/`text` 导出**一律 `str()`**（防 `12-3`、`/2026/12` 被 Excel 转换）。
+      **`link/multilink` 是派生列**：强制 `importable/filterable/sortable/required = False`，且**不进写 schema**（库里无此列）。
     - **`importer` 已解耦为 `ImportAdapter` 协议**：`_run_claimed` 只做调度（进度/取消/失败明细），解析交给按 `biz_type` 注册的适配器。
-      新增台账**只加一行 `ADAPTERS` 注册**，禁止再在 `importer` 里写 `if biz_type == ...` 分支；`worker/importer.py` **不改**。
+      台账适配器**无需手动注册**——`ledger/router.py` 的 `_register_adapters()` 把 `SPECS` 批量注册进 `importer.ADAPTERS`；
+      禁止再在 `importer` 里写 `if biz_type == ...` 分支；`worker/importer.py` **不改**。
+    - **`parse_row` 只能返回 `{"ok", "error"}`，不得抛异常**：`_run_claimed` 靠返回值继续下一行，抛异常会整份导入判失败。
     - **路由顺序由 `router_base` 工厂保证**：`template / import / export / task-options / bulk-link` 恒定先于 `{id}` 注册，
+      `verify_route_order()` 运行时自检（含反向金丝雀测试，防守门器本身坏掉）。
       新台账不会重演"静态路由被 `{id}` 抢占 → 422"。**禁止手工把这些接口写回业务 router**。
+    - **挂接上限属于 spec 不属于全局常量**：取 `spec.task_link.limit`，**不设 `LEDGER_TASK_LIMIT` 全局常量**
+      （`test_ledger_spec.py` 有 `not hasattr(constants, "LEDGER_TASK_LIMIT")` 断言）——否则"某台账想挂 3 个"就得改全局。
     - **权限一律生成式**：每台账 5 个操作码（`read/write/delete/import/export`）由 `actions_of(spec)` 推导，
       **禁止手写操作码或往 `ROLE_DEFAULT_CODES` 里加码**；`ledger:import` 不给任何内置角色、`operator` 不给 `ledger:delete`（口径见 docs/23 §4.2）。
       改动 `permission_def.py` 的生成式必须回归 `test_access_catalog.py` + `test_access_alias_scope.py`（AGENTS.md §1 权限模型是踩坑密集区）。
-    - **新台账自动进入回归**：`tests/test_ledger_framework.py` 用 `pytest.mark.parametrize("spec", SPECS)` 覆盖全部台账，
-      **新台账漏了会红**；`meta.page_key` 必须与后端 `PageDef.key` 完全一致（`test_page_route_paths_exist_in_frontend_router` 守）。
+    - **前端只有一个通用页**：新增台账**一行路由复用 `web/src/views/ledger/LedgerPage.vue`**（`props: { code }`），
+      **不要写 `XxxLedgerView.vue` 包装组件**。`meta.page_key` 必须与后端 `PageDef.key` 完全一致
+      （`test_page_route_paths_exist_in_frontend_router` 守）。
+      ⚠️ **`v-has-perm` 不能绑异步值**：该指令只在 `mounted` 跑一次、**没有 `updated`**，条件不满足会把元素**永久移除**——
+      meta 异步到达时按钮会永久消失（无报错）。台账页一律用 **computed + `v-if`**（`LedgerPage.vue` 内有注释防止被"优化"回去）。
+    - **动态 Pydantic 模型的两个坑**（S1 踩到并修，改框架时注意）：`create_model` 上挂 `@field_validator` **静默失效**
+      （改用 `Annotated[..., BeforeValidator]`，且归一器要挂在整个 `X | None` 上，挂内层会被联合分支跳过）；
+      模块级 `from __future__ import annotations` 会让引用动态模型类型的注解解析失败（`router_base.py` 刻意不带，文件头有说明）。
+    - **新台账自动进入回归**：`tests/test_ledger_framework.py` 用 `pytest.mark.parametrize("spec", SPECS)` 覆盖全部台账（目前用 demo spec），
+      **新台账漏了会红**。
     - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
       G1 不过说明抽象不到位，不许合入。
 
