@@ -33,18 +33,19 @@ APP_GID=10001
 ensure_writable_dirs() {
   if [ "$(id -u)" != "0" ]; then
     # 非 root：属主已是当前用户时，容器内 10001 仍可能写不了，提示即可
-    if [ ! -w data/files ] || [ ! -w logs ]; then
-      warn "data/files 或 logs 当前用户不可写；若上传附件报 500，请用 root 执行：chown -R ${APP_UID}:${APP_GID} data logs"
+    if [ ! -w data/files ] || [ ! -w logs ] || [ ! -w app/worker/logs ]; then
+      warn "data/files、logs 或 app/worker/logs 当前用户不可写；若上传附件报 500 / 日志不落盘，请用 root 执行：chown -R ${APP_UID}:${APP_GID} data logs app/worker/logs"
     fi
     return 0
   fi
-  chown -R "${APP_UID}:${APP_GID}" data/files logs 2>/dev/null || true
-  chmod -R u+rwX data/files logs 2>/dev/null || true
-  info "已将 data/files、logs 属主设为 ${APP_UID}:${APP_GID}（容器内 app 用户）"
+  chown -R "${APP_UID}:${APP_GID}" data/files logs app/worker/logs 2>/dev/null || true
+  chmod -R u+rwX data/files logs app/worker/logs 2>/dev/null || true
+  info "已将 data/files、logs、app/worker/logs 属主设为 ${APP_UID}:${APP_GID}（容器内 app 用户）"
 }
 
 info "Docker: $(docker version --format '{{.Server.Version}}')  Compose: $(docker compose version --short)"
-mkdir -p data/files logs
+# app/worker/logs：worker 容器日志独立目录（docs/25 P2，与 api 的 logs/ 分开）
+mkdir -p data/files logs app/worker/logs
 # 附件/日志目录挂进容器，而容器内以 uid 10001 非 root 运行（Dockerfile.api）。
 # 若安装脚本是 root 执行的，目录会属 root:root → 容器内写入被拒 → 上传附件 500。
 # 这里统一把属主改成 10001:10001（宿主无该用户时用数字 id，chown 依然生效）。

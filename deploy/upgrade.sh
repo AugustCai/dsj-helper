@@ -21,11 +21,12 @@ for img in "dsj-helper/api:${VERSION}" "dsj-helper/web:${VERSION}"; do
 done
 
 echo "[3/6] 校正附件/日志目录属主（容器内以 uid 10001 运行）"
-mkdir -p data/files logs
+# app/worker/logs：worker 日志独立目录（docs/25 P2）
+mkdir -p data/files logs app/worker/logs
 if [ "$(id -u)" = "0" ]; then
-  chown -R 10001:10001 data/files logs 2>/dev/null || true
+  chown -R 10001:10001 data/files logs app/worker/logs 2>/dev/null || true
 else
-  echo "    跳过（非 root）；若上传附件报 500，请执行 chown -R 10001:10001 data logs"
+  echo "    跳过（非 root）；若上传附件报 500 / 日志不落盘，请执行 chown -R 10001:10001 data logs app/worker/logs"
 fi
 
 echo "[4/6] 更新版本号并滚动重启"
