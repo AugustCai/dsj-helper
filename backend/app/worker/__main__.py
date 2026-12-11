@@ -31,9 +31,30 @@ from app.worker import (
 logger = get_logger("worker")
 
 
+def _register_import_adapters() -> None:
+    """把「按台账动态生成」的导入适配器注册进 `importer.adapters.ADAPTERS`。
+
+    ⚠️ **worker 必须自己注册一次**（踩过的坑）：台账适配器是在 `app.modules.ledger.router`
+    的**模块级** `_register_adapters()` 里注册的，而那个模块只有 **api 进程**（`registry.py`）
+    会加载。worker 不导入 router，于是 worker 进程里 `ADAPTERS` 只有 `resource`，
+    所有台账导入任务都被判成「暂不支持的导入类型：ledger_delivery」→ 作业全部 failed。
+    表现为：api 里提交导入返回 202 正常，查进度却一直是 failed。
+
+    注册失败不阻断 worker 启动（其它导入业务还能跑），只记日志。
+    """
+    from app.modules.importer.adapters import ADAPTERS
+
+    try:
+        import app.modules.ledger.router  # noqa: F401 - 导入即完成注册（模块级副作用）
+        logger.info("导入适配器已注册：%s", sorted(ADAPTERS))
+    except Exception as exc:  # noqa: BLE001 - 台账模块缺失/未迁移时不影响其它导入
+        logger.warning("台账导入适配器注册失败（已跳过）：%s", exc)
+
+
 def main() -> int:
     setup_logging()
     logger.info("DSJ worker 启动（实例 %s）", runtime.instance_id if hasattr(runtime, "instance_id") else "-")
+    _register_import_adapters()
 
     run_threads(
         runtime,
