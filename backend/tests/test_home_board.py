@@ -43,14 +43,17 @@ def test_board_payload_shape(b3):
         assert key in d, f"缺少顶层字段 {key}"
     for key in ("todo", "overdue", "due_today", "p1_open", "pending_confirm", "week_closed", "rejected_waiting"):
         assert key in d["task_kpi"], f"task_kpi 缺少 {key}"
+    # 漏斗阶段顺序必须与 7 态流程一致；第 13 轮在「处理中」之后、「待确认」之前插入「已挂起」
+    # （挂起仍是未闭环，必须能在漏斗里看到，否则挂起的单会"从漏斗消失但 KPI 还算它"）
     assert [s["key"] for s in d["funnel"]["stages"]] == [
         "pending_receive",
         "received",
         "assigned",
         "processing",
+        "suspended",
         "resolved",
         "closed",
-    ], "漏斗阶段顺序必须与 7 态流程一致"
+    ], "漏斗阶段顺序必须与 7 态流程（含挂起）一致"
     assert {"dates", "counts"} <= set(d["alert_brief"]["trend"])
     assert {"active_projects", "active_tasks", "overdue", "expiring"} <= set(d["project_board"]["summary"])
 

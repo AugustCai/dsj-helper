@@ -329,11 +329,14 @@ WIDGET_TYPES: list[dict[str, Any]] = [
                         {"label": "已接收", "value": "received"},
                         {"label": "已派发", "value": "assigned"},
                         {"label": "处理中", "value": "processing"},
+                        {"label": "已挂起", "value": "suspended"},
                         {"label": "待确认", "value": "resolved"},
                     ],
                 ),
             ]
         },
+        # 默认勾选**不含** suspended（第 13 轮）：挂起是用户主动"先不看了"的状态，
+        # 默认塞进待办列表会违背挂起的本意；需要时手动勾上即可。
         "defaults": {"limit": 8, "only_mine": True, "statuses": ["pending_receive", "received", "assigned", "processing"]},
     },
     {

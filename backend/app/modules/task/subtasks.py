@@ -14,15 +14,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.core.errors import forbidden, not_found, validation_error
+from app.core.errors import conflict, forbidden, not_found, validation_error
 from app.core.logging import get_logger
 from app.core.permissions import CurrentUser, team_user_ids
 from app.core.timeutil import as_iso, now_utc
 from app.modules.task import service as task_service
 from app.modules.task.models import (
+    ACT_MEMBER,
     MEMBER_ROLE_COLLABORATOR,
     SUBTASK_SOURCE_AI,
     SUBTASK_SOURCE_MANUAL,
@@ -34,6 +35,7 @@ from app.modules.task.models import (
     TASK_STATUS_PENDING_RECEIVE,
     TASK_TYPE_OPS,
     Task,
+    TaskMember,
     TaskProgress,
     TaskSubtask,
 )
@@ -47,6 +49,8 @@ MIN_TITLE = 2
 MAX_TITLE = 255
 MAX_DETAIL = 2000
 MAX_NOTE = 5000
+# 与 `service.MAX_PROGRESS_ATTACHMENTS` 同口径（第 14 轮统一为 10）。
+# ⚠️ 不要再单独调这个数：改附件上限只改 service 里的那一个常量，这里跟随。
 MAX_FILES = 10
 MAX_ASSIGNEES = 10
 
@@ -242,8 +246,23 @@ def _assert_can_manage(db: Session, user: CurrentUser, row: Task) -> None:
         raise forbidden("仅接收人、组长或管理员可管理实施步骤")
 
 
+def _assert_not_suspended(row: Task) -> None:
+    """挂起中不允许改动实施步骤（第 13 轮需求 5）。
+
+    与「挂起期间不能补记处理记录」同一口径：挂起 = 静止，否则界面上看起来它还在推进，
+    "挂起"就失去了"暂时停下、排在最后不打扰人"的意义。恢复后一切照常。
+    """
+    if row.status == "suspended":
+        raise conflict(
+            "INVALID_TRANSITION",
+            "任务已挂起，请先「恢复」后再调整实施步骤",
+            {"from": row.status, "hint": "resume"},
+        )
+
+
 def _assert_received(row: Task) -> None:
-    """任务必须已被接收（待接收时还没有责任人，不允许拆步骤）。"""
+    """任务必须已被接收（待接收时还没有责任人，不允许拆步骤）。挂起中同样不允许。"""
+    _assert_not_suspended(row)
     if row.status == TASK_STATUS_PENDING_RECEIVE:
         raise validation_error("任务尚未被接收，请先「接收」再拆分实施步骤")
 
@@ -302,16 +321,97 @@ def _touch_task(main: Task) -> None:
     main.updated_at = now_utc()
 
 
-def _sync_main_assignees(db: Session, main: Task) -> None:
-    """主任务「实施人」自动跟随子任务实施人（v1.4 / 需求 4）。
+def _hard_identity_ids(main: Task, *, explicit_assignee: int | None = None) -> set[int]:
+    """**流程身份**人员：他们的可见性不来自"子任务指派"，因此**永不由同步逻辑移除**。
 
-    - 主任务 `assignee_id` = **所有子任务实施人中的第一个**（保持老字段语义"主责处理人"）；
-    - 所有子任务实施人都加入主任务协作者（否则看不到任务）；
-    - **人工派发优先**：若主任务已被动作接口（`flow_assign`）显式派给某人，且该人仍是某个子任务的实施人，
-      就保持不动；否则跟随子任务重新计算。
-    - 子任务被删/改实施人后同样调用本函数 → 自动更新。
+    - `owner_id`          主责人（`task_member.role='owner'`，另有保护）
+    - `created_by`        创建人
+    - `received_by`       责任人（接收人）
+    - `reporter_user_id`  反馈人（三方人员为 None）
+    - `explicit_assignee` **人工派发**的主任务处理人（`flow_assign` 给的 `assignee_id`）
+
+    ⚠️ **绝不能**直接取 `main.assignee_id`：那个字段**本身就是跟随子任务计算的**
+    （子任务全改派后它会被改成新实施人）。若把它当"硬性身份"，刚被改派掉的人
+    会因"他曾是 assignee_id"而永远留在协作者里 —— 正是本轮要修的 bug。
+    因此调用方要把"调用本函数**之前**的原始 assignee_id"作为 `explicit_assignee` 传进来。
+
+    ⚠️ 刻意**不含** `confirmed_by`：确认人通常是接收人（已在上面）；写进来会让"确认过的人"
+    永远留在协作者里，与"不干活就该退出"冲突。
+    """
+    out: set[int] = set()
+    for val in (
+        getattr(main, "owner_id", None),
+        getattr(main, "created_by", None),
+        getattr(main, "received_by", None),
+        getattr(main, "reporter_user_id", None),
+        explicit_assignee,
+    ):
+        if val:
+            out.add(int(val))
+    return out
+
+
+def _has_manual_assign(db: Session, task_id: int) -> bool:
+    """这张任务有没有被**人工派发**过（`flow_assign` 动作）。
+
+    为什么需要它：`_sync_main_assignees` 旧注释写着「人工派发优先」，但旧代码只判断
+    "当前 `assignee_id` 是否仍在子任务实施人里" —— 人工派给 C、子任务派给 B 时，
+    C 不在 `all_ids` 里，于是 `assignee_id` 被**静默改成 B**，人工派发被冲掉。
+
+    这里用 `task_activity` 里的 `status` 事件 + `detail.action == 'assign'` 作为"派发过"的证据
+    （`flow.flow_assign` 经 `_apply_status` 写入）。**不改表结构**就能区分"人工派发"与"子任务推导"。
+
+    ⚠️ **必须排除 `detail.auto == True`**：`_auto_advance_main` 在子任务指派/开工时也会写一条
+    `action='assign'` 的活动（带 `auto: True`、`by_subtask`），那是**系统自动流转**，不是人工派发。
+    不排除的话，只要建过子任务就会被误判为"人工派发过"，导致 `assignee_id` 永远不再跟随子任务
+    （实测复现：建 2 个步骤再改派，主任务处理人卡在旧值、旧协作者也删不掉）。
+    """
+    from app.modules.task.models import TaskActivity
+
+    try:
+        events = db.execute(
+            select(TaskActivity.detail).where(
+                TaskActivity.task_id == task_id,
+                TaskActivity.action == "status",
+            )
+        ).scalars().all()
+    except Exception:  # noqa: BLE001 - 活动表异常时按"没派发过"处理，退化为旧行为
+        return False
+    return any(
+        isinstance(d, dict) and d.get("action") == "assign" and not d.get("auto")
+        for d in events
+    )
+
+
+def _sync_main_assignees(db: Session, main: Task) -> None:
+    """主任务「实施人」与「协作者」都跟随子任务实施人（v1.4 / 第 16 轮改为**双向同步**）。
+
+    规则（按顺序）：
+    1. `all_ids` = 所有子任务实施人（去重保序）；
+    2. **主任务实施人**：若当前 `assignee_id` 在 `all_ids` 里、或它是**人工派发**的值，就不动；
+       否则取 `all_ids[0]`。没有任何实施人时**不动**（可能是人工派的整单处理人，不该被清空）；
+    3. **加入**：`all_ids` 全部进 `task_member`（否则看不到任务、收不到通知）；
+    4. **移除**（第 16 轮新增）：`task_member` 里 `role=collaborator`、且既不在 `all_ids`、
+       也不是流程身份的人，移出协作者。
+
+    为什么必须能移除：旧实现只增不减，把某人的步骤改派给别人后，他**仍然是协作者**，
+    仍能看到任务、仍收到全部通知，且界面无处可移除 —— 协作者退化成只增不减的垃圾堆。
+
+    **口径取舍**：协作者 = "当前干活的人"，由子任务指派**权威决定**。
+    因此**手动加进来的旁观者也会被同步移除**（只要他不再担任任何步骤）。
+    需要长期旁观请用「编辑协作人」重新加，或给 TA 派一个步骤。
+    若将来要支持"手动旁观者独立存在"，正确做法是给 `task_member` 加来源字段
+    （`source='manual'|'subtask'`）并在移除条件里判它，**而不是**在这里放宽整体条件。
     """
     from app.modules.task.models import TaskSubtask
+
+    # 同步前的 assignee_id 可能是人工派发值
+    assignee_before = int(main.assignee_id) if main.assignee_id else None
+    manual_assigned = _has_manual_assign(db, main.id)
+    # ⚠️ 只有**人工派发**的处理人才能进"硬性身份"保护：
+    # `assignee_id` 本身就是跟随子任务计算的，把它无条件当"身份"会让每个曾当过处理人的人
+    # 永远留在协作者里（实测：改派后旧人删不掉，S2/S3 用例红）。
+    hard = _hard_identity_ids(main, explicit_assignee=assignee_before if manual_assigned else None)
 
     rows = db.execute(select(TaskSubtask).where(TaskSubtask.task_id == main.id)).scalars().all()
     all_ids: list[int] = []
@@ -319,17 +419,33 @@ def _sync_main_assignees(db: Session, main: Task) -> None:
         for i in _assignee_ids_of(r):
             if i not in all_ids:
                 all_ids.append(i)
-    if not all_ids:
-        return
-    # 全部加入协作者（能看任务 + 收通知）
-    task_service._insert_members(db, main.id, all_ids, role=MEMBER_ROLE_COLLABORATOR)
-    # 主任务实施人：首选保持人工派发的值（若仍有效），否则取第一个
-    current = main.assignee_id
-    if current and int(current) in all_ids:
-        return
-    if current is None or int(current) not in all_ids:
-        main.assignee_id = all_ids[0]
-        main.assigned_at = main.assigned_at or now_utc()
+
+    # ---- 1) 主任务实施人：**人工派发优先**
+    # 旧实现只判"是否仍在 all_ids 里"，导致人工派给 C、子任务派给 B 时 C 被静默改掉。
+    # 现在：人工派发过且当前处理人有效 → 绝不动它；否则才跟随子任务取第一个。
+    if all_ids:
+        if manual_assigned and assignee_before is not None:
+            pass  # 尊重人工派发（即使当前处理人不是任何步骤的实施人）
+        elif assignee_before is None or assignee_before not in all_ids:
+            main.assignee_id = all_ids[0]
+            main.assigned_at = main.assigned_at or now_utc()
+
+    # ---- 2) 加入协作者
+    if all_ids:
+        task_service._insert_members(db, main.id, all_ids, role=MEMBER_ROLE_COLLABORATOR)
+
+    # ---- 3) 移除"由子任务派生、但已不干活"的人
+    keep = set(all_ids) | hard
+    stale = [
+        int(m.user_id)
+        for m in db.execute(select(TaskMember).where(TaskMember.task_id == main.id)).scalars().all()
+        if m.role == MEMBER_ROLE_COLLABORATOR and int(m.user_id) not in keep
+    ]
+    if stale:
+        db.execute(delete(TaskMember).where(TaskMember.task_id == main.id, TaskMember.user_id.in_(stale)))
+        task_service.add_activity(db, main.id, None, ACT_MEMBER, {"action": "unassign_sync", "removed": stale})
+        logger.info("任务 %s：子任务改派后移出协作者 %s", main.id, stale)
+    db.flush()
     main.updated_at = now_utc()
     db.flush()
 
@@ -507,8 +623,8 @@ def _write_subtask_change(
         from_status=main.status,
         to_status=main.status,
         content=f"【实施步骤】「{sub.title}」" + "；".join(parts),
-        # 与流转记录同口径：最多 5 个附件
-        file_ids=[int(f) for f in (file_ids or []) if f][:5] or None,
+        # 与流转记录同口径：附件上限取 service.MAX_PROGRESS_ATTACHMENTS（第 13 轮起为 20）
+        file_ids=[int(f) for f in (file_ids or []) if f][: task_service.MAX_PROGRESS_ATTACHMENTS] or None,
         created_at=now_utc(),
     )
     db.add(rec)
@@ -601,6 +717,9 @@ def update_subtask(
     """修改步骤（标题/说明/实施人/状态/排序）。"""
     main = task_service.get_task_or_404(db, task_id, user)
     _assert_ops(main)
+    # 挂起中不允许动步骤（第 13 轮需求 5：挂起 = 静止）；`_assert_received` 只拦挂起，
+    # 这里**不能**用它拦 pending_receive —— 历史上待接收状态的步骤是可以改的，别顺带改掉。
+    _assert_not_suspended(main)
     row = _get_subtask_or_404(db, task_id, subtask_id)
 
     # 状态更新允许处理人本人；其它字段只允许管理者
@@ -823,6 +942,7 @@ def reorder_subtasks(db: Session, user: CurrentUser, task_id: int, *, ordered_id
     """
     main = task_service.get_task_or_404(db, task_id, user)
     _assert_ops(main)
+    _assert_not_suspended(main)  # 挂起 = 静止（第 13 轮需求 5）
     _assert_can_manage(db, user, main)
 
     ids: list[int] = []
@@ -889,6 +1009,7 @@ def delete_subtask(db: Session, user: CurrentUser, task_id: int, subtask_id: int
     """删除步骤（物理删除；想保留痕迹可改状态为 canceled）。"""
     main = task_service.get_task_or_404(db, task_id, user)
     _assert_ops(main)
+    _assert_not_suspended(main)  # 挂起 = 静止（第 13 轮需求 5）
     _assert_can_manage(db, user, main)
     row = _get_subtask_or_404(db, task_id, subtask_id)
     title = row.title

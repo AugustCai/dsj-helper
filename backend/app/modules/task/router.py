@@ -42,7 +42,9 @@ from app.modules.task.schemas import (
     FlowReceiveIn,
     FlowRejectIn,
     FlowReopenIn,
+    FlowStopIn,
     FlowSubmitIn,
+    FlowSuspendIn,
     ImageTaskCreateIn,
     ImageTaskRecognizeIn,
     CommentIn,
@@ -778,7 +780,55 @@ def flow_cancel(
     current: CurrentUser = Depends(require_page("task.list")),
 ):
     """撤销（`pending_receive → closed`）：**仅创建人**，用于误报。"""
-    out = flow_service.flow_cancel(db, current, task_id, reason=payload.reason, request=request)
+    out = flow_service.flow_cancel(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+# ---------------------------------------------------------------- 停止 / 挂起 / 恢复（第 13 轮需求 4、5）
+# 路由层只闸"角色有没有这个操作码"（`require_action`），"这个人对这张单能不能做"在
+# `flow.flow_stop/flow_suspend/flow_resume` 里（复用 `service.can_*_task`，与详情页按钮同源）。
+@router.post("/tasks/{task_id}/stop")
+def flow_stop(
+    task_id: int,
+    payload: FlowStopIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**停止任务**（任何未闭环 → `closed`）：责任人 / 创建人可直接关闭。
+
+    与「确认完成」都落 `closed`，但 `stop_reason="stop"`，报告里不算"确认完成"。
+    """
+    out = flow_service.flow_stop(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/suspend")
+def flow_suspend(
+    task_id: int,
+    payload: FlowSuspendIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**挂起任务**（→ `suspended`）：挂起后列表自动排到最后，仍是未闭环。"""
+    out = flow_service.flow_suspend(db, current, task_id, reason=payload.reason, file_ids=payload.file_ids, request=request)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/resume")
+def flow_resume(
+    task_id: int,
+    payload: FlowContentIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**恢复任务**（`suspended → 挂起前的状态`）。"""
+    out = flow_service.flow_resume(db, current, task_id, reason=payload.content, file_ids=payload.file_ids, request=request)
     db.commit()
     return out
 
@@ -1067,6 +1117,25 @@ def add_members(
     current: CurrentUser = Depends(require_page("task.list")),
 ):
     out = service.add_members(db, current, task_id, payload.user_ids)
+    db.commit()
+    return out
+
+
+@router.put("/tasks/{task_id}/members")
+def set_members(
+    task_id: int,
+    payload: MembersIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("task.list")),
+):
+    """**整体设置**协作人（第 13 轮需求 2，「编辑协作者」弹窗用）。
+
+    与 `POST`（增量添加）/ `DELETE`（单删）的区别：这里传**完整的协作人列表**，
+    后端一次算清差集，只写一条活动 / 审计 / 通知；主责人会被自动保留、不会被这里移除。
+    返回设置后的协作人列表。
+    """
+    out = service.set_members(db, current, task_id, payload.user_ids)
     db.commit()
     return out
 
