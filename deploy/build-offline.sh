@@ -55,6 +55,7 @@ step "3/6 构建前端镜像"
 docker build --platform "${PLATFORM}" \
   -f deploy/Dockerfile.web \
   -t "dsj-helper/web:${VERSION}" --build-arg "BUILD_INFO=${BUILD_INFO}" \
+  --build-arg "APP_VERSION=${VERSION}" --build-arg "APP_COMMIT=${GIT_COMMIT}" \
   --label "org.opencontainers.image.version=${VERSION}" \
   --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
   --label "org.opencontainers.image.created=${BUILD_TIME}" \

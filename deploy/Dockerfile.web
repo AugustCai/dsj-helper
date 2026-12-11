@@ -7,6 +7,12 @@ RUN npm config set registry "$NPM_REGISTRY" --global
 COPY web/package.json web/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 COPY web/ ./
+# 版本号必须在**构建时**注入前端（侧栏左下角展示的 `__APP_VERSION__`）：
+# `APP_VERSION` 让 vite.config.ts 的 buildAppInfo() 取到发行版本，`APP_COMMIT` 精确到提交，
+# 否则前端只能退回 web/package.json 的版本（与镜像标签/离线包名对不上）。
+ARG APP_VERSION=unknown
+ARG APP_COMMIT=unknown
+ENV APP_VERSION=${APP_VERSION} APP_COMMIT=${APP_COMMIT}
 RUN npm run build
 
 FROM nginx:1.27-alpine

@@ -42,7 +42,12 @@
           </template>
         </el-menu>
       </el-scrollbar>
-      <div v-if="!collapsed" class="side-foot text-3">v1.0 · 内网部署</div>
+      <!-- 版本号取**本次打包**的真实版本（`vite.config.ts` 注入的 `__APP_VERSION__`），
+           不要写死：写死的那份必然与镜像标签 / 离线包名对不上，用户报障时说不清装的哪一版。
+           悬停可看到 commit 与打包时间，便于唯一对应到一份代码。 -->
+      <div v-if="!collapsed" class="side-foot text-3">
+        <span :title="versionTip">v{{ appVersion.version }} · 内网部署</span>
+      </div>
     </aside>
 
     <div class="main">
@@ -282,6 +287,20 @@ const unread = ref(0)
 const unreadFailed = ref(false)
 const brandName = ref('运维支撑平台')
 const searchInput = ref<any>()
+
+/**
+ * 本次**打包**的真实版本（构建期常量，由 `vite.config.ts` 的 `buildAppInfo()` 注入）。
+ *
+ * 来源优先级：`VITE_APP_VERSION` / `APP_VERSION` 环境变量 > `deploy/.env.example` 的 `VERSION`
+ * > `web/package.json` 的 version。打包时会连同 commit 与构建时间一起注入。
+ */
+const appVersion = __APP_VERSION__
+/** 悬停提示：让"左下角的版本"能唯一对应到一份代码（报障时直接截图即可） */
+const versionTip = computed(() => {
+  const t = appVersion.buildTime
+  const when = t ? fmtTime(t) : ''
+  return `版本 v${appVersion.version}\n提交 ${appVersion.commit}${when ? `\n构建 ${when}` : ''}`
+})
 
 const notifyVisible = ref(false)
 const notifyLoading = ref(false)
