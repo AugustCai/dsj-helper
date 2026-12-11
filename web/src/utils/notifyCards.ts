@@ -18,7 +18,7 @@
  *    卡片上显示「共 N 条」），避免"派发 + 状态更新 + 评论"三条把屏幕塞满。
  * 5. **不阻塞任何业务**：订阅/渲染失败一律静默，站内信本身（铃铛 + 抽屉）不受影响。
  */
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 
 import { get, post } from '@/api/http'
 
@@ -262,26 +262,31 @@ export async function markRead(ids: number[]): Promise<void> {
 /**
  * 站内卡片状态（在布局层 `setup` 里调用一次即可）。
  *
- * 返回的 `cards` 直接渲染；`dismiss` 关闭单张（并把它代表的未读标为已读）；
+ * 返回的 `cards` 直接渲染（最多 `MAX_CARDS` 张）；`dismiss` 关闭单张（并把它代表的未读标为已读）；
  * `clearAll` 一次关掉全部（**不**标已读，用户可能只是想先清屏）。
  */
 export function useNotifyCards(opts: { onOpen?: (link: string) => void } = {}) {
-  const cards = ref<NotifyCard[]>([])
+  /**
+   * **完整待显示队列**（不是"删掉就没了"）。
+   *
+   * 界面上最多同时显示 `MAX_CARDS` 张，但队列里保留全部待处理的卡片 ——
+   * 用户每关掉一张，下一张就自动补位，直到所有通知都被处理完。
+   * 历史实现没有队列：第 4 条起只剩「还有 N 条」这行静态文字，关掉前面的卡片后
+   * 后面那些**永远不会再弹出来**，只能自己进抽屉翻。
+   */
+  const queue = ref<NotifyCard[]>([])
+  /** 当前展示的卡片 = 队列前 `MAX_CARDS` 张（computed：关掉一张，下一张自动浮上来） */
+  const cards = computed(() => queue.value.slice(0, MAX_CARDS))
+  /** 队列里超出展示上限的条数（界面上「还有 N 条」用） */
+  const folded = computed(() => Math.max(0, queue.value.length - MAX_CARDS))
   const enabled = ref(isCardEnabled())
-  /** 因超出 `MAX_CARDS` 被折叠的条数 */
-  const folded = ref(0)
-
-  function repush(next: NotifyCard[]) {
-    cards.value = next.slice(0, MAX_CARDS)
-    folded.value = Math.max(0, next.length - MAX_CARDS)
-  }
 
   function push(items: NotifyItem[]) {
     if (!enabled.value || !items.length) return
     const incoming = buildCards(items)
     if (!incoming.length) return
-    // 已经显示着的同 key 卡片：合并成一张
-    const merged = cards.value.map((c) => ({ ...c, ids: [...c.ids] }))
+    // 已经排在队列里的同 key 卡片：合并成一张
+    const merged = queue.value.map((c) => ({ ...c, ids: [...c.ids] }))
     for (const card of incoming) {
       const hit = merged.find((c) => c.key === card.key)
       if (hit) {
@@ -298,26 +303,37 @@ export function useNotifyCards(opts: { onOpen?: (link: string) => void } = {}) {
         merged.unshift({ ...card, ids: [...card.ids] })
       }
     }
-    repush(merged)
+    queue.value = merged
   }
 
-  /** 关闭单张卡片；`read` 为真时同时把该业务对象的这些通知标为已读 */
+  /** 从队列里摘掉一张（`dismiss` / `open` 共用） */
+  function remove(key: string): NotifyCard | undefined {
+    const hit = queue.value.find((c) => c.key === key)
+    // 只改 `queue`：`cards` 是 computed，关掉一张后前 3 张会自动补位
+    queue.value = queue.value.filter((c) => c.key !== key)
+    return hit
+  }
+
+  /**
+   * 关闭单张卡片。
+   *
+   * `read = true`（默认，即用户点「知道了」/「×」）时把该业务对象的通知标为已读；
+   * 关闭后队列里还有的话，下一张会**立刻补位**。
+   */
   async function dismiss(key: string, read = true) {
-    const hit = cards.value.find((c) => c.key === key)
-    repush(cards.value.filter((c) => c.key !== key))
+    const hit = remove(key)
     if (hit && read) await markRead(hit.ids)
   }
 
   function clearAll() {
     // 只清屏，不标已读：用户可能只是想先看清楚手头的事，未读仍留在铃铛里
-    repush([])
+    queue.value = []
   }
 
   /** 点卡片正文/「查看」：跳转并关闭（视为已看过 → 标已读） */
   async function open(key: string) {
-    const hit = cards.value.find((c) => c.key === key)
+    const hit = remove(key)
     if (!hit) return
-    repush(cards.value.filter((c) => c.key !== key))
     if (hit.link && hit.link.startsWith('/')) opts.onOpen?.(hit.link)
     await markRead(hit.ids)
   }
@@ -325,11 +341,11 @@ export function useNotifyCards(opts: { onOpen?: (link: string) => void } = {}) {
   function setEnabled(on: boolean) {
     enabled.value = on
     setCardEnabled(on)
-    if (!on) repush([])
+    if (!on) clearAll()
   }
 
   const off = onNotifications((fresh) => push(fresh))
   onBeforeUnmount(off)
 
-  return { cards, folded, enabled, push, dismiss, clearAll, open, setEnabled }
+  return { cards, queue, folded, enabled, push, dismiss, clearAll, open, setEnabled }
 }
