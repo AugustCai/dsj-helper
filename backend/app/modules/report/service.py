@@ -77,19 +77,33 @@ def resolve_period(report_type: str, period_start: date | None, period_end: date
 
 
 def _scope_clause_for_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None):
+    """报告的任务范围条件。
+
+    ⚠️ **口径修正（docs/24 §3，C 口径）**：个人 / 团队报告历史按 `Task.owner_id` 过滤，
+    而 `owner_id` 在建单后基本不变（= 建单时的 `assignee_id or 建单人`）。运维任务普遍由
+    接收人建单、再拆步骤派给多人，于是**给组员出的个人周报里没有他干的活**。
+    现在个人报告按「承办人 ∪ 决策人」取并集（既算他干的，也算他负责推进的）。
+    """
     from app.modules.task.models import Task
     from app.modules.task import service as task_service
 
     if scope_type == SCOPE_USER:
-        uid = scope_id or user.id
-        return Task.owner_id == uid
+        uid = int(scope_id or user.id)
+        return or_(task_service.task_host_clause(db, uid), task_service.task_decider_clause(uid))
     if scope_type == SCOPE_TEAM:
         from app.core.permissions import team_user_ids
 
         ids = team_user_ids(db, user)
         if ids is None:
             return None
-        return Task.owner_id.in_(ids)
+        id_list = sorted({int(i) for i in ids})
+        if not id_list:
+            return Task.id.is_(None)
+        # 团队 = 这些人的「承办 ∪ 决策」并集（同一口径，不因人数变多而换写法）
+        return or_(
+            *[task_service.task_host_clause(db, i) for i in id_list],
+            *[task_service.task_decider_clause(i) for i in id_list],
+        )
     if scope_type == SCOPE_PROJECT:
         return Task.project_id == scope_id if scope_id else None
     clause = task_service.scope_clause(db, user)

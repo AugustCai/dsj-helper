@@ -1,4 +1,4 @@
-﻿"""工作台「我的待办任务」必须能看到运维任务（docs/19 v1.3 回归）。
+"""工作台「我的待办任务」必须能看到运维任务（docs/19 v1.3 回归）。
 
 **踩坑**：工作台前端请求 `/tasks?mine=true&status=open,in_progress,pending`，
 这三个是**专项任务旧 6 态**；运维任务是 7 态（`pending_receive/received/assigned/processing`），
@@ -87,6 +87,13 @@ def test_team_load_has_alignment_columns(b3):
 
     历史问题：`team_load` 只返回 `{id,name,open,overdue}`，「负责资源」「本周完成」整列空白；
     且 `team_user_ids()` 对管理员返回 None 时被 `or [user.id]` 误缩成"只有自己"，一列只出现一个人。
+
+    ⚠️ docs/24 §3（C 口径）后，列含义被拆开：
+    - `open` = **承办中**（步骤实施人；无步骤时 assignee_id）——「他实际在干的活」；
+    - `deciding` = **决策中**（接收人/创建人）——「要他拍板/确认的单」；
+    - `unclosed` = 两者并集 ——「落在他身上的单」。
+    本用例建的单是「爱丽丝自己建、没拆步骤」，所以她**没有承办任务**（open=0）但有决策任务；
+    因此断言要看 `unclosed`（这正是当初要保证的「这一行有数」），而不是 `open`。
     """
     _create(b3, "alice")
 
@@ -94,11 +101,13 @@ def test_team_load_has_alignment_columns(b3):
     load = ov.get("team_load") or []
     assert load, "team_load 不能为空"
     for m in load:
-        assert {"id", "name", "resources", "open", "overdue", "week_done"} <= set(m), m
+        assert {"id", "name", "resources", "open", "overdue", "deciding", "unclosed", "week_done"} <= set(m), m
+        assert m["overdue"] <= m["open"], f"超期不能大于承办中：{m}"
     names = {m["name"] for m in load}
     assert {"管理员", "爱丽丝", "鲍勃"} <= names, f"管理员应看到全部成员，实际 {names}"
     alice = next(m for m in load if m["name"] == "爱丽丝")
-    assert alice["open"] >= 1
+    assert alice["unclosed"] >= 1, "爱丽丝是创建人/接收人，这张单要算在她身上"
+    assert alice["deciding"] >= 1
 
 
 def test_home_overview_exposes_workbench_fields(b3):

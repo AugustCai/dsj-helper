@@ -53,6 +53,35 @@
 - 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
 - 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
 - **系统名称统一为「运维支撑平台」**（旧称"数据资源巡检运维平台"已废弃）：页面标题取 `system_config.pref.brand_name`（默认值见 `settings.APP_NAME`、`audit/schemas.PreferencesOut.brand_name`），登录页/分享页/侧栏兜底文案均为「运维支撑平台」
+- **任务看板与人员归属口径（C 口径，第 16 轮，docs/24）**：
+  - **「谁在做这个任务」只有一个口径**，实现在 `task/service.py`：`PERSON_ROLE_HOST` / `PERSON_ROLE_DECIDER`、
+    `task_host_clause()` / `task_decider_clause()` / `task_person_clause()`（SQL 形态）、
+    `host_user_ids_of()`（批量内存形态）。**禁止在别的模块另写一份"谁在做"** —— 历史上三处各自实现，
+    导致同一份数据在不同页面数字不同（`_team_load` 超期 > 未闭环、`rank.tasks` 只统计建单人、
+    个人周报里没有组员干的活）。
+  - **承办人（host）**＝未取消步骤的实施人（`task_subtask.assignee_ids`，权威字段）；
+    **该任务没有任何有效步骤时**退化为 `task.assignee_id`。**已取消步骤不算**（全取消 = 视同无步骤）；
+    **已完成步骤仍算**（人还挂在单上推进，另用 `step_done` 标记）。
+  - **决策人（decider）**＝`received_by`，为空时退 `created_by`（与 `flow._may_confirm` 的兜底一致，
+    否则代录待认领的单会整批消失）。
+  - **⚠️ 只按 `assignee_id` 统计会漏人（实测）**：一条单拆 3 步派给张三/王五/李四时 `assignee_id` 只有一个值
+    （首个实施人），王五这类**只做中间步骤**的人会整个消失（实测王五 4 张只算成 2 张）。
+    `tests/test_task_board.py::TestHostClause` 锁死该回归。
+  - **SQL 与内存两形态必须一致**：`task_host_clause` ↔ `host_user_ids_of` 分叉 = 看板与列表各说各话，
+    `test_host_clause_matches_host_map` 守。
+  - **无主清单不可省**：待接收 / 已接收但没拆步骤的单，两个口径都算不出人（原开发库 73 张未闭环里占 55 张）。
+    只给承办人矩阵会让组长以为"组里没人干活"，任务看板必须并列 `orphans.unclaimed` / `received_no_steps`。
+  - **`_team_load` 的三列**：`open`（承办中）/ `deciding`（决策中）/ `unclosed`（并集），
+    `overdue` 与 `open` **同口径**（硬约束 `overdue ≤ open`）；前端「人员负载」看 `unclosed` 才是"这个人身上有多少事"。
+  - **报告口径**：`report/service._scope_clause_for_tasks` 的个人/团队范围按「承办 ∪ 决策」取并集，
+    不再用 `Task.owner_id`（它建单后基本不变，等于统计"谁建的单"）。
+  - **任务看板页面** `board.task`（`/board/task`，`GET /boards/task-board`）：**默认只授 admin + leader**，
+    operator 不授（管理视角）；`scope=team` 再叠 `can_see_all_tasks()`，**不静默降级**。
+    路由 `/boards/task-board` **必须排在 `/boards/{board_id}` 之前**。
+  - **实施踩坑（必读）**：① `OVERDUE_BUCKETS` 的字段名不能用连字符（`f"overdue_4-7"` 与初始化的 `overdue_4_7`
+    对不上 → KeyError → 整块矩阵**静默降级成空表**），现用四元组把展示标签与字段名分开；
+    ② **`has_table()` 会清空 SQLite 内存库**（`StaticPool` 下 `inspect()` 另开/回收连接，
+    让同 session 后续查询全部返回空），任务看板因此不使用它，测试里必须用时 `monkeypatch` 掉（生产 MySQL 不受影响）。
 - **任务列表置顶与排序、批量处理**（第 7 轮）：
   - **排序默认「优先级 → 截止日期」**（`DEFAULT_TASK_SORT = "priority,due_at"`）。排序是**业务语义**，
     不能交给 `apply_sort` 按字符串排：`priority` 用 `CASE` 映射 P1<P2<P3；`due_at` **为空恒排最后**
@@ -245,6 +274,10 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 **第五轮新增测试（任务导图 docs/21）**：
 - `test_task_map.py`（20）**`GET /tasks/map`**：路由不被 `{task_id}` 抢占、401/403、`scope=mine` 与 `/tasks?mine=true` 条数一致、`scope=all` 越权 403（**不静默降级**）、**D3 可见性口径**（`can_see_all_tasks` 按 `data_scope`，`task:edit` 不算）、五层结构、**L2 标签来自 `task_category.name`**、节点统计自洽（`open+resolved+done==total`、子节点之和==父节点）、**进度取算术平均不是求和**、叶子进度==详情 `progress_info.percent`、**专项任务 6 态映射**（draft0/open10/in_progress50/pending40/resolved90/closed100）、逾期判定（已关闭不算）、**跨期关闭计入本期**、**时间窗与报告同源**（`task_in_period_clause`）、置顶按用户、**两种截断分离**（`leaf_truncated` vs 顶层 `truncated`）、专项分支、空数据、非法参数
 
+**第 16 轮新增测试（任务看板 / C 口径，docs/24）**：
+- `test_task_board.py`（21）**人员归属口径 + 任务看板**：只做中间步骤的人**必须**算承办人（并用同一用例证明「只按 `assignee_id`」会漏）、多实施人每人各计、已取消步骤不算 / 已完成步骤仍算、无步骤回落 `assignee_id`、步骤全取消等同无步骤、**SQL 口径 == 内存口径**、决策人接收人/创建人兜底、待接收与已接未派活进无主清单、路由不被 `{board_id}` 抢占、运维人员 403、组长能看到组员的承办任务、`scope=team` 无团队范围时拒绝不降级、`overdue ≤ todo` 且分桶之和 == 超期数、无样本时 `ontime_rate is None`、`_team_load` 超期不超未闭环、`rank.tasks` 中间步骤选手上榜且建单人不顶替
+- 同步更新：`test_access_catalog.py`（operator 页面豁免加 `board.task`）、`test_workbench_todo.py`（人员负载断言改为 `unclosed`/`deciding` 并校验新增列）
+
 > **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
 > `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
 
@@ -320,7 +353,7 @@ dsj-helper/
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` | `/reports*` |
-| `dashboard` | `board/board_widget` | `/boards*`, `/home/*`（**`GET /home/board`** 为工作台重设计聚合：任务 KPI + 状态漏斗 + 专项进展 + 预警摘要 + 辅助区 + 团队负载，实现在 `dashboard/home_view.py`，**分块失败只降级该块**） |
+| `dashboard` | `board/board_widget` | `/boards*`, `/home/*`（**`GET /home/board`** 为工作台重设计聚合：任务 KPI + 状态漏斗 + 专项进展 + 预警摘要 + 辅助区 + 团队负载，实现在 `dashboard/home_view.py`，**分块失败只降级该块**）<br>**任务看板（docs/24，第 16 轮）**：`GET /boards/task-board?scope=team|mine&range=week|month|quarter|custom&start=&end=&category_id=&project_id=&priority=&member_id=` —— 管理视角「谁在干什么/谁超期/完成多少」，实现在 `dashboard/task_board.py`（KPI + 承办人矩阵 + 决策人矩阵 + 无主清单 + 明细，四块各自降级）；**页面 `board.task`（`/board/task`）默认只授 admin + leader**；人员归属口径见 §1「任务看板与人员归属口径（C 口径）」 |
 
 > 新增模块：在 `app/modules/<name>/` 实现 4 件套 → 在 `app/modules/registry.py` 注册 → 在 `app/db/base_import.py` 的 `_MODELS` 登记 → 写 Alembic 迁移 → **更新本文件**。
 

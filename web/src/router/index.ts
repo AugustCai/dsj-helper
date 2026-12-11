@@ -44,6 +44,8 @@ const routes: RouteRecordRaw[] = [
       { path: 'board/mine', name: 'board-mine', component: () => import('@/views/board/BoardView.vue'), meta: { title: '我的看板', page_key: 'board.mine' } },
       { path: 'board/projects', name: 'board-projects', component: () => import('@/views/board/ProjectBoardView.vue'), meta: { title: '专项看板', page_key: 'board.project' } },
       { path: 'board/global', name: 'board-global', component: () => import('@/views/board/GlobalBoardView.vue'), meta: { title: '全体大板', page_key: 'board.global' } },
+      // 任务看板（docs/24）：管理视角——组内谁在干什么 / 谁超期 / 完成多少。默认只授 leader + admin。
+      { path: 'board/task', name: 'board-task', component: () => import('@/views/board/TaskBoardView.vue'), meta: { title: '任务看板', page_key: 'board.task' } },
       // 任务分类（docs/22 §5.1：原「任务模板」页升级而来；页面码 task.category）
       // 旧路径 /task/templates 保留重定向，避免收藏/旧链接 404
       { path: 'task/categories', name: 'task-categories', component: () => import('@/views/task/CategoryView.vue'), meta: { title: '任务分类', parent: '/task/list', page_key: 'task.category' } },

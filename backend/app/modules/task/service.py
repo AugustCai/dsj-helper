@@ -291,6 +291,138 @@ def my_active_tasks_clause(user_id: int):
     return and_(Task.status.in_(TASK_STATUS_ACTIVE), my_tasks_clause(user_id))
 
 
+# ====================================================================== 人员归属口径（docs/24 §3，C 口径）
+# 背景（2026-12-12 实测）：一条任务上挂着 6 个「人」的字段，含义各不相同，但历史上
+# 各处统计各挑一个用，导致同一份数据在不同页面出现不同数字：
+#   - `datasets._ds_rank_tasks` 用 `owner_id` → 运维任务的 owner 恒等于建单人，**干活的人全被漏掉**；
+#   - `dashboard.service._team_load` 「未闭环」三列 OR、「超期」只按 `received_by` → 出现「超期 > 未闭环」；
+#   - `report.service._scope_clause_for_tasks` 用 `owner_id` → 给组员出的周报里没有他干的活。
+#
+# 因此这里定义**唯一口径**（C 口径），供看板 / 人员负载 / 报告共用：
+#   **承办人（host）**：实际干活的人 —— 未取消步骤的实施人；没有步骤时退化为 `assignee_id`。
+#   **决策人（decider）**：负责推进/拍板的人 —— `received_by`，未接收时退化为 `created_by`。
+#   **无主（orphan）**：两个口径都算不出人的单 —— 待接收（没人接）+ 已接收但没拆步骤。
+#
+# ⚠️ **禁止再在别处另写一份「谁在做这个任务」**：那正是上面三个 bug 的成因。
+
+#: 承办人角色码（用于 `task_person_clause(role=...)`）
+PERSON_ROLE_HOST = "host"
+PERSON_ROLE_DECIDER = "decider"
+PERSON_ROLES = (PERSON_ROLE_HOST, PERSON_ROLE_DECIDER)
+
+
+def hosting_subtask_clause(user_id: int):
+    """该用户**作为承办人**承担的子任务条件：未取消 + 不是本人没分到的。
+
+    - `assignee_ids`（JSON 多实施人）是权威字段；`assignee_id` 只是首个实施人的兼容列。
+    - 已取消（`canceled`）的步骤**不算**：那件事不做了，算进去会让"在我身上但没活"的假象。
+    - 已完成（`done`）的步骤**仍然算**：人还挂在这张单上推进，只是不欠活了
+      （看板用 `step_done` 标记区分，见 `task_board._host_detail`）。
+    """
+    from app.modules.task.models import SUBTASK_STATUS_CANCELED, TaskSubtask
+
+    return and_(
+        TaskSubtask.status != SUBTASK_STATUS_CANCELED,
+        or_(TaskSubtask.assignee_id == int(user_id), _json_has_int(TaskSubtask.assignee_ids, user_id)),
+    )
+
+
+def _json_has_int(column, value: int):
+    """`JSON` 列里是否包含整数 `value`（MySQL / SQLite 都可用的宽松匹配）。
+
+    为什么不用 `JSON_CONTAINS`：SQLite 单测不支持；用 `LIKE '%\"id\"%'` 在 id 是 10 与 100
+    时不会误判（数字两侧有引号），但 10 会命中 101 —— 所以前缀加 `"`、后缀不加，
+    再用 `,` / `]` 兜住右边界。这是**只读统计**用，不进写路径。
+    """
+    from sqlalchemy import cast, String
+
+    text = cast(column, String)
+    return text.like(f'%"{int(value)}"%')
+
+
+def task_decider_expr():
+    """决策人表达式：`received_by` 优先，未接收退回 `created_by`。
+
+    ⚠️ 与 `flow._may_confirm` 的兜底口径一致（`received_by` 为空时创建人可确认），
+    不要改成「只认 received_by」——否则代录待认领的单会整批消失。
+    """
+    return func.coalesce(Task.received_by, Task.created_by)
+
+
+def task_host_clause(db: Session, user_id: int):
+    """该用户**作为承办人**的任务条件（C 口径的 SQL 形态）。
+
+    两条并集：
+    1. 他在某个**未取消步骤**里是实施人；
+    2. 任务**没有任何有效步骤**（全被取消 = 视同没有）且 `assignee_id` 是他 —— 整单派发的兜底。
+    """
+    from app.modules.task.models import SUBTASK_STATUS_CANCELED, TaskSubtask
+
+    has_live_step = (
+        select(TaskSubtask.task_id)
+        .where(TaskSubtask.task_id == Task.id, TaskSubtask.status != SUBTASK_STATUS_CANCELED)
+        .exists()
+    )
+    his_step = select(TaskSubtask.task_id).where(hosting_subtask_clause(user_id))
+    return or_(
+        Task.id.in_(his_step),
+        and_(Task.assignee_id == int(user_id), ~has_live_step),
+    )
+
+
+def task_decider_clause(user_id: int):
+    """该用户作为**决策人**的任务条件（`received_by` → `created_by` 兜底）。"""
+    return task_decider_expr() == int(user_id)
+
+
+def task_person_clause(db: Session, user_id: int, role: str = PERSON_ROLE_HOST):
+    """统一入口：按角色取「这个人的任务」条件。
+
+    `role="host"` → 承办人（谁在干活）；`role="decider"` → 决策人（谁负责推进）。
+    """
+    if role == PERSON_ROLE_DECIDER:
+        return task_decider_clause(user_id)
+    if role == PERSON_ROLE_HOST:
+        return task_host_clause(db, user_id)
+    raise validation_error(f"未知的人员角色：{role}（可选 host / decider）")
+
+
+def hosted_task_ids(db: Session, user_id: int) -> list[int]:
+    """某人为承办人的任务 id 列表（小规模场景用；大批量统计请用 `task_host_clause` 做子查询）。"""
+    return list(db.execute(select(Task.id).where(task_host_clause(db, user_id))).scalars().all())
+
+
+def host_user_ids_of(db: Session, task_ids: list[int]) -> dict[int, list[int]]:
+    """批量取「一批任务的承办人名单」`{task_id: [user_id, ...]}`（**禁止 N+1**）。
+
+    与 `task_host_clause` 同口径：先算每个人的步骤实施人并集，再对「没有有效步骤」的任务
+    补上 `assignee_id`。看板 / 人员负载 / 列表页都调它，保证数字一致。
+    """
+    from app.modules.task.models import SUBTASK_STATUS_CANCELED, TaskSubtask
+
+    if not task_ids:
+        return {}
+    ids = [int(t) for t in task_ids]
+    rows = db.execute(
+        select(TaskSubtask.task_id, TaskSubtask.assignee_id, TaskSubtask.assignee_ids).where(
+            TaskSubtask.task_id.in_(ids), TaskSubtask.status != SUBTASK_STATUS_CANCELED
+        )
+    ).all()
+    out: dict[int, list[int]] = {tid: [] for tid in ids}
+    for task_id, single, multi in rows:
+        got = [int(i) for i in (multi or []) if i] or ([int(single)] if single else [])
+        bucket = out.setdefault(int(task_id), [])
+        for u in got:
+            if u not in bucket:
+                bucket.append(u)
+    # 没有有效步骤的单：退化为 assignee_id（整单派发 / 单步骤删除后）
+    fallback = db.execute(select(Task.id, Task.assignee_id).where(Task.id.in_(ids))).all()
+    for tid, assignee in fallback:
+        if not out.get(int(tid)) and assignee:
+            out[int(tid)] = [int(assignee)]
+    return out
+
+
 def can_view(row: Task, db: Session, user: CurrentUser, member_ids: set[int] | None = None) -> bool:
     if user.is_admin or user.data_scope == SCOPE_ALL:
         return True

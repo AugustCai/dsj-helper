@@ -96,6 +96,9 @@ PAGES: list[PageDef] = [
     PageDef("board.mine", "我的看板", "dashboard", "/board/mine", "board-mine", "数据看板", "DataAnalysis"),
     PageDef("board.project", "专项看板", "dashboard", "/board/projects", "board-projects", "数据看板", "DataAnalysis"),
     PageDef("board.global", "全体大板", "dashboard", "/board/global", "board-global", "数据看板", "DataBoard"),
+    # 任务看板（docs/24）：管理视角——组内「谁在干什么 / 谁超期 / 完成了多少」。
+    # 与另外三块的区别：那三块是**资源/预警/任务混合**的通用看板；这一块是**按人**的任务管理视图。
+    PageDef("board.task", "任务看板", "dashboard", "/board/task", "board-task", "数据看板", "Tickets"),
     # ---- 运维日历 ----
     PageDef("ops.calendar", "日历总览", "ops", "/ops/calendar", "ops-calendar", "运维日历", "Calendar"),
     PageDef("ops.leave", "请假与审核", "ops", "/ops/leaves", "ops-leaves", "运维日历", "Document"),
@@ -289,6 +292,10 @@ ACTIONS: list[ActionDef] = [
     _a("board.mine.layout", "编辑布局/增删组件", "board:layout", ("board.mine", "board.project")),
     _a("board.mine.delete", "删除看板", "board:delete", ("board.mine", "board.project")),
     _a("board.global.edit", "编辑全体大板", "board:global_edit", "board.global"),
+    # 任务看板（docs/24）：`view` 是只读码、由页面派生（不另授）；`export` 单独可授——
+    # 组长要给上级汇报才导出，运维人员装了入口也不该顺带拿到全员明细导出。
+    _a("board.task.view", "查看任务看板（团队视角）", "task_board:view", "board.task", "按人统计组内任务，只读", readonly=True),
+    _a("board.task.export", "导出任务看板", "task_board:export", "board.task", "导出为 Excel/CSV，含全员明细", readonly=True),
     # ------------------------------------------------------------------ 运维日历
     _a("ops.calendar.holiday", "维护节假日/调休", "calendar:manage", "ops.calendar"),
     _a("ops.calendar.import", "导入节假日", "calendar:import", "ops.calendar"),
@@ -437,6 +444,7 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("board.mine", sort=51, group_key="menu.board"),
     _leaf("board.project", sort=52, group_key="menu.board"),
     _leaf("board.global", sort=53, group_key="menu.board"),
+    _leaf("board.task", sort=54, group_key="menu.board"),
     # 运维日历
     _group("menu.ops", "运维日历", "Calendar", 60),
     _leaf("ops.calendar", sort=61, group_key="menu.ops"),
@@ -829,7 +837,10 @@ _SHARED_PAGE_KEYS = (
     + [_s.page_key for _s in _LEDGER_SPECS]
 )
 
-_LEADER_ONLY_PAGE_KEYS: list[str] = []
+# 任务看板（docs/24）是**管理视角**：只给组长与管理员，不进 `_SHARED_PAGE_KEYS`。
+# 运维人员进来只会看到自己那几行（scope=team 直接 403），没有信息量，反而多一个点进去报错的入口。
+# `task_board:view/export` 由本页面派生（view 只读恒授、export 随之一起，见 `_action_codes_for`）。
+_LEADER_ONLY_PAGE_KEYS: list[str] = ["board.task"]
 _OPERATOR_PAGE_KEYS: list[str] = [
     k
     for k in _SHARED_PAGE_KEYS

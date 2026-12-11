@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.permissions import CurrentUser, get_current_user, require_action, require_any_page, require_page
 from app.db.session import get_db
 from app.modules.dashboard import datasets, home_view, service
+from app.modules.dashboard import task_board as task_board_service
 from app.modules.dashboard.registry import list_widget_types
 
 router = APIRouter()
@@ -135,6 +136,42 @@ def ensure_default(db: Session = Depends(get_db), current: CurrentUser = Depends
     board = service.ensure_default_board(db, current)
     db.commit()
     return service.get_board(db, current, board.id)
+
+
+# ====================================================================== 任务看板（docs/24）
+# ⚠️ **必须定义在 `/boards/{board_id}` 之前**（AGENTS.md 路由约定）：`/boards/task-board`
+# 是静态子路径，放在后面会被当成 board_id 解析 → 422。
+@router.get("/boards/task-board")
+def task_board(
+    scope: str = Query(default="team", pattern="^(team|mine)$", description="team=团队(管理视角) / mine=只看与我有关的"),
+    range: str = Query(default="month", description="week / month / quarter / custom（北京时间自然日）"),
+    start: str | None = Query(default=None, description="range=custom 时的起始日 YYYY-MM-DD"),
+    end: str | None = Query(default=None, description="range=custom 时的结束日 YYYY-MM-DD"),
+    category_id: int | None = Query(default=None, description="任务二级分类"),
+    project_id: int | None = Query(default=None, description="所属专项"),
+    priority: str | None = Query(default=None, description="P1,P2,P3（可逗号分隔）"),
+    member_id: int | None = Query(default=None, description="只看某个成员"),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page("board.task")),
+):
+    """**任务看板**（管理视角）：一次请求给全「谁在干什么 / 谁超期 / 完成了多少」。
+
+    **口径见 `app/modules/dashboard/task_board.py` 顶部**（C 口径：承办人 / 决策人 / 无主清单）。
+    `scope=team` 需要组内或全部数据范围（`can_see_all_tasks`），**不静默降级**——否则组长
+    会以为自己看到的就是全组，实际只看到自己。
+    """
+    return task_board_service.build_task_board(
+        db,
+        current,
+        scope=scope,
+        range_key=range,
+        start=start,
+        end=end,
+        category_id=category_id,
+        project_id=project_id,
+        priority=priority,
+        member_id=member_id,
+    )
 
 
 @router.get("/boards/{board_id}")

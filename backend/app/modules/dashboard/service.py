@@ -468,63 +468,82 @@ def _home_tips(db: Session, user: CurrentUser) -> dict[str, Any]:
 
 
 def _team_load(db: Session, user: CurrentUser, limit: int = 12) -> list[dict[str, Any]]:
-    """人员负载（工作台「团队概览」）：每人未闭环任务数 / 超期数。按未闭环降序。"""
+    """人员负载（工作台「团队概览」）。
+
+    列含义（docs/24 §3，C 口径）：
+    - `open`     **承办中**——他实际在干的未闭环单（步骤实施人；无步骤时 assignee_id）；
+    - `overdue`  **承办中且已超期**（与 `open` 同一口径，绝不出现超期 > open）；
+    - `deciding` **决策中**——他是接收人（未接收时为创建人）的未闭环单，即「要他拍板/确认的单」；
+    - `unclosed` 上面两者的并集（"落在他身上的单"，用于排行与直觉一致）。
+
+    ⚠️ 为什么必须区分 `open` / `deciding`：运维任务普遍是「A 接收建单 → 拆步骤派给 B/C」，
+    历史实现只按 `received_by/assignee_id/owner_id` 三列 OR，把「谁负责」和「谁在干」混成一个数：
+    既看不到只做中间步骤的 B/C，又让 A 的数字虚高；`overdue` 还只按 `received_by` 单独算，
+    出现「超期 5 > 未闭环 3」。分离后两列各自自洽，并集才是「这个人身上有多少事」。
+    """
     try:
-        from sqlalchemy import and_, func as _func, select as _select
+        from sqlalchemy import func as _func, select as _select
 
         from app.core.permissions import team_user_ids
         from app.modules.task.models import TASK_STATUS_ACTIVE, Task
+        from app.modules.task.service import task_person_clause
         from app.modules.user.models import SysUser
 
         # team_user_ids 对管理员/ALL 返回 None（= 不过滤），不要用 `or [user.id]` —— 那样会把团队缩成自己一个人
         ids = team_user_ids(db, user)
-        stmt = (
-            _select(
-                SysUser.id,
-                SysUser.display_name,
-                SysUser.username,
-                _func.count(Task.id),
-            )
-            .select_from(SysUser)
-            .outerjoin(
-                Task,
-                and_(
-                    Task.status.in_(TASK_STATUS_ACTIVE),
-                    or_(Task.received_by == SysUser.id, Task.assignee_id == SysUser.id, Task.owner_id == SysUser.id),
-                ),
-            )
-            .group_by(SysUser.id, SysUser.display_name, SysUser.username)
-        )
+        members = db.execute(_select(SysUser.id, SysUser.display_name, SysUser.username)).all()
         if ids is not None:
-            stmt = stmt.where(SysUser.id.in_(ids))
-        rows = db.execute(stmt).all()
-        overdue = dict(
-            db.execute(
-                _select(Task.received_by, _func.count())
-                .where(
-                    Task.status.in_(TASK_STATUS_ACTIVE),
-                    Task.due_at.isnot(None),
-                    Task.due_at < now_utc(),
-                    Task.received_by.isnot(None),
+            allowed = {int(i) for i in ids}
+            members = [m for m in members if int(m[0]) in allowed]
+
+        now = now_utc()
+        out: list[dict[str, Any]] = []
+        for uid, name, uname in members:
+            uid = int(uid)
+            host = task_person_clause(db, uid, role="host")
+            decider = task_person_clause(db, uid, role="decider")
+
+            def _count(clause) -> int:
+                return int(
+                    db.execute(
+                        _select(_func.count()).select_from(Task).where(Task.status.in_(TASK_STATUS_ACTIVE), clause)
+                    ).scalar()
+                    or 0
                 )
-                .group_by(Task.received_by)
-            ).all()
-        )
+
+            open_cnt = _count(host)
+            overdue_cnt = int(
+                db.execute(
+                    _select(_func.count())
+                    .select_from(Task)
+                    .where(
+                        Task.status.in_(TASK_STATUS_ACTIVE),
+                        Task.due_at.isnot(None),
+                        Task.due_at < now,
+                        host,
+                    )
+                ).scalar()
+                or 0
+            )
+            deciding_cnt = _count(decider)
+            out.append(
+                {
+                    "id": uid,
+                    "name": name or uname,
+                    "open": open_cnt,
+                    "overdue": overdue_cnt,
+                    "deciding": deciding_cnt,
+                    "unclosed": _count(or_(host, decider)),
+                }
+            )
+
         # 负责资源数 / 近 7 天完成数：前端「人员负载」表格的列，缺失会整列空白
         resource_counts = _resource_counts(db, user)
         done_counts = _task_done_counts(db, user)
-        out = [
-            {
-                "id": uid,
-                "name": name or uname,
-                "resources": int(resource_counts.get(uid) or 0),
-                "open": int(cnt or 0),
-                "overdue": int(overdue.get(uid) or 0),
-                "week_done": int(done_counts.get(uid) or 0),
-            }
-            for uid, name, uname, cnt in rows
-        ]
-        out.sort(key=lambda m: (-m["open"], -m["overdue"], m["name"]))
+        for item in out:
+            item["resources"] = int(resource_counts.get(item["id"]) or 0)
+            item["week_done"] = int(done_counts.get(item["id"]) or 0)
+        out.sort(key=lambda m: (-m["unclosed"], -m["overdue"], m["name"]))
         return out[:limit]
     except Exception as exc:  # noqa: BLE001
         logger.debug("team load failed: %s", exc)
