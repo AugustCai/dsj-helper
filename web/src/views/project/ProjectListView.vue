@@ -2,8 +2,10 @@
   <PageContainer title="专项管理" sub="按专项组织成员与文档；专项只能归档、不能删除">
     <template #actions>
       <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-      <!-- 新建绑 `proj.create`：没被管理员授权的角色看不到按钮是**正确行为**，不做兜底放开 -->
-      <el-button v-has-perm="'proj.create'" type="primary" :icon="Plus" @click="openCreate">新建专项</el-button>
+      <!-- 新建绑 `project:create`（操作码，**不是动作 key `proj.create`**）：
+           没被管理员授权的角色看不到按钮是**正确行为**，不做兜底放开。
+           写错成动作 key 会让 v-has-perm 永远查不到（授权里存的是操作码）→ 配了权限也不显示按钮。 -->
+      <el-button v-has-perm="'project:create'" type="primary" :icon="Plus" @click="openCreate">新建专项</el-button>
     </template>
 
     <!-- 筛选条 -->
@@ -73,7 +75,7 @@
 
       <div v-else-if="!rows.length && !loadError" class="card">
         <EmptyState :description="emptyText">
-          <el-button v-has-perm="'proj.create'" type="primary" @click="openCreate">新建专项</el-button>
+          <el-button v-has-perm="'project:create'" type="primary" @click="openCreate">新建专项</el-button>
         </EmptyState>
       </div>
 
@@ -300,7 +302,7 @@
         </el-table-column>
         <template #empty>
           <EmptyState :description="emptyText">
-            <el-button v-has-perm="'proj.create'" type="primary" @click="openCreate">新建专项</el-button>
+            <el-button v-has-perm="'project:create'" type="primary" @click="openCreate">新建专项</el-button>
           </EmptyState>
         </template>
       </el-table>
@@ -429,7 +431,9 @@ import { TOOLTIP_DELAY, TOOLTIP_DENSE } from '@/utils/tooltip'
  * - 期限徽标：长期 / 至 YYYY-MM-DD（剩 N 天）/ 已到期 / 已归档；
  * - 筛选：我参与的 / 我负责的 / 全部、状态（含已到期）、长期 / 有期限；
  * - 成员头像堆叠、存储占用进度、当前期进度；
- * - **新建按钮绑 `proj.create`**（不再是 `project:write`）；**没有删除入口**——专项只能归档；
+ * - **新建按钮绑操作码 `project:create`**（不再用动作 key `proj.create`，也不再是 `project:write`）：
+ *   `v-has-perm` 必须写**数据库里真实存在的权限码**，动作 key 在 `permissions` 里永远查不到；
+ * - **没有删除入口**——专项只能归档；
  * - 点卡片 / 行 → 跳 `/project/:id`。
  *
  * 能力判定口径：行内「编辑 / 续期 / 归档 / 恢复」看后端返回的 `my_capabilities`
@@ -750,7 +754,7 @@ async function save() {
     drawer.value = false
     await load()
   } catch {
-    /* 拦截器已 toast（403 表示管理员尚未授予 proj.create / proj.write，属预期） */
+    /* 拦截器已 toast（403 表示管理员尚未授予 project:create / project:write，属预期） */
   } finally {
     saving.value = false
   }

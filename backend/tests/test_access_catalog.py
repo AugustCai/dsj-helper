@@ -917,3 +917,75 @@ class TestNoCodePages:
         body = page_fn.group(1)
         assert "NO_CODE_PAGES" in body, "hasPage 未对无码页面放行（会重现 403 死循环）"
         assert "return true" in body
+
+
+class TestFrontendButtonPermCodes:
+    """前端 `v-has-perm` / `auth.has()` 必须写**权限码**，不能写后端 `ACTIONS` 里的 action key。
+
+    事故（2026-12-10，「运维人员看不到新增专项按钮」）：`ProjectListView.vue` 三处按钮写成
+    `v-has-perm="'proj.create'"`，而 `proj.create` 只是 `ACTIONS` 里的 **action key**，
+    数据库里的**权限码是 `project:create`**。管理员在「权限配置」勾「新建专项」存的是
+    `project:create`，`/auth/me` 下发同一份码，而 `v-has-perm` 拿 action key 去 `permissions`
+    里找，永远找不到 → **配了权限也不显示按钮**；后端 `require_action("proj.create")` 反而是放行的，
+    于是"接口能建、界面没入口"。
+
+    根因：`v-has-perm` / `auth.has()` 只做权限码字符串比对（**没有** action key → code 的映射），
+    所以模板与脚本里必须直接写 code。同类问题还有 `board:personal`（deprecated 老码）等，
+    本用例把整个 `web/src` 的引用都扫一遍，只想写"随手一个看着像权限码的字符串"就直接红。
+    """
+
+    WEB_SRC = BACKEND.parent / "web" / "src"
+    PROJECT_LIST = WEB_SRC / "views" / "project" / "ProjectListView.vue"
+    # `permission.ts` 自身只是指令定义，注释里的示例码不算
+    _SKIP_FILES = {"permission.ts"}
+
+    @classmethod
+    def _referenced_codes(cls, src: str) -> set[str]:
+        """取模板 `v-has-perm="..."` 与脚本 `auth.has/hasAction/hasPage('code')` 里的权限码。"""
+        codes: set[str] = set()
+        for attr in re.findall(r"v-has-perm=\"([^\"]*)\"", src):
+            codes.update(re.findall(r"'([^']+)'", attr))
+            codes.update(re.findall(r'\"([^\"]+)\"', attr))
+        for m in re.finditer(r"\bauth\.has(?:Action)?\(([^)]*)\)", src):
+            codes.update(re.findall(r"'([^']+)'", m.group(1)))
+        # `hasPage('x')` 传的是**页面 key**，不是权限码，另有用例覆盖，这里排除
+        return {c for c in codes if c and c != "*" and not c.startswith("menu:")}
+
+    def test_frontend_perm_references_are_real_codes(self):
+        if not self.WEB_SRC.exists():  # 只交付后端时跳过
+            pytest.skip("前端目录不存在")
+        from app.modules.user.permission_def import ACTIONS
+
+        action_keys = {a.key for a in ACTIONS}
+        offenders: dict[str, list[str]] = {}
+        for path in self.WEB_SRC.rglob("*"):
+            if path.suffix not in (".vue", ".ts") or path.name in self._SKIP_FILES:
+                continue
+            bad = set()
+            for code in self._referenced_codes(path.read_text(encoding="utf-8")):
+                # 单字符是文档示例（['a','b']），不算
+                if len(code) < 2 or pd.is_known_permission(code):
+                    continue
+                hint = "（这是 ACTIONS 的 action key，应改为其 code）" if code in action_keys else ""
+                bad.add(code + hint)
+            if bad:
+                offenders[str(path.relative_to(self.WEB_SRC))] = sorted(bad)
+        assert not offenders, (
+            "以下前端权限引用不是权限码，`v-has-perm`/`auth.has()` 只会做码比对，"
+            f"写成 action key 会导致「配了权限但按钮/入口不出现」：{offenders}"
+        )
+
+    def test_project_create_buttons_use_operation_code(self):
+        """回归：新建专项按钮必须绑 `project:create`（不是 action key `proj.create`）。"""
+        if not self.PROJECT_LIST.exists():
+            pytest.skip("前端文件不存在")
+        src = self.PROJECT_LIST.read_text(encoding="utf-8")
+        assert "v-has-perm=\"'proj.create'\"" not in src, (
+            "新建专项按钮仍绑 action key `proj.create`（应为权限码 `project:create`）"
+        )
+        assert src.count("v-has-perm=\"'project:create'\"") >= 3, "新建专项的三个入口都要绑 `project:create`"
+        # 口径对齐：后端动作 key `proj.create` 的权限码就是 `project:create`
+        assert pd.ACTION_BY_KEY["proj.create"].code == "project:create"
+        # 后端闸门也用同一个 key，改 key 名时两边要一起看
+        router = (BACKEND / "app" / "modules" / "project" / "router.py").read_text(encoding="utf-8")
+        assert 'require_action("proj.create")' in router

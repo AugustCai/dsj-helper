@@ -339,6 +339,7 @@ dsj-helper/
 | **F3 新增页面/权限必须进权限体系** | **任何新增页面、菜单、按钮级功能，都必须同时定义权限点并接入角色权限矩阵**，否则"配不了权限" | ① 后端 `app/modules/user/permissions_def.py` 的 `PERMISSIONS` 加权限点（**必须带 `group`**）；② 加入 `ROLE_MATRIX` 对应角色；③ 路由 `meta.perm` / 菜单 `perm` 用同一 code；④ 前端**不得硬编码权限目录**——权限矩阵从 `GET /roles/permissions` 拉取（`groupPermissions()` 分组渲染）。⑤ `tests/test_permission_catalog.py` 会校验"每个权限点都有分组且接口能返回"，新增权限点漏了会红 |
 | **F4 工作台权重：任务主、预警辅** | 工作台（`views/workbench/WorkbenchView.vue`）是**运维任务的主战场**：任务订单永远第一屏、第一权重，**预警只做摘要** | 版面自上而下固定为 ① 任务 KPI 六宫格 → ② 左 2/3 待办任务大表 + 右 1/3 **预警摘要窄栏**（只给 3 个数字 + 7 天趋势小图，**不得拉预警明细列表**）→ ③ 新看板（任务状态漏斗 / 专项进展）→ ④ 资源·巡检·值班小卡 → ⑤ 人员负载（仅团队口径）。<br>**数据一律来自 `GET /home/board` 一次请求**（任务表另走 `/tasks` 取其列表字段），**禁止在前端拼口径**；新增块必须先在 `dashboard/home_view.py` 里做，并保证**单块失败只降级该块、接口仍 200**（工作台白屏=用户第一印象崩）。口径复用 `my_tasks_clause/scope_clause/progress_of_task/derive_status`，不要另写一套。 |
 | **F5 子组件渲染的卡片必须自己声明等高** | 父组件 `.grid > .card { height:100% }` **管不到子组件根节点**（scoped 样式+组件边界） | 凡是"组件根节点就是 `.card`"的看板（`TaskFunnelBoard.vue` / `ProjectProgressBoard.vue` 等），**必须在子组件自己的 `<style scoped>` 里写 `display:flex; flex-direction:column; height:100%`**，否则同排两卡一高一矮（本轮实测 316 vs 429）。<br>同理：**骨架屏不能直接作为 `.grid` 的子元素**与真实卡片并列（会多占一格把真卡片挤到下一行），必须包在卡片槽位里（`<div v-else class="card"><el-skeleton/></div>`）。验证方法：`getBoundingClientRect().height` 两卡差值必须为 0。 |
+| **F6 前端权限引用一律写「权限码」，禁止写 action key** | `v-has-perm` / `auth.has()` **只做权限码字符串比对**（没有 action key → code 的映射），写错就恒为 false，表现为「配了权限但不显示按钮」 | 后端三层模型里 **action key**（`require_action("proj.create")` 用）与**权限码**（`ActionDef.code = "project:create"`，角色授权与 `/auth/me` 下发的就是它）是**两套字符串**。前端只能写**权限码**：`v-has-perm="'project:create'"`、`auth.has('task:meta_edit')`。<br>**事故（2026-12-10，运维人员看不到「新增专项」按钮）**：`ProjectListView.vue` 三处按钮写成 `v-has-perm="'proj.create'"`（action key），而管理员在「权限配置」勾「新建专项」存的是 `project:create` → 前端查不到、按钮被移除；**后端 `require_action("proj.create")` 反而放行**，于是「接口能建、界面没入口」。同批还查出 `GlobalBoardView` 写 `board:global:edit`（应为 `board:global_edit`）、`BoardView` 写已废弃的 `board:personal`（应为 `board:create|layout|delete`）、`TaskDetailView` 写 `task.meta_edit`（应为 `task:meta_edit`，即「变更分类→转为专项」入口）。<br>守回归：`tests/test_access_catalog.py::TestFrontendButtonPermCodes` 扫描**整个 `web/src`** 的 `v-has-perm` 与 `auth.has()`，写出任何非权限码字符串（含 action key）直接红。新增按钮时先查 `permission_def.ACTIONS` 里该操作的 `code`。 |
 
 ### 4.1 后端 `app/core/`
 
@@ -422,6 +423,16 @@ dsj-helper/
       或 `python3 scripts/fix_subtask_file_scope.py`；生产环境用 `deploy/fix-subtask-files.sh [--apply]`。
       按 `task_subtask.file_ids` 回填 `biz_type='task'` + `biz_id=task_id`，**只改为 NULL 的行**、幂等、
       `--dry-run` 不写库。回归 `tests/test_fix_subtask_files.py`（16 例）。
+    - **`file.can_read` 不再盲信 `biz_id`（v1.19，事故：负责人下载子任务附件 403）**：
+      早期只 `db.get(Task, biz_id)` 查一条任务，于是 `biz_id` 只要是 NULL 或**子任务 id**，
+      负责人就永远读不到，而**上传者本人走 `uploaded_by` 短路一切正常** → 只有"别人下载"才暴露。
+      现在统一经 `file/service._owning_task_ids()` 解析真实归属：① `biz_id` 是真实任务 → 用它；
+      ② `biz_id` 是子任务 id → 换算成子任务的 `task_id`；③ 仍解析不出来 → **反查 `task_subtask.file_ids`
+      里谁引用了这个文件**（存量 NULL 数据的唯一补救）。解析不出归属的仍 **403**，不许静默放开。
+      反查在 **Python 侧**做（`JSON_CONTAINS` 在 SQLite 测试库不存在，`file_ids` 是 `SQLAlchemy JSON` 列）。
+      ⚠️ 因此"同一个 id 既可当任务又可当子任务"时按真实归属判定，不要退回到 `db.get(Task, biz_id)` 的写法。
+      回归 `tests/test_file_subtask_access.py`（8 例：正常/存量 NULL/误存子任务 id 三种归属都要放行，
+      无关用户与孤儿附件仍 403）。**新增任何"按 biz_id 判可见性"的逻辑都要照此办理。**
 
 18. **运维任务 7 态状态机**（docs/18 §4；权威定义 `task/service.py` 的 `OPS_ACTIONS` / `OPS_TRANSITIONS` / `_ACTION_BY_PAIR`，实现 `task/flow.py`）：
     `pending_receive → received → assigned → processing → resolved → closed`；打回 `resolved → processing`（`rejected_count+1`）；重开 `closed → processing`（保留计数）；撤销 `pending_receive → closed`（**仅创建人**）。

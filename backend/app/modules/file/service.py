@@ -12,6 +12,7 @@ import hmac
 import time
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -144,18 +145,69 @@ def read_content(db: Session, file_id: int) -> tuple[bytes, str, FileObject]:
     return data, resolved, row
 
 
+def _owning_task_ids(db: Session, row: FileObject) -> list[int]:
+    """这个文件"属于"哪些任务（用于判定可见范围）。
+
+    ⚠️ **不能只信 `biz_id`**（历史 bug，见 `can_read` 注释）：
+    1. `biz_type='task'` 且 `biz_id` 是**真实任务** → 就是它；
+    2. `biz_type='task'` 且 `biz_id` 其实是**子任务 id** → 转换成该子任务的 `task_id`；
+    3. `biz_type`/`biz_id` 为 NULL 的存量附件（旧前端上传时没带）→ 反查**引用了它的子任务**，
+       取其 `task_id`。这一条是"负责人打不开子任务附件"的兜底：
+       否则除上传者本人与管理员，任何人都读不了，而附件就挂在步骤上、负责人明明看得见它。
+
+    返回去重后的任务 id 列表（正常情况只有一个）。
+    """
+    out: list[int] = []
+    biz_id = getattr(row, "biz_id", None)
+    if row.biz_type == "task" and biz_id:
+        from app.modules.task.models import Task
+
+        if db.get(Task, biz_id) is not None:
+            out.append(int(biz_id))
+        else:
+            # 可能是子任务 id（早期实现把 biz_id 当成了子任务 id 存）
+            from app.modules.task.models import TaskSubtask
+
+            sub = db.get(TaskSubtask, biz_id)
+            if sub is not None and sub.task_id:
+                out.append(int(sub.task_id))
+    # 反查引用：不论 biz_* 是否为空都跑（存量 NULL 数据的唯一补救途径）。
+    # 命中多个任务说明数据异常，按"全部可见才可见"处理，宁可少放行也不越权。
+    #
+    # ⚠️ 这里在 **Python 侧**过滤，不用 `JSON_CONTAINS`：`task_subtask.file_ids` 是 SQLAlchemy `JSON`
+    # 列，测试跑 SQLite、生产跑 MySQL，函数名/语义都不通用。每台任务服务器上带附件的子任务数量很小
+    # （单任务 ≤20 个步骤），只取 `file_ids` 一列的成本远小于一次越权。
+    from app.modules.task.models import TaskSubtask
+
+    id_str = str(int(row.id))
+    for task_id, raw in db.execute(
+        select(TaskSubtask.task_id, TaskSubtask.file_ids).where(TaskSubtask.file_ids.isnot(None))
+    ).all():
+        if not task_id or task_id in out:
+            continue
+        if isinstance(raw, (list, tuple)) and id_str in {str(x) for x in raw}:
+            out.append(int(task_id))
+    return out
+
+
 def can_read(db: Session, user: Any, row: FileObject) -> bool:
-    """登录用户读取：上传者/管理员可直接读；其余按所属任务的可见范围判定。"""
+    """登录用户读取：上传者/管理员可直接读；其余按所属任务的可见范围判定。
+
+    ⚠️ **事故（"被指派人上传的附件，任务负责人下载报 403"）**：早期这里只看 `biz_id` 指向的那一条
+    `task` 行。只要 `biz_type`/`biz_id` 没写对（旧前端上传不带、或存成了子任务 id），
+    负责人就永远读不到——而**上传者本人走"本人上传"短路，一切正常**，所以只有"别人下载"才暴露。
+    现在改为经 `_owning_task_ids()` 解析真实所属任务，拿不到归属的不放行（不静默放开）。
+    """
     try:
         if getattr(user, "is_admin", False):
             return True
         if row.uploaded_by and row.uploaded_by == getattr(user, "id", None):
             return True
-        if row.biz_type == "task" and row.biz_id:
-            from app.modules.task import service as task_service
-            from app.modules.task.models import Task
+        from app.modules.task import service as task_service
+        from app.modules.task.models import Task
 
-            task = db.get(Task, row.biz_id)
+        for task_id in _owning_task_ids(db, row):
+            task = db.get(Task, task_id)
             if task is not None and task_service.can_view(task, db, user):
                 return True
         return False

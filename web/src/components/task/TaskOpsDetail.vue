@@ -343,7 +343,7 @@ const props = withDefaults(
     /** 需求 4c：`project_id → 专项名` 映射（任务接口不带专项名，由父页面进页面时拉一次） */
     projectNames?: ProjectNameMap | null
     /**
-     * 是否持有 `task.meta_edit`（变更分类 / 转为专项任务同一个操作码，由父页面 `auth.has()` 判定）。
+     * 是否持有 `task:meta_edit`（变更分类 / 转为专项任务同一个操作码，由父页面 `auth.has()` 判定）。
      * 权限码只有一处口径（后端 `permission_def.py`），组件里不重复判断角色。
      */
     canMetaEdit?: boolean
@@ -601,7 +601,7 @@ function reload() {
 /* ==================================================================== 运维任务 → 专项任务（docs/22 §4.6）
  * 后端 `POST /tasks/{id}/category` + `can_change_category` 详情字段已完整实现单向转换与
  * 7 态 → 6 态状态映射；前端**只渲染入口**，规则判定一律以后端为准：
- * - 按钮显隐 = `task.can_change_category.allowed`（后端算）× `task.meta_edit`（权限码）；
+ * - 按钮显隐 = `task.can_change_category.allowed`（后端算）× `task:meta_edit`（权限码）；
  * - 转换失败直接 toast 后端 message（`HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_IN_PROJECT` 等子码）。
  */
 
