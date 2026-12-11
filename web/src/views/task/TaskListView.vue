@@ -735,32 +735,17 @@
               show-word-limit
             />
           </el-form-item>
-          <!-- 问题描述附件（v1.8）：不再只限图片，图片可预览、其它格式可下载；需求 5：支持拖拽上传 -->
+          <!-- 问题描述附件（第 14 轮：统一走 `AttachmentUploader`，点选 + 拖拽 + 上限 10） -->
           <el-form-item label="问题描述附件">
-            <div
-              class="drop-zone"
-              :class="{ 'is-dragover': dragActive }"
-              @dragenter.prevent="onDragEnter"
-              @dragover.prevent="onDragOver"
-              @dragleave.prevent="onDragLeave"
-              @drop.prevent="onDropFiles"
-            >
-              <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickProblemFile as any">
-                <el-button size="small" :icon="Paperclip" :loading="uploadingProblem">
-                  选择附件（最多 10 个，{{ createForm.file_ids.length }}/10）
-                </el-button>
-              </el-upload>
-              <span class="drop-hint">{{ dragActive ? '松开即可上传' : '也可以把截图 / 日志 / 文件拖到这里上传' }}</span>
-            </div>
-            <div class="form-hint term-hint">截图、日志、导出的明细都可以附上；图片可在线查看，PDF 与文本也能直接预览，其它格式请下载后查看</div>
-            <!--
-              建单附件（docs/19 §3.23 F10）：图片 64×64 缩略图、非图片 `--lg` 彩色徽标 +「预览 / 下载」。
-              原来那块 64×64 的通用灰块已删除（`.docx/.pdf/.xlsx` 分不清类型，且只能下载）。
-              ⚠️ 这里只换渲染组件，**上传 / 限额 / 拖拽 / file_ids 的维护逻辑一律不动**。
-            -->
-            <div v-if="problemAttachments.length" class="thumbs">
-              <AttachmentList :files="problemAttachments" variant="thumb" editable @remove="onRemoveAttachment" />
-            </div>
+            <AttachmentUploader
+              v-model="createForm.file_ids"
+              :files="problemAttachments"
+              :limit="ATTACHMENT_LIMIT.task"
+              variant="thumb"
+              noun="问题描述附件"
+              hint="截图、日志、导出的明细都可以附上；图片可在线查看，PDF 与文本也能直接预览，其它格式请下载后查看"
+              @update:files="(v) => (problemAttachments = v)"
+            />
           </el-form-item>
 
           <!-- ⑤ 我怎么跟进 -->
@@ -876,12 +861,12 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, Grid, InfoFilled, List, MagicStick, Paperclip, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
+import { ArrowDown, ArrowRight, Grid, InfoFilled, List, MagicStick, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { get, post, upload } from '@/api/http'
+import { get, post } from '@/api/http'
 import { listAllProjects, listPhases, projectNameMap, taskTitleWithProject, type Project, type ProjectPhase } from '@/api/project'
 import {
   aiDraftTask,
@@ -902,13 +887,14 @@ import RelativeTime from '@/components/common/RelativeTime.vue'
 import SeverityTag from '@/components/common/SeverityTag.vue'
 import TaskStatusTag from '@/components/common/TaskStatusTag.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
-import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
 import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import ReporterPicker from '@/components/task/ReporterPicker.vue'
 import ImageTaskDialog from '@/views/task/ImageTaskDialog.vue'
 
 import { useAuthStore } from '@/stores/auth'
 import {
+  ATTACHMENT_LIMIT,
   SEVERITY_HELP,
   SEVERITY_OPTIONS,
   TASK_ACTIVE_STATUSES,
@@ -2282,104 +2268,7 @@ function resetCreate() {
  */
 type Attachment = AttachmentFile
 const problemAttachments = ref<Attachment[]>([])
-const uploadingProblem = ref(false)
-const MAX_ATTACHMENTS = 10
 
-async function onPickProblemFile(file: UploadFile) {
-  if (!file.raw) return
-  if (createForm.file_ids.length >= MAX_ATTACHMENTS) {
-    ElMessage.warning(`最多 ${MAX_ATTACHMENTS} 个附件`)
-    return
-  }
-  uploadingProblem.value = true
-  try {
-    // `mime` 一并带回来：`AttachmentList` 按 name + mime 兜底判图片（无扩展名的文件名靠它）
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
-      '/files',
-      file.raw,
-    )
-    createForm.file_ids.push(res.id)
-    problemAttachments.value.push({
-      id: res.id,
-      name: res.filename || file.name,
-      size: res.size ?? file.size,
-      is_image: res.is_image ?? /^image\//.test(file.raw.type),
-      mime: res.mime || file.raw.type || null,
-    })
-  } catch {
-    // http.ts 已 toast
-  } finally {
-    uploadingProblem.value = false
-  }
-}
-
-/* ------------------------------------------------ 拖拽上传（需求 5）
- * 只在「问题描述附件」这块区域生效（**不是**整个弹窗），避免拖文件到别处误上传。
- * 拖拽拿到的是原生 `File`，而 `onPickProblemFile` 收的是 el-upload 的 `UploadFile`（`{raw, name, size}`），
- * 这里包一层就复用了同一套上传逻辑（上限 10 / 错误提示 / 图片判定全部一致）。
- */
-const dragActive = ref(false)
-/** 拖拽进入/离开会成对触发（从按钮移到文字也会触发 leave），用计数器避免高亮闪烁 */
-let dragDepth = 0
-
-function onDragEnter() {
-  dragDepth += 1
-  dragActive.value = true
-}
-
-function onDragOver() {
-  // dragover 必须 preventDefault，否则浏览器会拒绝 drop
-  dragActive.value = true
-}
-
-function onDragLeave() {
-  dragDepth = Math.max(0, dragDepth - 1)
-  if (dragDepth === 0) dragActive.value = false
-}
-
-function resetDragActive() {
-  dragDepth = 0
-  dragActive.value = false
-}
-
-/** 从 DataTransfer 取出所有文件（含拖进来的文件夹里的？—— 不递归，只取文件，目录会被忽略） */
-function filesFromEvent(evt: DragEvent): File[] {
-  const dt = evt.dataTransfer
-  if (!dt) return []
-  if (dt.items && dt.items.length) {
-    const out: File[] = []
-    for (const item of Array.from(dt.items)) {
-      if (item.kind !== 'file') continue
-      const f = item.getAsFile()
-      if (f) out.push(f)
-    }
-    return out
-  }
-  return dt.files ? Array.from(dt.files) : []
-}
-
-async function onDropFiles(evt: DragEvent) {
-  resetDragActive()
-  const files = filesFromEvent(evt)
-  if (!files.length) return
-  for (const f of files) {
-    // 逐个上传：与点选同一路径，上限/错误提示都在 `onPickProblemFile` 里统一处理
-    await onPickProblemFile({ raw: f, name: f.name, size: f.size } as unknown as UploadFile)
-  }
-}
-
-/**
- * 移除建单附件（`AttachmentList` 的 `remove` 事件给的是附件对象，不是下标）。
- *
- * 两处状态必须一起改：`problemAttachments`（界面）与 `createForm.file_ids`（提交给后端的
- * 白名单）。**只删界面不删 id**，用户会看到一个已移除的文件仍然被提交上去。
- */
-function onRemoveAttachment(f: Attachment) {
-  const i = problemAttachments.value.findIndex((x) => x.id === f.id)
-  if (i < 0) return
-  problemAttachments.value.splice(i, 1)
-  createForm.file_ids = createForm.file_ids.filter((id: number) => id !== f.id)
-}
 
 async function doCreate() {
   const valid = await formRef.value?.validate().catch(() => false)

@@ -11,6 +11,7 @@ declare module 'vue' {
     AddProgressDialog: typeof import('./components/task/AddProgressDialog.vue')['default']
     AddWidgetDialog: typeof import('./components/board/AddWidgetDialog.vue')['default']
     AttachmentList: typeof import('./components/task/AttachmentList.vue')['default']
+    AttachmentUploader: typeof import('./components/task/AttachmentUploader.vue')['default']
     AuthBlobFrame: typeof import('./components/common/AuthBlobFrame.vue')['default']
     AuthImage: typeof import('./components/common/AuthImage.vue')['default']
     BoardShell: typeof import('./components/board/BoardShell.vue')['default']

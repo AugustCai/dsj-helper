@@ -79,8 +79,15 @@ export const TASK_STATUS = [
   { value: 'received', label: '已接收', type: 'primary', help: '有人认领，待决定谁处理' },
   { value: 'assigned', label: '已派发', type: 'primary', help: '已指派给处理人，等待开始' },
   { value: 'processing', label: '处理中', type: 'primary', help: '处理人正在处理' },
+  // 挂起（第 13 轮需求 5）：暂时停下，**未闭环**；列表里自动排到最后，恢复后回到挂起前的状态
+  {
+    value: 'suspended',
+    label: '已挂起',
+    type: 'warning',
+    help: '暂时停下（等外部条件 / 等人），未闭环；列表里排到最后，可随时恢复',
+  },
   { value: 'resolved', label: '待确认', type: 'success', help: '处理人已提交结果，等接收人确认' },
-  { value: 'closed', label: '已关闭', type: 'info', help: '确认通过，闭环结束（可重新打开）' },
+  { value: 'closed', label: '已关闭', type: 'info', help: '确认通过或已停止，闭环结束（可重新打开）' },
   // ---- 专项任务旧 6 态（draft / open / in_progress / pending）
   { value: 'draft', label: '草稿', type: 'info', help: '专项任务草稿' },
   { value: 'open', label: '待处理', type: 'primary', help: '专项任务：待开始' },
@@ -150,6 +157,23 @@ export const TASK_CATEGORY_TYPE_TAG: Record<string, 'primary' | 'warning'> = {
   project: 'warning',
 }
 
+/**
+ * 任务附件数量上限（第 14 轮统一）。
+ *
+ * **口径只有一处**：后端 `service.MAX_TASK_ATTACHMENTS` = `MAX_PROGRESS_ATTACHMENTS`
+ * = `subtasks.MAX_FILES` = **10**；前端所有附件上传点都必须传对应的这一个值，
+ * **禁止在调用点写裸数字**（历史上 5 / 10 / 20 混用，前端按一个渲染、后端按另一个校验）。
+ *
+ * 例外 `image`：图片识别建单的**识别输入图**限 5 张 —— 那是 Vision 模型的输入限制，
+ * 与"附件"不是同一回事，不要把它当成附件上限去改。
+ */
+export const ATTACHMENT_LIMIT = {
+  /** 任务附件通用上限（建单 / 问题描述 / 实施步骤 / 处理记录 / 派发 全部用它） */
+  task: 10,
+  /** 图片识别建单的识别图（Vision 输入限制） */
+  image: 5,
+} as const
+
 /** 分类正文模板的硬约束（docs/22 §3.4，前端**预校验**，后端仍是最终裁决） */
 export const TASK_CATEGORY_LIMITS = {
   /** 正文模板最多行数 */
@@ -193,6 +217,10 @@ export const FLOW_ACTIONS = [
   { value: 'reject', label: '打回' },
   { value: 'reopen', label: '重新打开' },
   { value: 'cancel', label: '撤销' },
+  // 第 13 轮：停止（责任人/创建人直接关闭）、挂起 / 恢复
+  { value: 'stop', label: '停止任务' },
+  { value: 'suspend', label: '挂起' },
+  { value: 'resume', label: '恢复' },
 ]
 
 export const FLOW_ACTION_LABELS: Record<string, string> = Object.fromEntries(
@@ -205,10 +233,18 @@ export const TASK_ACTIVE_STATUSES = [
   'received',
   'assigned',
   'processing',
+  // 挂起（第 13 轮）：仍是未闭环的活，必须继续算进「我的待办」，否则挂起 = 变相消失
+  'suspended',
   'open',
   'in_progress',
   'pending',
 ]
+
+/**
+ * 可挂起的状态（第 13 轮需求 5）：与后端 `flow_suspend` 的起状态集合一致。
+ * `resolved`（已提交结果待确认）不能挂起——活已干完，只剩确认；`closed` 已闭环。
+ */
+export const TASK_SUSPENDABLE_STATUSES = ['pending_receive', 'received', 'assigned', 'processing'] as const
 
 /** 检查任务（采集记录）状态 */
 export const JOB_STATUS = [
@@ -249,6 +285,31 @@ export const SEVERITY_OPTIONS = [
   { value: 'P2', label: 'P2 · 重要', help: SEVERITY_HELP.P2 },
   { value: 'P3', label: 'P3 · 一般', help: SEVERITY_HELP.P3 },
 ]
+
+/**
+ * 优先级**只能升级不能降级**（第 13 轮需求 3：「P2 升级到 P1，只能越来越紧急」）。
+ *
+ * 为什么不允许降级：优先级决定 SLA 与排期，事后悄悄降级等于撤掉已承诺的紧急度；
+ * 真不紧急了应当「停止」或「挂起」，而不是改回去（后端同样 422 `PRIORITY_DOWNGRADE`）。
+ *
+ * ⚠️ 这是**前端预判**（用于置灰选项 + 给出解释），后端才是最终裁决；
+ * 两边口径一致：`rank(P1)=0 < rank(P2)=1 < rank(P3)=2`，新值 rank 必须 ≤ 旧值 rank。
+ */
+export const SEVERITY_RANK: Record<string, number> = { P1: 0, P2: 1, P3: 2 }
+
+/** 从 `current` 出发**允许**改成的优先级（只含同级与更高优先级）。 */
+export function upgradeablePriorities(current?: string | null): string[] {
+  const cur = SEVERITY_RANK[current || ''] ?? SEVERITY_RANK.P3
+  return SEVERITIES.filter((p) => SEVERITY_RANK[p] <= cur)
+}
+
+/** 是否属于「升级」（严格更高优先级），用于按钮文案/提示。 */
+export function isPriorityUpgrade(from?: string | null, to?: string | null): boolean {
+  const a = SEVERITY_RANK[from || '']
+  const b = SEVERITY_RANK[to || '']
+  if (a === undefined || b === undefined) return false
+  return b < a
+}
 
 /** 预警级别色彩（P1=红 P2=橙 P3=蓝，docs/11 §2.1 语义固定） */
 export const SEVERITY_COLORS: Record<string, string> = { P1: '#DC2626', P2: '#F59E0B', P3: '#2F6BFF' }
