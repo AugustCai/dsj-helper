@@ -740,6 +740,37 @@ dsj-helper/
     - 验证限制：开发机 Chromium 的通知权限被策略锁死（headless 下 `Browser.grantPermissions`/`setPermission` 均被忽略），
       因此端到端只能验证到「申请→开启→基线不刷屏→隐藏时新通知弹桌面→同一条不重弹」这条链路（用受控 `Notification` 替身），
       **系统横幅本身需在真实桌面环境复核**。
+    - ⚠️ **第 13 轮起 `pollOnce()` 已删除**，轮询/去重/基线全部收敛到 `utils/notifyCards.ts` 的 `pollNotifications()`
+      （见 §5 第 27 条），桌面通知只剩纯展示的 `showDesktop(item, onClick)`。**不要再各自拉取 + 各自去重。**
+
+27. **站内通知卡片（第 13 轮，无迁移）**：站内信原本只有「铃铛 + 抽屉」，用户挂在系统里看别的页面时
+    依然察觉不到新派单/新评论。现补一层**右上角弹出卡片**（`web/src/components/common/NotifyCards.vue` +
+    `web/src/utils/notifyCards.ts`）。
+    - **与桌面通知的分工（必须同时存在，不要合并成一个开关）**：**站内卡片**管「页面在前台」——
+      用户在系统里干什么都会浮出来；**桌面通知**管「页面在后台/切走」。两者互补。
+    - **唯一轮询入口 `pollNotifications()`**：站内卡片与桌面通知**共用同一次拉取、同一条去重表**
+      （`localStorage['dsj_browser_notify_seen']`），各订阅者自行决定怎么展示（`onNotifications()` 订阅）。
+      历史实现两处各自 `GET /notifications` + 各自维护已见表，必然出现"桌面弹了页面没弹"/"两边各弹一次"。
+    - **基线必须按「时刻」而不是按「id 集合」**（**本轮真实踩到的坑**）：`unread_only` 只返回最新 20 条，
+      如果只把这 20 条 id 写进已见表，那么**基线轮询到达时已经躺在列表里的新通知会被永久吞掉、再也不弹**
+      （验证脚本在登录后 20 秒内推了 3 条，全部被第一轮基线吃掉，页面 0 张卡）。
+      现口径：基线记下 `baselineAt` = 该批里最大的 `created_at`；之后 **`fresh = 不在已见表 且 created_at >= baselineAt`**。
+    - **必须手动关闭**（用户明确要求）：卡片**不设自动消失计时器**，只有点「知道了」/「×」/「查看详情」才走
+      leave 动画。为防止糊屏另加两条约束：**同时最多 `MAX_CARDS=3` 张**，多出来的折叠成「还有 N 条新通知」一行。
+    - **同一业务对象合并成一张卡**：按 `biz_type + biz_id` 合并（一条任务的「派发 + 状态更新 + 评论」只出一张卡，
+      显示「共 N 条」），标题取最新、正文取最新的非空、级别取**最严重**的那条。
+    - **点「知道了」= 关闭 + 标已读**（`POST /notifications/read {ids}`，`ids` 是这张卡代表的**全部**通知 id）；
+      「查看详情」= 跳转 + 标已读；**打开抽屉只清屏、不标已读**（用户可能只是想先看清手头的事）。
+    - **纯文本化不要伤到标识符**：卡片不渲染富文本，但**只能去掉行首的 Markdown 记号与成对的 `**粗体**`/反引号代码**，
+      **绝不能一上来把 `* _ ` # >` 全删** —— 表名/字段名里全是下划线，会把 `ods_order_detail`
+      变成 `odsorderdetail`（本轮真实踩到，用户会以为数据错了）。
+    - **抽屉同步增强**：加「全部 / 未读」筛选 + 「加载更多」分页（`notifyHasMore` 由后端 `total` 推算），
+      点条目即置读并跳转；打开抽屉时收起卡片（用户已经进来看完整列表了）。
+    - 开关 `localStorage['dsj_inapp_card_enabled']`（**默认开**，页面上的可见提醒不该默认静默），入口在通知抽屉页脚。
+    - 纯函数（`buildCards` / `plain` / `bizLabel`）用 `web/check-notifycards.mjs` 在 node 里直跑校验
+      （前端无单测框架，不引新依赖）；端到端用 CDP 驱动真实页面验证（**不要手动 import 模块去催 poll**：
+      Vite HMR 会让 `notifyCards.ts` 出现第二个模块实例，订阅挂在旧实例上，会得到"页面正常但脚本测不到"的假象——
+      验证必须走页面自身的 60s 定时器）。
 
 25. **建单「提出人」可选可填（第 12 轮，无迁移）**：用户反馈每次新建任务都要重新敲反馈人姓名。
     接口 **`GET /tasks/reporter-candidates?keyword=&limit=&scope=mine|all`**（实现在 `task/service.py: reporter_history()`，

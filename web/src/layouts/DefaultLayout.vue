@@ -170,23 +170,72 @@
       </main>
     </div>
 
+    <!-- 右上角站内通知卡片（第 12 轮）：新通知到达即弹出，**必须手动关闭** -->
+    <NotifyCards
+      :cards="notifyCards.cards.value"
+      :folded="notifyCards.folded.value"
+      @dismiss="onCardDismiss"
+      @open="onCardOpen"
+      @more="openNotify"
+    />
+
     <!-- 站内通知抽屉 -->
     <el-drawer v-model="notifyVisible" title="站内通知" size="420px">
       <div v-loading="notifyLoading">
+        <!-- 全部 / 未读 筛选（第 12 轮）：抽屉里能翻全部历史，不只最近 20 条 -->
+        <div class="notify-filter">
+          <el-radio-group v-model="notifyFilter" size="small" @change="onNotifyFilterChange">
+            <el-radio-button value="all">全部</el-radio-button>
+            <el-radio-button value="unread">未读{{ unread ? `（${unread}）` : '' }}</el-radio-button>
+          </el-radio-group>
+          <el-button size="small" text :loading="notifyLoading" @click="loadNotify()">刷新</el-button>
+        </div>
         <div v-if="notifications.length" class="notify-list">
-          <div v-for="n in notifications" :key="n.id" class="notify-item" :class="{ unread: !n.is_read }">
+          <div
+            v-for="n in notifications"
+            :key="n.id"
+            class="notify-item"
+            :class="{ unread: !n.is_read }"
+            @click="openNotification(n)"
+          >
             <div class="top">
               <span class="bold">{{ n.title || '通知' }}</span>
               <span class="text-3 text-12">{{ fromNow(n.created_at) }}</span>
             </div>
             <div class="body text-2">{{ n.content }}</div>
-            <el-link v-if="n.link" type="primary" :underline="false" @click="router.push(n.link)">查看 →</el-link>
+            <el-link v-if="n.link" type="primary" :underline="false" @click.stop="router.push(n.link!)">查看 →</el-link>
+          </div>
+          <div v-if="notifyHasMore" class="notify-more">
+            <el-button size="small" text type="primary" :loading="notifyLoadingMore" @click="loadMoreNotify">
+              加载更多
+            </el-button>
           </div>
         </div>
-        <EmptyState v-else description="暂无通知" />
+        <EmptyState v-else :description="notifyFilter === 'unread' ? '没有未读通知' : '暂无通知'" />
       </div>
       <template #footer>
         <div class="notify-foot">
+          <!-- 站内卡片开关（第 12 轮）：页面在前台时的提醒，与下面的桌面通知互补 -->
+          <div class="bn-row" :class="{ on: notifyCards.enabled.value }">
+            <el-switch
+              :model-value="notifyCards.enabled.value"
+              size="small"
+              @change="(v: boolean | string | number) => notifyCards.setEnabled(!!v)"
+            />
+            <div class="bn-text">
+              <span class="bn-title">
+                <el-icon><BellFilled /></el-icon>
+                新通知在右上角弹卡片
+              </span>
+              <span class="bn-help">
+                {{
+                  notifyCards.enabled.value
+                    ? '已开启：本页面有新的未读通知时，右上角弹出提醒卡片（需手动关闭）'
+                    : '已关闭：新通知只会增加铃铛角标，不再弹卡片'
+                }}
+              </span>
+            </div>
+          </div>
           <!-- 浏览器桌面通知开关（第 11 轮）：不点开这个抽屉也常驻生效 -->
           <div class="bn-row" :class="{ warn: !!deskNotifyProblem, on: deskNotifyOn }">
             <el-switch
@@ -239,6 +288,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { get, post, safeGet } from '@/api/http'
 import { getLeavePendingCount, getTrialMode, setTrialMode, type TrialMode } from '@/api/ops'
 import EmptyState from '@/components/common/EmptyState.vue'
+import NotifyCards from '@/components/common/NotifyCards.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useMenuStore } from '@/stores/menu'
 import {
@@ -247,13 +297,18 @@ import {
   isEnabled,
   isSupported,
   permission,
-  pollOnce,
   quietHours,
   requestPermission,
   setEnabled,
   setQuietHours,
+  showDesktop,
   type PermissionState,
 } from '@/utils/browserNotify'
+import {
+  pollNotifications,
+  useNotifyCards,
+  type NotifyItem,
+} from '@/utils/notifyCards'
 import { fmtTime, fromNow } from '@/utils/format'
 import { useBreadcrumb } from '@/utils/useBreadcrumb'
 
@@ -452,21 +507,79 @@ function openLink(link: AppLink) {
   window.open(link.url, link.open_mode === 'same_tab' ? '_self' : '_blank', 'noopener,noreferrer')
 }
 
-async function loadNotify() {
+/* ================================================================== 站内通知卡片（第 12 轮）
+ * 右上角弹卡片 + 浏览器桌面通知**共用同一次轮询**（`pollNotifications`），
+ * 去重表也是同一条 —— 否则两个通道会各弹一次、或者一个弹了另一个不弹。
+ */
+const notifyCards = useNotifyCards({ onOpen: (link) => router.push(link) })
+
+function onCardDismiss(key: string) {
+  void notifyCards.dismiss(key).then(() => refreshUnread())
+}
+
+function onCardOpen(key: string) {
+  void notifyCards.open(key).then(() => refreshUnread())
+}
+
+/** 抽屉筛选：`all` 全部历史 / `unread` 只看未读 */
+const notifyFilter = ref<'all' | 'unread'>('all')
+const notifyHasMore = ref(false)
+const notifyLoadingMore = ref(false)
+const NOTIFY_PAGE_SIZE = 20
+/** 已加载到第几页（加载更多时递增） */
+const notifyPage = ref(1)
+
+async function loadNotify(reset = true) {
   notifyLoading.value = true
+  if (reset) notifyPage.value = 1
   try {
-    const res = await safeGet<any>('/notifications', { page: 1, page_size: 20 }, { items: [] })
-    notifications.value = (res.items || []).map((n: Notification) => ({
+    const params: Record<string, unknown> = { page: notifyPage.value, page_size: NOTIFY_PAGE_SIZE }
+    if (notifyFilter.value === 'unread') params.unread_only = true
+    const res = await safeGet<any>('/notifications', params, { items: [] })
+    const items = (res.items || []).map((n: Notification) => ({
       ...n,
       is_read: n.is_read || localRead.value.includes(n.id),
     }))
+    notifications.value = reset ? items : [...notifications.value, ...items]
+    // 后端返回 `{items,total,page,page_size,pages}`：还有下一页才显示「加载更多」
+    const total = Number(res.total ?? items.length)
+    notifyHasMore.value = notifications.value.length < total
   } finally {
     notifyLoading.value = false
   }
 }
 
+async function loadMoreNotify() {
+  if (notifyLoadingMore.value || !notifyHasMore.value) return
+  notifyLoadingMore.value = true
+  notifyPage.value += 1
+  try {
+    await loadNotify(false)
+  } finally {
+    notifyLoadingMore.value = false
+  }
+}
+
+async function onNotifyFilterChange() {
+  localRead.value = []
+  await loadNotify()
+}
+
+/** 点抽屉里的一条通知：置读 + 有链接就跳转 */
+async function openNotification(n: Notification) {
+  if (!n.is_read) {
+    localRead.value = [...localRead.value, n.id]
+    notifications.value = notifications.value.map((x) => (x.id === n.id ? { ...x, is_read: true } : x))
+    await post('/notifications/read', { ids: [n.id] }).catch(() => undefined)
+    await refreshUnread()
+  }
+  if (n.link && n.link.startsWith('/')) router.push(n.link)
+}
+
 async function openNotify() {
   notifyVisible.value = true
+  // 打开抽屉时把卡片收起来：用户已经进来看完整列表了，卡片没必要继续挂着
+  notifyCards.clearAll()
   // 打开抽屉时同步刷新未读数：否则看完通知铃铛红点还是旧数字
   await Promise.all([loadNotify(), refreshUnread()])
 }
@@ -600,26 +713,37 @@ function onDeskNotifyButton() {
 }
 
 /**
- * 拉一次未读并按需弹桌面通知（不回填铃铛：铃铛走 `refreshUnread`，口径是 `unread-count`）。
+ * 拉一次未读，**同时**驱动站内卡片与浏览器桌面通知（第 12 轮改为单一入口）。
+ *
+ * 为什么必须合并：站内卡片和桌面通知是同一批未读的两种展示方式。
+ * 各拉各的 = 两个请求 + 两套去重，必然出现"桌面弹了、页面没弹"或"两边各弹一次"。
+ * 现在只有 `pollNotifications()` 一处拉取、一处写去重表，两个通道各取所需。
  *
  * 两个触发点：
- * - 常规 60s 轮询：**页面隐藏时也跑**（这正是浏览器通知的意义所在）；
+ * - 常规 60s 轮询：**页面隐藏时也跑**（这正是浏览器通知的意义所在；卡片由页面可见性自行决定看不见）；
  * - 页面重新可见：立刻补一次，避免"切回来才看到角标变了"。
  */
 async function pollBrowserNotify(opts?: { baseline?: boolean }) {
   try {
-    const res = await pollOnce({
-      baseline: opts?.baseline,
-      visible: document.visibilityState === 'visible',
-      onClick: (link) => {
-        // link 是后端给的内部路径（`/task/12`），hash 路由下用 router.push 即可
-        if (link && link.startsWith('/')) router.push(link)
-      },
-    })
-    if (res.unread !== undefined) await refreshUnread()
+    const { fresh } = await pollNotifications({ baseline: opts?.baseline })
+    // 站内卡片由 `useNotifyCards` 的订阅自行消费（同样来自这一次快照），这里只负责桌面通知
+    desktopNotify(fresh)
+    await refreshUnread()
   } catch {
     /* 通知轮询失败不影响页面（铃铛自己的失败态由 refreshUnread 处理） */
   }
+}
+
+/**
+ * 把"新到的未读"按需弹成**桌面通知**（站内卡片不在这里，见 `NotifyCards.vue`）。
+ *
+ * 极简入口：只有权限已授予 + 开关已开 + 不在免打扰 + 页面不可见时才弹。
+ */
+function desktopNotify(fresh: NotifyItem[]) {
+  if (!fresh.length) return
+  if (document.visibilityState === 'visible') return // 页面上有卡片就够了，不重复打扰
+  if (!isEnabled() || permission() !== 'granted' || inQuietHours()) return
+  for (const item of [...fresh].reverse()) showDesktop(item, (link) => router.push(link))
 }
 
 let notifyTimer: ReturnType<typeof setInterval> | null = null
@@ -855,13 +979,26 @@ void keepAliveNames
   .bn-quiet { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .bn-actions { display: flex; justify-content: flex-end; gap: 8px; }
 }
+/* 抽屉筛选栏（第 12 轮）：全部 / 未读 + 手动刷新 */
+.notify-filter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
 .notify-list { display: flex; flex-direction: column; gap: 10px; }
 .notify-item {
   padding: 10px 12px; border-radius: 8px; background: #fafbfc; border: 1px solid var(--dsj-border-soft);
   display: flex; flex-direction: column; gap: 4px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+  &:hover { border-color: #dae3ff; }
   &.unread { background: var(--dsj-primary-soft); border-color: #dae3ff; }
   .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .body { font-size: 13px; line-height: 20px; }
 }
+/* 「加载更多」：一直显示在列表底部（无更多页时整块不渲染） */
+.notify-more { display: flex; justify-content: center; padding-top: 4px; }
 .header :deep(.el-breadcrumb__inner) { font-size: 13px; }
 </style>
