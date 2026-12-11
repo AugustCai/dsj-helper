@@ -720,7 +720,7 @@ dsj-helper/
     - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
       G1 不过说明抽象不到位，不许合入。
 
-24. **浏览器桌面通知（第 12 轮，无迁移）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
+24. **浏览器桌面通知（第 12 轮落地，第 15 轮已屏蔽）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
     人不在这个标签页就完全收不到预警/派单。现补一层 **Web Notifications**，前端实现 `web/src/utils/browserNotify.ts` + `DefaultLayout.vue`。
     - **纯前端能力，后端零改动**：数据源就是已有的 `GET /notifications?unread_only=true`，**不新增表、不加推送通道**（内网 HTTP 无 Service Worker 推送条件）。
     - **权限只能由用户手势申请**：`Notification.requestPermission()` 在非点击调用里会被 Chrome 静默忽略（返回 `default` 且不弹框）。
@@ -771,6 +771,18 @@ dsj-helper/
       （前端无单测框架，不引新依赖）；端到端用 CDP 驱动真实页面验证（**不要手动 import 模块去催 poll**：
       Vite HMR 会让 `notifyCards.ts` 出现第二个模块实例，订阅挂在旧实例上，会得到"页面正常但脚本测不到"的假象——
       验证必须走页面自身的 60s 定时器）。
+
+    - 🚫 **第 15 轮已整体屏蔽（用户要求）**：主流浏览器陆续收紧/禁用网页桌面通知，内网 HTTP 更不满足安全上下文，
+      开关点了也发不出去，留着只会让用户以为"系统坏了"。屏蔽由 `DefaultLayout.vue` 的**一处常量**
+      `DESKTOP_NOTIFY_ENABLED = false` 控制，三处生效：① 顶栏 `desk-notify-btn` 图标不渲染；
+      ② 抽屉里的「新通知弹到桌面」开关与「免打扰时段」不渲染；③ `desktopNotify()` 直接 return，
+      **绝不调用 `new Notification()`**。`utils/browserNotify.ts` 与相关变量**全部保留**，
+      恢复时只需把常量改成 `true`，不要删代码、也不要改模板结构。
+      - 屏蔽期间会把 `localStorage['dsj_browser_notify_enabled']` 归零：否则恢复功能时，
+        以前开过的人会**在毫不知情的情况下**重新开始弹桌面通知。
+      - **站内卡片不受影响**（第 27 条），仍是主要提醒方式；`useNotifyCards` 与 `pollNotifications` 的去重/基线口径
+        与桌面通知无关，屏蔽后行为完全不变。
+      - 任何"页面隐藏时"的能力都不要重新挂到桌面通知上：它现在是死开关，写了也不会生效。
 
 25. **建单「提出人」可选可填（第 12 轮，无迁移）**：用户反馈每次新建任务都要重新敲反馈人姓名。
     接口 **`GET /tasks/reporter-candidates?keyword=&limit=&scope=mine|all`**（实现在 `task/service.py: reporter_history()`，

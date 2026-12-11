@@ -124,8 +124,14 @@
               <el-button text :icon="Bell" @click="openNotify" />
             </el-badge>
           </el-tooltip>
-          <!-- 浏览器桌面通知（第 11 轮）：站内信只有铃铛红点，人不在页面上就看不到 -->
-          <el-tooltip :content="deskNotifyTip" placement="bottom">
+          <!--
+            浏览器桌面通知（第 11 轮）——**已按用户要求屏蔽**（第 15 轮）。
+            原因：越来越多主流浏览器已收紧/禁用网页桌面通知（内网 HTTP 更是不满足安全上下文），
+            开关点了也发不出来，留着只会让用户以为"系统坏了"。
+            代码保留但**整体不渲染**，通过 `DESKTOP_NOTIFY_ENABLED=false` 一处开关控制；
+            要恢复时改成 `true` 即可（不需要改模板）。
+          -->
+          <el-tooltip v-if="DESKTOP_NOTIFY_ENABLED" :content="deskNotifyTip" placement="bottom">
             <el-button
               text
               class="desk-notify-btn"
@@ -236,38 +242,41 @@
               </span>
             </div>
           </div>
-          <!-- 浏览器桌面通知开关（第 11 轮）：不点开这个抽屉也常驻生效 -->
-          <div class="bn-row" :class="{ warn: !!deskNotifyProblem, on: deskNotifyOn }">
-            <el-switch
-              v-model="deskNotifyOn"
-              size="small"
-              :disabled="!deskNotifySupported && deskNotifyPerm === 'unsupported' && !!deskNotifyProblem"
-              @change="onDeskNotifySwitch"
-            />
-            <div class="bn-text">
-              <span class="bn-title">
-                <el-icon><BellFilled /></el-icon>
-                新通知弹到桌面（浏览器通知）
-              </span>
-              <span class="bn-help">{{ deskNotifyProblem || deskNotifyHelp }}</span>
+          <!-- 浏览器桌面通知开关 + 免打扰时段（第 11 轮）—— **已按用户要求屏蔽**（第 15 轮），
+               见顶栏图标处的说明；`DESKTOP_NOTIFY_ENABLED=false` 时整块不渲染 -->
+          <template v-if="DESKTOP_NOTIFY_ENABLED">
+            <div class="bn-row" :class="{ warn: !!deskNotifyProblem, on: deskNotifyOn }">
+              <el-switch
+                v-model="deskNotifyOn"
+                size="small"
+                :disabled="!deskNotifySupported && deskNotifyPerm === 'unsupported' && !!deskNotifyProblem"
+                @change="onDeskNotifySwitch"
+              />
+              <div class="bn-text">
+                <span class="bn-title">
+                  <el-icon><BellFilled /></el-icon>
+                  新通知弹到桌面（浏览器通知）
+                </span>
+                <span class="bn-help">{{ deskNotifyProblem || deskNotifyHelp }}</span>
+              </div>
             </div>
-          </div>
-          <div class="bn-quiet">
-            <span class="text-3 text-12">免打扰时段（不弹桌面通知，站内信照常记录）</span>
-            <el-time-picker
-              v-model="quietRange"
-              is-range
-              size="small"
-              format="HH:mm"
-              value-format="HH:mm"
-              :clearable="false"
-              range-separator="至"
-              start-placeholder="开始"
-              end-placeholder="结束"
-              style="width: 180px"
-              @change="onQuietChange"
-            />
-          </div>
+            <div class="bn-quiet">
+              <span class="text-3 text-12">免打扰时段（不弹桌面通知，站内信照常记录）</span>
+              <el-time-picker
+                v-model="quietRange"
+                is-range
+                size="small"
+                format="HH:mm"
+                value-format="HH:mm"
+                :clearable="false"
+                range-separator="至"
+                start-placeholder="开始"
+                end-placeholder="结束"
+                style="width: 180px"
+                @change="onQuietChange"
+              />
+            </div>
+          </template>
           <div class="bn-actions">
             <el-button :disabled="!unread" @click="markAllRead">全部标记已读</el-button>
             <el-button type="primary" @click="router.push('/alert/list')">查看预警</el-button>
@@ -647,7 +656,21 @@ function stopUnreadPolling() {
 /* ================================================================== 浏览器桌面通知（第 11 轮）
  * 背景：站内信只有铃铛红点，且只在页面可见时轮询 —— 运维同事在做别的事时根本收不到。
  * 运行时状态在 `utils/browserNotify.ts`（权限/去重/免打扰），这里只管 UI 与生命周期。
+ *
+ * ⚠️ **第 15 轮已按用户要求整体屏蔽**：
+ *   主流浏览器陆续收紧/禁用网页桌面通知（内网 HTTP 更不满足安全上下文），
+ *   开关点了也发不出去，留着只会让人以为"系统坏了"。
+ *   屏蔽方式是一处常量 `DESKTOP_NOTIFY_ENABLED = false`：
+ *     ① 顶栏图标不渲染；② 抽屉里的开关与免打扰设置不渲染；③ 轮询不再调 `showDesktop()`。
+ *   **站内卡片不受影响**，仍是主要的提醒方式。要恢复就把常量改成 `true`，不用改模板。
  */
+const DESKTOP_NOTIFY_ENABLED = false
+
+// 屏蔽期间把历史开关状态也归零：以前开过桌面通知的账号 localStorage 里还留着 `=1`，
+// 恢复功能时会让这些账号**静默地**重新开始弹桌面通知（本人毫不知情）。
+// 这里清掉更符合预期 —— 恢复后所有人都从"关闭"开始，需要自己再打开。
+if (!DESKTOP_NOTIFY_ENABLED && isEnabled()) setEnabled(false)
+
 const deskNotifyOn = ref(isEnabled())
 const deskNotifyPerm = ref<PermissionState>(permission())
 const quietRange = ref<[string, string] | null>(quietHours())
@@ -728,20 +751,21 @@ function onDeskNotifyButton() {
 }
 
 /**
- * 拉一次未读，**同时**驱动站内卡片与浏览器桌面通知（第 12 轮改为单一入口）。
+ * 拉一次未读，驱动站内卡片（以及——若启用的话——浏览器桌面通知）。
  *
- * 为什么必须合并：站内卡片和桌面通知是同一批未读的两种展示方式。
+ * 为什么必须只有一个入口：站内卡片和桌面通知是同一批未读的两种展示方式。
  * 各拉各的 = 两个请求 + 两套去重，必然出现"桌面弹了、页面没弹"或"两边各弹一次"。
- * 现在只有 `pollNotifications()` 一处拉取、一处写去重表，两个通道各取所需。
+ * 现在只有 `pollNotifications()` 一处拉取、一处写去重表，各通道各取所需。
  *
  * 两个触发点：
- * - 常规 60s 轮询：**页面隐藏时也跑**（这正是浏览器通知的意义所在；卡片由页面可见性自行决定看不见）；
+ * - 常规 60s 轮询：**页面隐藏时也跑**（卡片看不见，但去重表要跟上；
+ *   页面重新可见时会补一次，所以回到页面不会漏）；
  * - 页面重新可见：立刻补一次，避免"切回来才看到角标变了"。
  */
 async function pollBrowserNotify(opts?: { baseline?: boolean }) {
   try {
     const { fresh } = await pollNotifications({ baseline: opts?.baseline })
-    // 站内卡片由 `useNotifyCards` 的订阅自行消费（同样来自这一次快照），这里只负责桌面通知
+    // 站内卡片由 `useNotifyCards` 的订阅自行消费（同样来自这一次快照）
     desktopNotify(fresh)
     await refreshUnread()
   } catch {
@@ -752,9 +776,11 @@ async function pollBrowserNotify(opts?: { baseline?: boolean }) {
 /**
  * 把"新到的未读"按需弹成**桌面通知**（站内卡片不在这里，见 `NotifyCards.vue`）。
  *
- * 极简入口：只有权限已授予 + 开关已开 + 不在免打扰 + 页面不可见时才弹。
+ * **第 15 轮已屏蔽**：`DESKTOP_NOTIFY_ENABLED = false` 时直接返回，绝不调 `new Notification()`。
+ * 保留实现是为了将来浏览器政策变化时能一键恢复（包括权限、免打扰、页面不可见等前置条件）。
  */
 function desktopNotify(fresh: NotifyItem[]) {
+  if (!DESKTOP_NOTIFY_ENABLED) return
   if (!fresh.length) return
   if (document.visibilityState === 'visible') return // 页面上有卡片就够了，不重复打扰
   if (!isEnabled() || permission() !== 'granted' || inQuietHours()) return
