@@ -1473,7 +1473,7 @@ def delete_task_category(category_id: int, db: Session = Depends(get_db), curren
 
 
 # ====================================================================== 变更任务分类（docs/22 §4.6）
-# 权限：与「列表内快捷改属性」同一个码（`task.meta_edit`），与今天改优先级/截止一致。
+# 权限：与「列表内快捷改属性」同一个码（`task:meta_edit`），与今天改优先级/截止一致。
 # 单向约束、状态映射、活动流、审计、通知全在 `category_service.change_task_category()`。
 @router.post("/tasks/{task_id}/category")
 def change_task_category(

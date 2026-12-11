@@ -77,7 +77,16 @@ const pageError = ref('')
 const useMock = ref(route.query.mock === '1')
 
 const tvMode = computed(() => route.query.tv === '1' || route.query.mode === 'tv')
-const canEdit = computed(() => auth.has('board:personal') || board.value?.editable === true)
+/**
+ * 能否编辑（新建看板 / 改布局 / 删看板）。
+ *
+ * ⚠️ 必须写**权限码** `board:create|layout|delete`；`board:personal` 是已 deprecated 的老码
+ * （只存在于 `ALIASES` 里、`PERMISSION_CODE_SET` 中已没有），`has()` 只做码比对 →
+ * 写老码恒为 false，非管理员永远进不了编辑态。
+ */
+const canEdit = computed(
+  () => auth.has(['board:create', 'board:layout', 'board:delete']) || board.value?.editable === true,
+)
 const scope = computed(() => ({ type: 'self' as const }))
 const subText = computed(() => (board.value?.updated_at ? `更新于 ${fmt(board.value.updated_at)}` : ''))
 

@@ -141,7 +141,14 @@ const gridRef = ref<InstanceType<typeof GridBoard>>()
 const editing = ref(false)
 const summary = ref<{ total: number; alert: number; open_alerts: number } | null>(null)
 
-const canEdit = computed(() => auth.has('board:global:edit'))
+/**
+ * 能否编辑全体大板。
+ *
+ * ⚠️ 权限码是 `board:global_edit`（下划线）。`board:global:edit` 是已 deprecated 的老码、
+ * 不在 `PERMISSION_CODE_SET` 里（老库授权行有，但新授权存的是 `board:global_edit`），
+ * 写老码会让"勾了编辑全体大板"的角色永远进不了编辑态。与后端 `dashboard/service.py` 同口径。
+ */
+const canEdit = computed(() => auth.has('board:global_edit'))
 const tvMode = computed(() => route.query.tv === '1' || route.query.mode === 'tv')
 const scope = computed(() => ({ type: 'all' as const }))
 

@@ -243,7 +243,7 @@ export function taskTitleWithProject(
   return `${prefix}${raw}`
 }
 
-/** 新建专项（页面按钮绑 `proj.create`；没被授权的角色后端 403，前端不做兜底放开） */
+/** 新建专项（页面按钮绑操作码 `project:create`；没被授权的角色后端 403，前端不做兜底放开） */
 export function createProject(payload: ProjectCreatePayload): Promise<Project> {
   return post<Project>('/projects', payload)
 }

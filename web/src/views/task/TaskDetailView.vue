@@ -27,7 +27,7 @@
       :is-admin="auth.isAdmin"
       :refreshing="opsRefreshing"
       :project-names="projectNames"
-      :can-meta-edit="auth.has('task.meta_edit')"
+      :can-meta-edit="auth.has('task:meta_edit')"
       @updated="onOpsUpdated"
       @converted="onConvertedToProject"
       @share="shareVisible = true"
@@ -313,13 +313,13 @@ const categoryCascaderOptions = computed(() =>
 )
 
 /**
- * 只有「非闭环任务」才能变更分类；再加 `task.meta_edit`（与改优先级/截止同一个操作码）。
+ * 只有「非闭环任务」才能变更分类；再加 `task:meta_edit`（与改优先级/截止同一个操作码）。
  * `draft` 等在建态也算非闭环；`closed` 一律不可（后端同样 409）。
  */
 const canChangeCategory = computed(() => {
   if (!task.value) return false
   if (task.value.status === 'closed') return false
-  return auth.has('task.meta_edit')
+  return auth.has('task:meta_edit')
 })
 
 /** 变更过的任务（activity 里有 `change_category` / 后端给的 `category_changed`）提示口径已变 */
