@@ -208,7 +208,12 @@ def build_router(spec: LedgerSpec) -> APIRouter:
             )
         from app.modules.ledger.import_service import submit_import
 
-        return await submit_import(db, user, spec, file)
+        # ⚠️ **不能写 `await submit_import(...)`**：它是同步函数、返回 dict，
+        # `await dict` 会抛 `TypeError: object dict can't be used in 'await' expression` → 500。
+        # （S1-c 当时的注释说"await 非 awaitable 原样返回"是错的——那只对已被 async 函数包装的情况成立。）
+        # 上传流是 SpooledTemporaryFile，`put_stream` 内部按 1MB 分块阻塞读、没有 await 点，
+        # 同步调用即可；FastAPI 的 `async def` 端点里直接 return 同步结果也是合法的。
+        return submit_import(db, user, spec, file)
 
     @router.get("/export", summary=f"{spec.title}-导出", response_model=None)
     def export_file(
