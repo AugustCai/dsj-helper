@@ -18,6 +18,7 @@ from sqlalchemy import text
 from app.modules.task.models import (
     LEGACY_TASK_STATUSES,
     OPS_STATUSES,
+    TASK_STATUS_ACTIVE,
     TASK_STATUSES,
     TASK_TYPES,
 )
@@ -39,14 +40,26 @@ def _ops_other_id(db) -> int:
 
 # ====================================================================== 常量口径
 def test_status_constants_match_docs():
-    """7 态（docs/18 §4.1）+ 旧 6 态（专项任务）都必须在合法集合里。"""
-    assert OPS_STATUSES == ["pending_receive", "received", "assigned", "processing", "resolved", "closed"]
+    """7 态（docs/18 §4.1）+ 挂起（第 13 轮需求 5）+ 旧 6 态（专项任务）都必须在合法集合里。
+
+    ⚠️ 第 13 轮新增 `suspended`：它是**未闭环**的独立状态（挂起后列表排最后、可恢复），
+    因此进入 `OPS_STATUSES`，但不属于旧的 7 态集合，这里单独断言以保持历史语义清晰。
+    """
+    assert OPS_STATUSES == [
+        "pending_receive",
+        "received",
+        "assigned",
+        "processing",
+        "suspended",
+        "resolved",
+        "closed",
+    ]
+    assert "suspended" in TASK_STATUS_ACTIVE, "挂起是未闭环状态，必须算进待办/漏斗口径"
     for s in ("draft", "open", "in_progress", "pending"):
         assert s in LEGACY_TASK_STATUSES
         assert s in TASK_STATUSES
     assert set(OPS_STATUSES) | set(LEGACY_TASK_STATUSES) == set(TASK_STATUSES)
     assert TASK_TYPES == ["ops", "project"]
-
 
 def test_status_mapping_table():
     """docs/18 §6.1 状态映射（旧状态 → 新状态）。"""

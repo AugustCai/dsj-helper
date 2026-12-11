@@ -46,32 +46,31 @@
       placeholder="问题现象、影响范围、期望结果…（纯文本）"
     />
 
-    <!-- 附件区（查看/编辑都显示） -->
+    <!--
+      附件区（第 14 轮：统一走 `AttachmentUploader`）。
+      编辑态 = 可点选 + 可拖拽 + 可删除；只读态 = 只渲染列表（`disabled`）。
+      之前这里只有「添加附件」按钮、**没有拖拽**，与建单页观感不一致。
+    -->
     <div class="files">
-      <div class="files-head">
+      <div v-if="!editing" class="files-head">
         <span class="files-title">
           附件
           <span class="count text-3">{{ files.length }}</span>
         </span>
-        <el-upload v-if="editing" :show-file-list="false" :auto-upload="false" multiple :on-change="onPick as any">
-          <el-button size="small" :icon="Paperclip" :loading="uploading">添加附件</el-button>
-        </el-upload>
       </div>
 
-      <EmptyState v-if="!files.length" description="暂无附件（可上传截图、日志、导出的明细等）" :image-size="40" />
-
-      <!--
-        附件统一渲染（docs/19 §3.23 F6/F7）：图片缩略图、非图片彩色扩展名徽标，
-        点击「预览优先、不能预览才下载」。原来的通用 `<Document/>` 灰图标已删除
-        —— `.docx/.xlsx/.pdf/.zip` 长得一模一样，用户只能靠读文件名猜类型。
-      -->
-      <AttachmentList
-        v-else
-        :files="files"
+      <AttachmentUploader
+        v-model="draftIds"
+        :files="editing ? draftFiles : files"
+        :limit="ATTACHMENT_LIMIT.task"
+        :disabled="!editing"
         variant="list"
-        :editable="editing"
-        @remove="removeExisting"
+        noun="问题描述附件"
+        hint=""
+        @update:files="(v) => (draftFiles = v)"
+        @change="onFilesChanged"
       />
+      <EmptyState v-if="!files.length && !editing" description="暂无附件（可上传截图、日志、导出的明细等）" :image-size="40" />
     </div>
 
     <!-- AI 评审弹窗（docs/19 §3.7.1）：仅「一键并入」才会写问题描述 -->
@@ -80,16 +79,17 @@
 </template>
 
 <script setup lang="ts">
-import { ChatDotRound, EditPen, MagicStick, Paperclip } from '@element-plus/icons-vue'
+import { ChatDotRound, EditPen, MagicStick } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import type { UploadFile } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 
-import { patch, upload } from '@/api/http'
+import { patch } from '@/api/http'
 import { fmtDate } from '@/utils/format'
 import EmptyState from '@/components/common/EmptyState.vue'
 import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import TaskProblemReview from '@/components/task/TaskProblemReview.vue'
+import { ATTACHMENT_LIMIT } from '@/utils/constants'
 import { isImageAttachment } from '@/utils/docIcon'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
 
@@ -148,16 +148,25 @@ function onReviewApplied() {
 
 const editing = ref(false)
 const saving = ref(false)
-const uploading = ref(false)
 const draft = ref('')
-const pendingFiles = ref<TaskFile[]>([])
-const removedIds = ref<number[]>([])
+/**
+ * 编辑态的附件草稿（第 14 轮：改由 `AttachmentUploader` 维护整体列表）。
+ *
+ * 旧实现用「`pendingFiles`（新增）+ `removedIds`（待删）」两份状态拼出视图，
+ * 换成通用组件后只需一份 `draftFiles`：增删都在这一份里，
+ * **保存时与原附件列表做差**就能得出 `file_ids`（新增）与 `remove_file_ids`（移除），
+ * 语义等价但不可能出现"两份状态对不上"。
+ */
+const draftFiles = ref<TaskFile[]>([])
+const draftIds = ref<number[]>([])
 
-/** 编辑期间：已有附件（去掉被移除的）+ 本次新上传的 */
-const files = computed(() => {
-  if (!editing.value) return props.files || []
-  return [...(props.files || []).filter((f) => !removedIds.value.includes(f.id)), ...pendingFiles.value]
-})
+/** 只读态展示父组件传来的附件；编辑态展示草稿 */
+const files = computed<TaskFile[]>(() => (editing.value ? draftFiles.value : props.files || []))
+
+/** 组件内部增删后同步 id 列表（提交时以 `draftFiles` 为准，这里只是保持 v-model 一致） */
+function onFilesChanged(payload: { fileIds: number[] }) {
+  draftIds.value = payload.fileIds
+}
 
 watch(
   () => props.content,
@@ -168,70 +177,36 @@ watch(
 
 function startEdit() {
   draft.value = props.content || ''
-  pendingFiles.value = []
-  removedIds.value = []
+  draftFiles.value = [...(props.files || [])]
+  draftIds.value = draftFiles.value.map((f) => f.id)
   editing.value = true
 }
 
 function cancelEdit() {
   editing.value = false
-  pendingFiles.value = []
-  removedIds.value = []
+  draftFiles.value = []
+  draftIds.value = []
 }
-
-async function onPick(file: UploadFile) {
-  if (!file.raw) return
-  uploading.value = true
-  try {
-    // `mime` 一并带回来：徽标/大图判定在 `AttachmentList` 里按 `name` + `mime` 兜底，
-    // 没有扩展名的文件（如导出时被截断的名字）靠 mime 才认得出是图片。
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
-      '/files',
-      file.raw,
-    )
-    pendingFiles.value.push({
-      id: res.id,
-      name: res.filename || file.name,
-      size: res.size ?? file.size,
-      is_image: res.is_image ?? /^image\//.test(file.raw.type),
-      mime: res.mime || file.raw.type || null,
-      url: `/api/v1/files/${res.id}`,
-    })
-  } catch {
-    // http.ts 已 toast
-  } finally {
-    uploading.value = false
-  }
-}
-
-/**
- * 移除附件（编辑态）：本次新传的直接从待提交列表里去掉，**已存在的**记为待删除，
- * 保存时随 `remove_file_ids` 一起提交（后端才真正解绑）。
- */
-function removeExisting(f: TaskFile) {
-  if (pendingFiles.value.some((p) => p.id === f.id)) {
-    pendingFiles.value = pendingFiles.value.filter((p) => p.id !== f.id)
-  } else {
-    removedIds.value.push(f.id)
-  }
-}
-
-/** 可左右切换的图片 id（`AttachmentList` 内的 `AuthImage` 用它做 previewIds 定位） */
 
 async function save() {
   saving.value = true
   try {
+    const before = new Set((props.files || []).map((f) => f.id))
+    const after = new Set(draftFiles.value.map((f) => f.id))
     const payload: Record<string, unknown> = { content: draft.value }
-    if (removedIds.value.length) payload.remove_file_ids = removedIds.value
-    if (pendingFiles.value.length) payload.file_ids = pendingFiles.value.map((f) => f.id)
+    // 差集：后端把 `file_ids` 当"追加"、`remove_file_ids` 当"解绑"
+    const removed = [...before].filter((id) => !after.has(id))
+    const added = [...after].filter((id) => !before.has(id))
+    if (removed.length) payload.remove_file_ids = removed
+    if (added.length) payload.file_ids = added
     await patch(`/tasks/${props.taskId}/problem`, payload)
     ElMessage.success('问题描述已保存')
     editing.value = false
-    pendingFiles.value = []
-    removedIds.value = []
+    draftFiles.value = []
+    draftIds.value = []
     emit('changed')
   } catch {
-    // http.ts 已 toast（含 422 附件不存在）
+    // http.ts 已 toast（含 422 附件不存在 / 超上限）
   } finally {
     saving.value = false
   }

@@ -18,36 +18,28 @@
       </el-tag>
     </div>
 
-    <!-- ========== 第一步：上传（独占整行，最多 5 张） ========== -->
+    <!-- ========== 第一步：上传识别图（第 14 轮：统一走 `AttachmentUploader`，上限 5、仅图片、支持拖拽） ========== -->
     <div class="upload-zone">
       <div class="upload-head">
         <div class="upload-title">
           上传截图
-          <span class="count" :class="{ full: atLimit }">{{ fileList.length }} / 5</span>
+          <span class="count" :class="{ full: atLimit }">{{ images.length }} / {{ ATTACHMENT_LIMIT.image }}</span>
         </div>
         <span class="upload-sub">
           {{ atLimit ? '已达上限，移除后可重新选择' : '可一次选择多张（滚屏截图可连续截取后一并上传），单张 ≤ 20MB' }}
         </span>
       </div>
 
-      <el-upload
-        v-model:file-list="fileList"
-        drag
-        multiple
-        :limit="MAX_IMAGES"
-        :auto-upload="true"
-        accept="image/png,image/jpeg,image/gif,image/webp"
-        :http-request="doUpload"
-        :on-remove="onRemove"
-        :on-exceed="onExceed"
-        list-type="picture-card"
-        class="uploader"
-      >
-        <div class="upload-slot">
-          <el-icon class="upload-icon"><Plus /></el-icon>
-          <span class="upload-slot-text">选择图片</span>
-        </div>
-      </el-upload>
+      <AttachmentUploader
+        v-model="uploadedIds"
+        :files="images"
+        :limit="ATTACHMENT_LIMIT.image"
+        accept="image/*"
+        variant="thumb"
+        noun="图片"
+        hint=""
+        @update:files="(v) => (images = v)"
+      />
     </div>
 
     <el-input
@@ -216,17 +208,19 @@
 </template>
 
 <script setup lang="ts">
-import { CircleCheck, InfoFilled, Plus } from '@element-plus/icons-vue'
+import { CircleCheck, InfoFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
-import { get, http, post } from '@/api/http'
+import { get, post } from '@/api/http'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
-import { SEVERITY_HELP, SEVERITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
+import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
+import { ATTACHMENT_LIMIT, SEVERITY_HELP, SEVERITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
 
-/** 单次识别的图片上限（与后端 /tasks/recognize-image 的 5 张限制一致） */
-const MAX_IMAGES = 5
+/** 识别输入图上限（Vision 输入限制，**不是**任务附件上限 —— 见 `ATTACHMENT_LIMIT.image`） */
+const MAX_IMAGES = ATTACHMENT_LIMIT.image
 
 const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; created: [number] }>()
@@ -240,7 +234,12 @@ const KIND_LABELS: Record<string, string> = {
   other: '其他图片',
 }
 
-const fileList = ref<any[]>([])
+/**
+ * 识别图（第 14 轮：统一走 `AttachmentUploader`）。
+ * 旧实现用 `el-upload picture-card` + 手写 `http.post('/files', FormData)`，
+ * 是第三个"自己实现上传"的地方；现在只保留一份状态，上传交给组件。
+ */
+const images = ref<AttachmentFile[]>([])
 const uploadedIds = ref<number[]>([])
 const hint = ref('')
 const recognizing = ref(false)
@@ -255,8 +254,8 @@ const formRef = ref()
 const form = reactive<any>({})
 const kindLabel = computed(() => KIND_LABELS[result.value?.info?.kind] || '图片')
 const confidence = computed(() => Number(result.value?.info?.confidence || 0))
-/** 是否已达 5 张上限（用于提示文案与视觉反馈） */
-const atLimit = computed(() => fileList.value.length >= MAX_IMAGES)
+/** 是否已达上限（用于提示文案与视觉反馈） */
+const atLimit = computed(() => images.value.length >= MAX_IMAGES)
 
 /* ------------------------------------------------ 任务分类（docs/22 §5.2：必填，替换旧的「问题分类」） */
 const categoryOptions = ref<TaskCategory[]>([])
@@ -312,27 +311,6 @@ function close() {
 }
 
 /** 自定义上传：走统一的 /files 接口，拿到 file_id */
-async function doUpload(options: any) {
-  const fd = new FormData()
-  fd.append('file', options.file)
-  try {
-    const resp = await http.post('/files', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
-    uploadedIds.value.push(resp.data.id)
-    options.onSuccess?.(resp.data)
-  } catch (e) {
-    options.onError?.(e)
-  }
-}
-
-function onRemove(file: any) {
-  const id = file?.response?.id
-  if (id) uploadedIds.value = uploadedIds.value.filter((x) => x !== id)
-}
-
-function onExceed() {
-  ElMessage.warning(`最多上传 ${MAX_IMAGES} 张图片，请先移除不用的再添加`)
-}
-
 function resetFormFromInfo(info: any, title: string) {
   Object.assign(form, {
     title: title || '',
@@ -439,7 +417,7 @@ async function createTask() {
 }
 
 function resetAll() {
-  fileList.value = []
+  images.value = []
   uploadedIds.value = []
   hint.value = ''
   recognized.value = false

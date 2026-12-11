@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/copy-pdfjs-assets.mjs && vite",
+    "dev:clean": "node scripts/dev-clean.mjs && vite",
+    "restart": "node scripts/dev-restart.mjs",
     "prebuild": "node scripts/copy-pdfjs-assets.mjs",
     "build": "vite build",
     "preview": "vite preview",

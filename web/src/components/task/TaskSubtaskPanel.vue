@@ -16,12 +16,35 @@
         </template>
       </div>
       <div v-if="canManage" class="head-actions">
+        <!-- 外层 span 就是 flex 子项（el-tooltip 克隆子元素绑定事件，不额外包一层），
+             高度与字号在下方 `.reorder-switch` 里对齐到 small 按钮的 24px -->
+        <el-tooltip v-bind="TOOLTIP_DELAY" :content="reorderHint" placement="top">
+          <span class="reorder-switch">
+            <el-switch
+              v-model="reorderMode"
+              size="small"
+              :disabled="!reorderAvailable || reorderSaving"
+              active-text="调整顺序"
+            />
+          </span>
+        </el-tooltip>
         <el-button size="small" :icon="MagicStick" :loading="splitting" @click="onAiSplit">
           {{ stats.total ? 'AI 重新拆解' : 'AI 拆解步骤' }}
         </el-button>
         <el-button size="small" :icon="Plus" @click="openCreate">添加步骤</el-button>
       </div>
     </div>
+
+    <!-- 排序模式开启时的醒目提示：这是"误操作护栏"，必须让人一眼看到自己处于可拖动状态 -->
+    <el-alert
+      v-if="reorderMode && reorderAvailable"
+      type="warning"
+      :closable="false"
+      show-icon
+      class="reorder-alert"
+      title="排序模式已开启：可拖动步骤调整先后顺序（拖完自动保存）"
+      description="调整完请关闭开关，避免后续误拖。顺序影响「首/末步骤实施人可提交完成」的判定。"
+    />
 
     <!-- 门禁提示 -->
     <el-alert
@@ -74,6 +97,7 @@
             dragging: dragId === s.id,
             'drop-before': dropTarget?.id === s.id && dropTarget.pos === 'before',
             'drop-after': dropTarget?.id === s.id && dropTarget.pos === 'after',
+            'reorder-on': canReorder,
           },
         ]"
         :draggable="canReorder"
@@ -83,8 +107,11 @@
         @dragleave="onDragLeave(s)"
         @drop="onDrop($event, s)"
       >
-        <!-- 拖拽手柄 / 上移下移（管理者可用；HTML5 原生拖拽，不引第三方库） -->
-        <div v-if="canReorder" class="step-drag" title="拖拽调整顺序（也可用右侧 ↑↓ 按钮）">
+        <!--
+          拖拽手柄 / 上移下移（第 15 轮：**只在「调整顺序」开关打开时出现**）。
+          开关默认关闭 —— 列表默认不可拖动，避免浏览/勾选时误拖导致顺序被改。
+        -->
+        <div v-if="canReorder" class="step-drag" title="拖拽调整顺序（也可用 ↑↓ 按钮）">
           <el-icon class="drag-grip"><Rank /></el-icon>
           <div class="move-btns">
             <el-button
@@ -198,19 +225,18 @@
         <el-form-item label="备注">
           <el-input v-model="noteForm.note" type="textarea" :rows="4" maxlength="5000" show-word-limit placeholder="记录处理进展、结论、需要说明的情况" />
         </el-form-item>
+        <!-- 备注附件（第 14 轮：统一走 `AttachmentUploader`，点选 + 拖拽 + 上限 10） -->
         <el-form-item label="附件">
-          <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickNoteFile as any">
-            <el-button size="small" :icon="Paperclip" :loading="noteUploading">上传附件（最多 10 个）</el-button>
-          </el-upload>
-          <div v-if="noteForm.files.length" class="edit-files">
-            <div v-for="(f, i) in noteForm.files" :key="f.id" class="ef-item">
-              <!-- ⚠️ 只显示徽标，不能 `<el-image :src="f.url">`：`f.url` 是 `/api/v1/files/{id}`，
-                   浏览器原生 src 不带 token → 401 → 看到的就是"加载失败"灰块 -->
-              <span class="doc-icon" :class="[docIcon(f).cls, 'doc-icon--sm']" :title="docIconFullName(f)">{{ docIcon(f).text }}</span>
-              <span class="ef-name">{{ f.name }}</span>
-              <el-button size="small" text type="danger" @click="noteForm.files.splice(i, 1)">移除</el-button>
-            </div>
-          </div>
+          <AttachmentUploader
+            v-model="noteFileIds"
+            :files="noteForm.files"
+            :limit="ATTACHMENT_LIMIT.task"
+            :biz-type="'task'"
+            :biz-id="taskId"
+            variant="list"
+            noun="步骤附件"
+            @update:files="(v) => (noteForm.files = v)"
+          />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -231,18 +257,18 @@
         <el-form-item label="备注">
           <el-input v-model="form.note" type="textarea" :rows="3" maxlength="5000" show-word-limit placeholder="处理过程补充说明（可随时改）" />
         </el-form-item>
+        <!-- 步骤附件（第 14 轮：统一走 `AttachmentUploader`） -->
         <el-form-item label="附件">
-          <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickFile as any">
-            <el-button size="small" :icon="Paperclip" :loading="uploading">上传附件（最多 10 个）</el-button>
-          </el-upload>
-          <div v-if="form.files.length" class="edit-files">
-            <div v-for="(f, i) in form.files" :key="f.id" class="ef-item">
-              <!-- 同上：`f.url` 不能进 `<img src>`（401），只显示类型徽标 -->
-              <span class="doc-icon" :class="[docIcon(f).cls, 'doc-icon--sm']" :title="docIconFullName(f)">{{ docIcon(f).text }}</span>
-              <span class="ef-name">{{ f.name }}</span>
-              <el-button size="small" text type="danger" @click="form.files.splice(i, 1)">移除</el-button>
-            </div>
-          </div>
+          <AttachmentUploader
+            v-model="formFileIds"
+            :files="form.files"
+            :limit="ATTACHMENT_LIMIT.task"
+            :biz-type="'task'"
+            :biz-id="taskId"
+            variant="list"
+            noun="步骤附件"
+            @update:files="(v) => (form.files = v)"
+          />
         </el-form-item>
         <el-form-item label="指派给">
           <el-select
@@ -288,17 +314,20 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowUp, ChatLineSquare, MagicStick, Paperclip, Plus, Rank } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, ChatLineSquare, MagicStick, Plus, Rank } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import type { FormInstance, FormRules, UploadFile } from 'element-plus'
+import type { FormInstance, FormRules } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 
-import { del, get, patch, post, put, upload } from '@/api/http'
+import { del, get, patch, post, put } from '@/api/http'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
+import { ATTACHMENT_LIMIT } from '@/utils/constants'
 import { docIcon, docIconFullName } from '@/utils/docIcon'
 import { fmtTime } from '@/utils/format'
+import { TOOLTIP_DELAY } from '@/utils/tooltip'
 
 /**
  * 子任务附件的字段口径与 `AttachmentList` 的 `AttachmentFile` 一致（同一份数据来源）。
@@ -369,7 +398,9 @@ const form = reactive<{ title: string; detail: string; note: string; files: Subt
   files: [],
   assignee_ids: [],
 })
-const uploading = ref(false)
+/** 附件 id 列表（`AttachmentUploader` 的 v-model；提交时以 `form.files` 为准） */
+const formFileIds = ref<number[]>([])
+const noteFileIds = ref<number[]>([])
 
 const STATUS_OPTIONS = [
   { value: 'todo', label: '待开始' },
@@ -377,38 +408,6 @@ const STATUS_OPTIONS = [
   { value: 'done', label: '已完成' },
   { value: 'canceled', label: '已取消' },
 ]
-
-async function onPickFile(file: UploadFile) {
-  if (!file.raw) return
-  if (form.files.length >= 10) {
-    ElMessage.warning('最多 10 个附件')
-    return
-  }
-  uploading.value = true
-  try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
-      '/files',
-      file.raw,
-      'file',
-      // ⚠️ 必须带 biz_type/biz_id：不挂到任务上时 `file.can_read` 只认「上传者本人或管理员」，
-      // 被指派人打开子任务附件会 403「无权访问该文件」（用户反馈的真实问题）。
-      { biz_type: 'task', biz_id: String(props.taskId) },
-    )
-    form.files.push({
-      id: res.id,
-      name: res.filename || file.name,
-      size: res.size ?? file.size,
-      is_image: res.is_image ?? /^image\//.test(file.raw.type),
-      // 徽标/大图判定在 `AttachmentList` 里按 name + mime 兜底，无扩展名的文件名靠它认图片
-      mime: res.mime || file.raw.type || null,
-      url: `/api/v1/files/${res.id}`,
-    })
-  } catch {
-    // http.ts 已 toast
-  } finally {
-    uploading.value = false
-  }
-}
 
 const rules: FormRules = {
   title: [{ required: true, min: 2, message: '请填写步骤（至少 2 个字）', trigger: 'blur' }],
@@ -431,7 +430,6 @@ function canEditNote(s: Subtask): boolean {
 
 const noteVisible = ref(false)
 const noteSaving = ref(false)
-const noteUploading = ref(false)
 const noteTarget = ref<Subtask | null>(null)
 const noteForm = reactive<{ note: string; files: SubtaskFile[] }>({ note: '', files: [] })
 
@@ -439,38 +437,8 @@ function openNote(s: Subtask) {
   noteTarget.value = s
   noteForm.note = s.note || ''
   noteForm.files = [...(s.files || [])]
+  noteFileIds.value = noteForm.files.map((f) => f.id)
   noteVisible.value = true
-}
-
-async function onPickNoteFile(file: UploadFile) {
-  if (!file.raw) return
-  if (noteForm.files.length >= 10) {
-    ElMessage.warning('最多 10 个附件')
-    return
-  }
-  noteUploading.value = true
-  try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean; mime?: string }>(
-      '/files',
-      file.raw,
-      'file',
-      // ⚠️ 必须带 biz_type/biz_id：不挂到任务上时 `file.can_read` 只认「上传者本人或管理员」，
-      // 被指派人打开子任务附件会 403「无权访问该文件」（用户反馈的真实问题）。
-      { biz_type: 'task', biz_id: String(props.taskId) },
-    )
-    noteForm.files.push({
-      id: res.id,
-      name: res.filename || file.name,
-      size: res.size ?? file.size,
-      is_image: res.is_image ?? /^image\//.test(file.raw.type),
-      mime: res.mime || file.raw.type || null,
-      url: `/api/v1/files/${res.id}`,
-    })
-  } catch {
-    // http.ts 已 toast
-  } finally {
-    noteUploading.value = false
-  }
 }
 
 async function saveNote() {
@@ -608,7 +576,33 @@ async function confirmBatchAssign() {
  * - 松手后乐观更新本地顺序 → 调 `PUT /tasks/{id}/subtasks/reorder` → **失败回滚快照**并重新拉列表，
  *   保证界面不会"显示成功但服务端没变"。
  */
-const canReorder = computed(() => props.canManage && received.value && items.value.length > 1)
+/**
+ * **「调整顺序」开关**（第 15 轮）：拖拽/上移下移默认**不可用**。
+ *
+ * 为什么要开关：列表默认 `draggable` 时，用户本想滚动、勾选「完成」或点状态下拉，
+ * 手一抖就把步骤拖走了 —— 而步骤顺序**有业务含义**（`flow._may_submit` 用"首个/最后一个
+ * 步骤的实施人"判断谁能提交完成），误拖会静默改变谁能点完成。
+ * 因此改为显式开关：**默认关闭**，打开后才出现手柄与 ↑↓ 按钮。
+ *
+ * `reorderMode` 是用户意图；`reorderAvailable` 是客观前提（有管理权 + 已接收 + 至少 2 步）。
+ * `canReorder` = 两者同时成立，模板里所有拖拽相关元素都用它。
+ */
+const reorderMode = ref(false)
+const reorderAvailable = computed(() => props.canManage && received.value && items.value.length > 1)
+const canReorder = computed(() => reorderMode.value && reorderAvailable.value)
+
+/** 开关的悬停说明：说清"为什么现在不能开" */
+const reorderHint = computed(() => {
+  if (!props.canManage) return '只有责任人（接收人）、组长或管理员可以调整顺序'
+  if (!received.value) return '任务被接收后才能调整步骤顺序'
+  if (items.value.length <= 1) return '至少要有 2 个步骤才能调整顺序'
+  return reorderMode.value ? '当前可拖动步骤调整顺序（建议调整完关闭）' : '开启后可拖动步骤调整先后顺序'
+})
+
+// 步骤数掉到 1 个以下、或失去管理权时，自动关掉开关，避免留下一个"看起来开着但拖不动"的状态
+watch(reorderAvailable, (ok) => {
+  if (!ok) reorderMode.value = false
+})
 
 /** 拖拽被禁用的"顺序类"操作的快照（失败回滚用） */
 const dragId = ref<number | null>(null)
@@ -751,6 +745,7 @@ async function onAiSplit() {
 function openCreate() {
   editing.value = null
   Object.assign(form, { title: '', detail: '', note: '', files: [], assignee_ids: [] })
+  formFileIds.value = []
   dialogVisible.value = true
 }
 
@@ -763,6 +758,7 @@ function openEdit(s: Subtask) {
     files: [...(s.files || [])],
     assignee_ids: [...(s.assignee_ids || (s.assignee_id ? [s.assignee_id] : []))],
   })
+  formFileIds.value = form.files.map((f) => f.id)
   dialogVisible.value = true
 }
 
@@ -904,6 +900,81 @@ async function onDelete(s: Subtask) {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/*
+ * 「调整顺序」开关（第 15 轮）：跟在 AI 拆解 / 添加步骤 之前。
+ * 用 `--dsj-*` 设计令牌，与其它表单项同字号；`active-text` 让"现在是可拖动状态"自带文字提示。
+ */
+/*
+ * 头部操作区：「调整顺序」开关 + AI 拆解 + 添加步骤。
+ *
+ * 对齐要点（这里踩过）：
+ * - `el-button--small` 与 `el-switch--small` 的**外层高度都是 24px**，但 el-switch 内部
+ *   的 core(16px) 与 label(16px) 是"在 24px 里居中"的，视觉重心比按钮略偏 —— 只用
+ *   `align-items:center` 时开关那一格看起来比按钮高/低一点。
+ *   这里给容器 `align-items:center`，并让 `el-switch` **显式撑满 24px 行高**，
+ *   三者的盒子高度一致后再居中，基线才对得齐。
+ * - 间距：`el-button + el-button` 自带 `margin-left:12px`，而 el-switch 的
+ *   `__label--right` 自带 `margin-left:10px`。不统一下会出现"开关离按钮 10px、
+ *   按钮之间 12px"的参差。这里容器统一 `gap:12px` 并把按钮的 margin 清零。
+ */
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+
+  /* 去掉按钮自带的左外边距，间距全部交给容器的 gap，避免 10/12 混用 */
+  :deep(.el-button + .el-button) {
+    margin-left: 0;
+  }
+}
+
+/*
+ * 「调整顺序」开关：与 small 按钮同高（24px），标签与开关同基线。
+ * `active-text` 由 el-switch 渲染在右侧（`.el-switch__label--right`），
+ * 把它的左外边距清零（交给容器 gap），再把字号压到 12px 与按钮文字一致。
+ */
+.reorder-switch {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+
+  :deep(.el-switch) {
+    height: 24px;
+  }
+
+  :deep(.el-switch__label) {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--dsj-text-2);
+    line-height: 24px;
+    height: 24px;
+  }
+
+  :deep(.el-switch__label--right) {
+    margin-left: 6px;
+  }
+}
+
+/* 排序模式横幅：用 warning 色，明确"你现在处于可能误拖的状态" */
+.reorder-alert {
+  margin: 4px 0 2px;
+
+  :deep(.el-alert__title) {
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  :deep(.el-alert__description) {
+    font-size: 11px;
+    margin-top: 2px;
+  }
+}
+
+/* 已取消步骤不参与拖动（后端也跳过它们），给个"不可拖"的观感 */
+.step.reorder-on.canceled {
+  cursor: not-allowed;
 }
 
 .title {

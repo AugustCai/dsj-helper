@@ -103,41 +103,17 @@
         />
       </el-form-item>
 
-      <!-- 问题描述附件（需求 5）：点选 + **拖拽**，与任务列表建单同口径（≤10，图片可预览、其它可下载） -->
+      <!-- 问题描述附件（第 14 轮：统一走 `AttachmentUploader`，点选 + 拖拽 + 上限 10） -->
       <el-form-item label="问题描述附件">
-        <div
-          class="drop-zone"
-          :class="{ 'is-dragover': dragActive }"
-          @dragenter.prevent="onDragEnter"
-          @dragover.prevent="onDragOver"
-          @dragleave.prevent="onDragLeave"
-          @drop.prevent="onDropFiles"
-        >
-          <el-upload :show-file-list="false" :auto-upload="false" multiple :on-change="onPickFile as any">
-            <el-button size="small" :icon="Paperclip" :loading="uploading">
-              选择附件（最多 {{ MAX_ATTACHMENTS }} 个，{{ fileIds.length }}/{{ MAX_ATTACHMENTS }}）
-            </el-button>
-          </el-upload>
-          <span class="drop-hint">{{ dragActive ? '松开即可上传' : '也可以把截图 / 日志 / 文件拖到这里上传' }}</span>
-        </div>
-        <div class="form-hint term-hint">截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载</div>
-        <div v-if="attachments.length" class="thumbs">
-          <div v-for="(f, i) in attachments" :key="f.id" class="att-item">
-            <AuthImage
-              v-if="f.is_image"
-              :file-id="f.id"
-              :preview-i-ds="previewIdList"
-              :preview-start="i"
-              fit="cover"
-              cls="thumb"
-            />
-            <el-icon v-else class="att-doc"><Document /></el-icon>
-            <div class="att-meta">
-              <a class="att-name" href="javascript:void(0)" @click="onOpenAttachment(f)">{{ f.name }}</a>
-              <el-button size="small" text type="danger" :icon="Close" @click="removeAttachment(i)" />
-            </div>
-          </div>
-        </div>
+        <AttachmentUploader
+          v-model="fileIds"
+          :files="attachments"
+          :limit="ATTACHMENT_LIMIT.task"
+          variant="thumb"
+          noun="问题描述附件"
+          hint="截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载"
+          @update:files="(v) => (attachments = v)"
+        />
       </el-form-item>
 
       <!-- ④ 我怎么跟进 -->
@@ -172,17 +148,17 @@
 </template>
 
 <script setup lang="ts">
-import { Close, Document, Paperclip } from '@element-plus/icons-vue'
-import { ElMessage, type UploadFile } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import { reactive, ref, watch } from 'vue'
 
-import { downloadFile, post, upload } from '@/api/http'
+import { post } from '@/api/http'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
-import AuthImage from '@/components/common/AuthImage.vue'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
+import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
 import ReporterPicker from '@/components/task/ReporterPicker.vue'
 import { useAuthStore } from '@/stores/auth'
-import { SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
+import { ATTACHMENT_LIMIT, SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
 
 const props = defineProps<{
   modelValue: boolean
@@ -287,114 +263,17 @@ async function searchUsers(kw: string) {
   }
 }
 
-/* ------------------------------------------------ 问题描述附件（需求 5：点选 + 拖拽）
- * 与任务列表建单**同一口径**：`POST /files` 拿 `file_id`，建单时作为 `file_ids` 提交（后端 ≤10）。
- * ⚠️ 缩略图不能用 `<el-image :src="/api/v1/files/N">` 直连（要 Bearer token，直连会 401 → 跳登录），
- * 统一走 `AuthImage`（axios 取 blob 预览）与 `downloadFile()`。
+/* ------------------------------------------------ 问题描述附件（第 14 轮：统一走 `AttachmentUploader`）
+ * 点选 + 拖拽 + 上限 + 上传 + 预览全部由组件负责，这里只保留「已选附件」这一份状态，
+ * 建单时作为 `file_ids` 提交（后端 `TaskCreateIn.file_ids` ≤ 10）。
  */
-interface Attachment {
-  id: number
-  name: string
-  size?: number | null
-  is_image: boolean
-}
-const MAX_ATTACHMENTS = 10
-const attachments = ref<Attachment[]>([])
+/**
+ * 已选附件：**直接复用 `AttachmentFile`**（`AttachmentList` 的数据口径）。
+ * 早先这里自定义了一个更严格的 `Attachment` 接口（`name: string`、`is_image` 非可选），
+ * 与 `AttachmentUploader` 回写的 `AttachmentFile` 不兼容（`name` 可空），vue-tsc 会报 TS2322。
+ */
+const attachments = ref<AttachmentFile[]>([])
 const fileIds = ref<number[]>([])
-const uploading = ref(false)
-/** 上传中（含排队）的个数：多文件拖拽时上限要按「已选 + 排队中」一起算 */
-const pendingCount = ref(0)
-/** 可预览的图片 id 列表（供 AuthImage 左右切换） */
-const previewIdList = computed(() => attachments.value.filter((f) => f.is_image).map((f) => f.id))
-
-async function onPickFile(file: UploadFile) {
-  if (!file.raw) return
-  if (fileIds.value.length + pendingCount.value >= MAX_ATTACHMENTS) {
-    ElMessage.warning(`最多 ${MAX_ATTACHMENTS} 个附件`)
-    return
-  }
-  uploading.value = true
-  pendingCount.value += 1
-  try {
-    const res = await upload<{ id: number; filename?: string; size?: number; is_image?: boolean }>('/files', file.raw)
-    fileIds.value.push(res.id)
-    attachments.value.push({
-      id: res.id,
-      name: res.filename || file.name,
-      size: res.size ?? file.size,
-      is_image: res.is_image ?? /^image\//.test(file.raw.type),
-    })
-  } catch {
-    /* http.ts 已 toast */
-  } finally {
-    pendingCount.value = Math.max(0, pendingCount.value - 1)
-    uploading.value = pendingCount.value > 0
-  }
-}
-
-function removeAttachment(i: number) {
-  const f = attachments.value[i]
-  if (!f) return
-  attachments.value.splice(i, 1)
-  fileIds.value = fileIds.value.filter((id) => id !== f.id)
-}
-
-/** 图片 → AuthImage 预览；其它格式 → 鉴权 blob 下载 */
-async function onOpenAttachment(f: Attachment) {
-  if (f.is_image) return
-  await downloadFile(f.id, f.name)
-}
-
-/* 拖拽：只在本区域生效（不是整个弹窗，避免拖到别处误上传）。
- * 拖拽拿到的是原生 `File`，`onPickFile` 要的是 el-upload 的 `UploadFile`（`{raw, name, size}`），
- * 包一层即可复用同一套上传逻辑（上限 / 错误提示 / 图片判定完全一致）。 */
-const dragActive = ref(false)
-/** 进入/离开会成对触发（从按钮移到文字也算 leave），用计数器避免高亮闪烁 */
-let dragDepth = 0
-
-function onDragEnter() {
-  dragDepth += 1
-  dragActive.value = true
-}
-
-function onDragOver() {
-  // dragover 必须 preventDefault，否则浏览器拒绝 drop
-  dragActive.value = true
-}
-
-function onDragLeave() {
-  dragDepth = Math.max(0, dragDepth - 1)
-  if (dragDepth === 0) dragActive.value = false
-}
-
-function resetDragActive() {
-  dragDepth = 0
-  dragActive.value = false
-}
-
-function filesFromEvent(evt: DragEvent): File[] {
-  const dt = evt.dataTransfer
-  if (!dt) return []
-  if (dt.items && dt.items.length) {
-    const out: File[] = []
-    for (const item of Array.from(dt.items)) {
-      if (item.kind !== 'file') continue
-      const f = item.getAsFile()
-      if (f) out.push(f)
-    }
-    return out
-  }
-  return dt.files ? Array.from(dt.files) : []
-}
-
-async function onDropFiles(evt: DragEvent) {
-  resetDragActive()
-  const files = filesFromEvent(evt)
-  if (!files.length) return
-  for (const f of files) {
-    await onPickFile({ raw: f, name: f.name, size: f.size } as unknown as UploadFile)
-  }
-}
 
 function reset() {
   formRef.value?.clearValidate?.()
@@ -413,7 +292,6 @@ function reset() {
   })
   attachments.value = []
   fileIds.value = []
-  resetDragActive()
 }
 
 async function submit() {
@@ -465,80 +343,6 @@ async function submit() {
   margin-top: 4px;
 }
 .inline-hint { margin-left: 10px; margin-top: 0; }
-
-/* 需求 5：附件拖拽区（与任务列表建单同一样式） */
-.drop-zone {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  width: 100%;
-  padding: 6px 10px;
-  border: 1px dashed var(--el-border-color, #dcdfe6);
-  border-radius: 6px;
-  background: transparent;
-  transition: border-color 0.15s, background-color 0.15s;
-  &.is-dragover {
-    border-color: var(--dsj-primary);
-    background: rgba(47, 107, 255, 0.06);
-  }
-  .drop-hint { font-size: 12px; color: var(--dsj-text-3); }
-  &.is-dragover .drop-hint { color: var(--dsj-primary); font-weight: 500; }
-}
-
-.thumbs {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  width: 100%;
-  margin-top: 6px;
-}
-
-.thumb {
-  width: 64px;
-  height: 64px;
-  border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-}
-
-.att-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 88px;
-}
-
-.att-doc {
-  width: 64px;
-  height: 64px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 26px;
-  color: var(--el-text-color-secondary, #909399);
-  background: var(--el-fill-color-lighter, #fafafa);
-  border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-}
-
-.att-meta {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.att-name {
-  flex: 1;
-  min-width: 0;
-  font-size: 11px;
-  color: var(--el-color-primary, #2f6bff);
-  text-decoration: none;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* 分类选项：纵向两行（名称 + 说明），避免横向排版把下拉撑宽。
  * ⚠️ 说明文字不要用全局 `.opt-help`：它是 `flex-shrink:0` + nowrap，
  * 长句无法收缩会把下拉面板撑出弹窗。这里用自己的 `.co-help`，宽度受下拉面板约束。

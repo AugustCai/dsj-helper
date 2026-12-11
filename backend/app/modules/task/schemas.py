@@ -62,7 +62,7 @@ class TaskCreateIn(BaseModel):
     reporter_user_id: int | None = Field(default=None, description="反馈人是系统用户时可选关联")
     receive_by_self: bool = Field(default=True, description="「由我负责处理」（D5）：默认勾选")
     assignee_id: int | None = Field(default=None, description="建单时直接指派处理人")
-    # 附件（v1.8）：不再只限图片，与详情页「问题描述附件」同口径（≤10）
+    # 附件（v1.8 / 第 13 轮）：不再只限图片，与详情页「问题描述附件」同口径（≤20）
     file_ids: list[int] = Field(default_factory=list, max_length=10, description="问题描述附件（≤10，图片/文件均可）")
 
 
@@ -108,12 +108,17 @@ class TaskMetaIn(BaseModel):
 
     `category_id` 走 `category_service.change_task_category()` 的完整逻辑
     （单向约束 §4.6 + 状态映射 + 活动 + 审计 + 通知），不是简单 setattr。
+
+    **第 13 轮**：
+    - `title` 可改（需求 2）；
+    - `priority` **只能升级不能降级**（需求 3），降级 422 `PRIORITY_DOWNGRADE`；
+    - 协作人**不在这里改**，见 `PUT /tasks/{id}/members`（整体设置，语义更清晰）。
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    title: str | None = None
-    priority: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=255, description="任务标题（可修改）")
+    priority: str | None = Field(default=None, description="P1/P2/P3；只能升级（P3→P2→P1），降级 422 PRIORITY_DOWNGRADE")
     category_id: int | None = Field(default=None, description="任务分类 id（受单向约束：ops→project 允许，反向 409 仅例外）")
     owner_id: int | None = None
     due_at: datetime | None = None
@@ -138,43 +143,66 @@ class StatusIn(BaseModel):
 
 
 # ====================================================================== 运维流程动作（docs/18 §6.3）
+# 附件上限（第 14 轮统一为 **10**）：所有流程动作的 `file_ids` 与 `service.MAX_PROGRESS_ATTACHMENTS` 同口径。
+# schema 层只做入参防炸（超了直接 422，别让脏数据进 service），真正的上限以 service 为准。
+# ⚠️ 改上限只改 `service.MAX_PROGRESS_ATTACHMENTS` + 这里的字面量 + 前端 `ATTACHMENT_LIMIT`，三处必须一致。
 class FlowReceiveIn(BaseModel):
     receive_and_start: bool = Field(default=False, description="接收并直接开始处理")
     content: str | None = Field(default=None, max_length=5000)
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 class FlowAssignIn(BaseModel):
     assignee_id: int = Field(description="处理人")
     due_at: datetime | None = None
     content: str | None = Field(default=None, max_length=5000)
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 class FlowContentIn(BaseModel):
     """start / confirm / reopen 等「说明可选」的动作。"""
 
     content: str | None = Field(default=None, max_length=5000)
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 class FlowSubmitIn(BaseModel):
     summary: str = Field(min_length=1, max_length=5000, description="处理说明（必填）")
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 class FlowRejectIn(BaseModel):
     reason: str = Field(min_length=1, max_length=2000, description="打回理由（必填）")
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 class FlowReopenIn(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 class FlowCancelIn(BaseModel):
+    """撤销任务：**仅创建人**、仅待接收可用，理由必填。
+
+    第 13 轮：**支持附件**（撤销也要能自证为什么撤 —— 重复单截图、原单链接截图等）。
+    """
+
     reason: str = Field(min_length=1, max_length=2000, description="撤销理由（必填）")
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
+
+
+class FlowStopIn(BaseModel):
+    """停止任务（第 13 轮需求 4）：责任人/创建人直接关闭，**理由必填**。"""
+
+    reason: str = Field(min_length=1, max_length=2000, description="停止原因（必填，写进处理记录）")
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
+
+
+class FlowSuspendIn(BaseModel):
+    """挂起任务（第 13 轮需求 5）：理由必填，恢复时要知道当初为什么停。"""
+
+    reason: str = Field(min_length=1, max_length=2000, description="挂起原因（必填）")
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10）")
 
 
 # ---------------------------------------------------------------- 置顶 / 批量（需求 v2.1）
@@ -195,10 +223,13 @@ class BatchFlowIn(BaseModel):
 
 
 class ProgressIn(BaseModel):
-    """补记：不改状态，仅追加一条处理记录（docs/18 §13.3.3）。"""
+    """补记：不改状态，仅追加一条处理记录（docs/18 §13.3.3）。
+
+    第 13 轮需求 1：`file_ids` 是**附件**（不再叫截图），上限 20，图片/日志/Excel 均可。
+    """
 
     content: str = Field(min_length=1, max_length=5000, description="处理说明")
-    file_ids: list[int] = Field(default_factory=list, max_length=5)
+    file_ids: list[int] = Field(default_factory=list, max_length=10, description="附件（≤10，图片/文件均可）")
 
 
 # ====================================================================== 问题描述（可编辑 + 附件，docs/19 v1.1）
@@ -206,8 +237,8 @@ class ProblemUpdateIn(BaseModel):
     """修改问题描述 / 追加附件 / 删除附件。字段均可选，至少传一个。"""
 
     content: str | None = Field(default=None, max_length=20000, description="问题描述全文（纯文本）")
-    file_ids: list[int] | None = Field(default=None, max_length=20, description="要追加的附件 file_id")
-    remove_file_ids: list[int] | None = Field(default=None, max_length=20, description="要移除的附件 file_id")
+    file_ids: list[int] | None = Field(default=None, max_length=10, description="要追加的附件 file_id")
+    remove_file_ids: list[int] | None = Field(default=None, max_length=10, description="要移除的附件 file_id")
 
 
 # ====================================================================== AI 评审问题描述（docs/19 §3.7.1）
@@ -279,8 +310,17 @@ class SubtaskBatchAssignIn(BaseModel):
 
 
 class MembersIn(BaseModel):
-    user_ids: list[int]
-    role: str = "collaborator"
+    """协作人入参。
+
+    - `POST`（增量添加）：`user_ids` 非空；
+    - `PUT`（整体设置，第 13 轮需求 2）：`user_ids` **允许为空**（= 清空所有协作者，
+      主责人仍会被后端保留），因此这里不加 `min_length`，由 service 按场景校验。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_ids: list[int] = Field(default_factory=list, max_length=200, description="协作人 id 列表")
+    role: str = Field(default="collaborator", description="角色（仅 POST 增量添加时生效）")
 
 
 class CommentIn(BaseModel):

@@ -82,6 +82,74 @@
     对不上 → KeyError → 整块矩阵**静默降级成空表**），现用四元组把展示标签与字段名分开；
     ② **`has_table()` 会清空 SQLite 内存库**（`StaticPool` 下 `inspect()` 另开/回收连接，
     让同 session 后续查询全部返回空），任务看板因此不使用它，测试里必须用时 `monkeypatch` 掉（生产 MySQL 不受影响）。
+- **任务停止 / 挂起 / 附件化 / 协作人与优先级**（第 13 轮，迁移 `0016_task_stop_suspend`）：
+  - **处理记录的「截图」改为「附件」**，**上限统一 = 10**（第 14 轮定案，第 13 轮一度到 20）。
+    上限只有一处口径：`service.MAX_PROGRESS_ATTACHMENTS` = `MAX_TASK_ATTACHMENTS` = `subtasks.MAX_FILES` = **10**，
+    全部 `schemas.*.file_ids` 的 `max_length` 也是 10，前端 `constants.ts` 的 `ATTACHMENT_LIMIT.task` 与之一致。
+    **禁止再在业务代码里写 `[:5]` / `max_length=20` 之类的裸数字**（图片识别建单的 5 张是另一回事，那是 Vision 输入限制）。
+    - **⚠️ 附件上传只有一个组件：`components/task/AttachmentUploader.vue`**（第 14 轮）。
+      此前 7 处各写一套「点选 + 拖拽 + 上传 + 上限 + 预览 + 删除」，拖拽被漏在处理记录与派发弹窗上
+      （用户实测反馈"处理记录不能拖拽上传了"）—— **漏掉是必然的，因为拖拽不属于上传能力、而是被复制粘贴的代码**。
+      现在**内建**拖拽（深度计数防闪烁 + `dragover` 必须 `preventDefault` + `dataTransfer.items` 优先）、
+      并发上传排队计数、上限校验、折叠；已选附件**复用 `AttachmentList` 渲染**（不另造一套）。
+      **调用方只传 `v-model` + `:limit` + `:files`**，禁止再写 `<el-upload>` 自建拖拽。
+      覆盖的 7 个调用点：新建任务弹窗、任务列表建单、问题描述附件、实施步骤附件（新增/备注两处）、
+      处理记录/全部流转动作弹窗、派发弹窗、图片识别建单（`:limit="5" accept="image/*"`）。
+    - **`bizType` / `bizId` 是权限刚需**：`POST /files` 不挂任务时 `file.can_read` 只认上传者本人与管理员，
+      别人打开会 403。凡是"给这张任务的人看的附件"都必须传 `biz-type="task" :biz-id="taskId"`（实施步骤即如此）。
+    - **所有流程动作都能带附件**：后端 `flow_*` 一直都收 `file_ids` 并写进 `task_progress.file_ids`。
+    - `flow_cancel` 原本**不收 `file_ids`**（本轮补上）：撤销同样要能自证为什么撤（重复单截图等）。
+  - **协作者 = 当前干活的人，由子任务指派权威决定（第 16 轮，双向同步）**：
+    `subtasks._sync_main_assignees` 从「只增不减」改为**增 + 撤**，改任何步骤（改派 / 删除 / 清空实施人）后：
+    - 新实施人 → 加入 `task_member`；
+    - **不再是任何步骤实施人的人 → 移出协作者**（旧实现只增不减，改派后旧人仍能看单、仍收全部通知，
+      且界面无处可移除，协作者退化成垃圾堆）。移除时写 `task_activity(action='member', detail.action='unassign_sync')`。
+    - **流程身份永不移除**（`_hard_identity_ids`）：主责人 / 创建人 / 责任人（接收人）/ 反馈人 /
+      **人工派发的处理人**。⚠️ 其中 `assignee_id` **只有在"人工派发过"时才算身份** ——
+      它本身是跟随子任务计算的字段，无条件当身份会让每个曾当过处理人的人永远删不掉（实测踩到）。
+    - **人工派发优先**：`_has_manual_assign()` 读 `task_activity` 判断是否出现过 `flow_assign`，
+      是则 `assignee_id` **不被子任务覆盖**（旧代码注释写了"人工派发优先"但没做到，会把人工派发静默冲掉）。
+      ⚠️ 必须排除 `detail.auto == True`：`_auto_advance_main` 在子任务指派时也写 `action='assign'` 的活动，
+      不排除会让"只要建过子任务就永远判为人工派发过"（实测踩到）。
+    - `members_detail.collaborators[].from_subtask` 标出来源；前端「编辑协作人」把两组分开：
+      **步骤派生的只读**（要移出请改派步骤，否则会被自动加回来）、**手动添加的可移除**。
+    - 口径取舍：**手动加的旁观者也会被同步移除**（只要他不再担任任何步骤）。要长期旁观请重新加，
+      或给 TA 派一个步骤。若将来要支持"手动旁观者独立存在"，正确做法是给 `task_member` 加
+      `source='manual'|'subtask'` 来源字段并在移除条件里判它，**不要**放宽整体条件。
+    - 测试：`tests/test_task_collaborator_sync.py`（17 例，含"被移出者真的 404 / 不再收通知"）。
+  - **协作者必须显示在详情**：详情返回 `members_detail = {collaborators[], responsible[], can_edit, max}`。
+    ⚠️ `task_member` 里**只有协作者**，责任人/处理人/创建人/主责人**不在其中** —— 这就是历史上"协作者看起来没显示"
+    的真实原因（前端一直在列表页读 `members`，详情页根本没渲染）。现在两块分开：`responsible` 是**流程身份**（只读）、
+    `collaborators` 可编辑。`PUT /tasks/{id}/members` 是**整体设置**（一次算差集，只写一条活动/审计/通知），
+    **主责人自动保留**、被移除的人也会收到「已移出任务」通知；`POST`（增量）/`DELETE`（单删）保留兼容。
+  - **标题可改**：`PATCH /tasks/{id}` 的 `title`（非空、≤255），写活动 + 审计 + **通知相关人**（"任务已改名"）。
+    已关闭任务前端置灰（后端不拦，因为重开后即可改）。
+  - **优先级只能升级不能降级**（需求原文：「P2 升级到 P1，只能越来越紧急」）：`rank(P1)=0 < P2 < P3`，
+    新值 rank 必须 **≤** 旧值 rank，否则 422 `PRIORITY_DOWNGRADE`（`detail.allowed` 给出可选值）。
+    理由：优先级决定 SLA 与排期，事后悄悄降级 = 撤回已承诺的紧急度；不紧急了应该「停止」或「挂起」。
+    前端 `upgradeablePriorities()` **只渲染同级或更高**的选项，降级选项根本不出现（后端仍是最终裁决）。
+  - **停止任务**（`POST /tasks/{id}/stop`，动作 `stop`，权限码 `task:stop`）：**责任人（接收人）或创建人**
+    可从任意未闭环状态直接关闭，组长/管理员兜底；**理由必填**。与「确认完成」都落 `closed`，但
+    `task.stop_reason` 区分来源：`confirm` 确认通过 / `stop` 直接停止 / `cancel` 撤销（**空=历史数据**）。
+    停止**不写 `confirmed_by`**（没人"确认"过），报告业不会把停止算成"做完的事"。
+  - **挂起**（`POST /tasks/{id}/suspend|resume`，新状态 **`suspended`**，权限码 `task:suspend`）：
+    - 起状态 = `pending_receive/received/assigned/processing`；**`resolved` 不能挂起**（活已干完只剩确认，
+      挂起会让确认人无法闭环）；理由是必填的。
+    - 挂起记 `suspended_at/suspended_by` + **`resume_status`（挂起前的状态）**；恢复**回到 `resume_status`**
+      （不是固定回 `processing`——从 `pending_receive` 挂起的恢复后仍是待接收），`assignee_id` 全程保留。
+    - **挂起在列表里恒排最后**：`_order_clauses()` 的**第 0 个**排序键是
+      `CASE WHEN status='suspended' THEN 1 ELSE 0 END ASC`，**优先于置顶与优先级**
+      （否则一个 P1 的挂起单会霸占列表头）。挂起内部再按 `suspended_at DESC`，便于确认"我刚挂的那张在哪"。
+    - **挂起仍是未闭环**：`TASK_STATUS_ACTIVE` 含 `suspended`，所以待办/KPI/漏斗/进度分桶都还得算上它
+      （否则挂起 = 变相消失）。工作台漏斗在「处理中」与「待确认」之间新增「已挂起」阶段；
+      看板「任务待办」组件的默认勾选**不含** suspended（挂起是用户主动"先不看了"）。
+    - **挂起期间不能补记**（`flow_add_progress` 409 并提示先恢复）：挂起 = 静止，能写记录会让它看起来还在推进。
+    - 进度**不倒退**：`compute_progress()` 对 `suspended` 用 `resume_status` 重算百分比，`stage` 仍标「已挂起」。
+  - **资格判定只有一处实现**：`service.can_stop_task / can_suspend_task / can_resume_task`，详情页 `actions`
+    （前端按钮显隐）与 `flow.flow_stop/suspend/resume`（真正执行）**调用同一函数**，
+    `tests/test_task_stop_suspend.py` 守"按钮可用 ⇔ 接口放行"。批量表**不含** stop/suspend/resume
+    （批量要求单一前置状态，而这三个跨多个起状态，且它们是"整张单定性"的操作）。
+  - 测试：`tests/test_task_stop_suspend.py`（45 例）。
 - **任务列表置顶与排序、批量处理**（第 7 轮）：
   - **排序默认「优先级 → 截止日期」**（`DEFAULT_TASK_SORT = "priority,due_at"`）。排序是**业务语义**，
     不能交给 `apply_sort` 按字符串排：`priority` 用 `CASE` 映射 P1<P2<P3；`due_at` **为空恒排最后**
@@ -112,6 +180,16 @@
     逐条独立（单条失败进 `failed_items`），**整批只发一条通知**（不是每步骤一条，否则刷满消息中心），
     已取消的步骤跳过。注意 `_assign_side_effects` 之外，`_auto_advance_main` 还会另发一条「任务状态自动更新」，
     统计"通知合并"时只数标题含「步骤指派」的那些。
+  - **步骤排序必须过「调整顺序」开关（第 15 轮，误操作护栏）**：
+    实施步骤列表**默认不可拖动**。`TaskSubtaskPanel` 头部的 `el-switch`（"调整顺序"，`reorderMode`）
+    默认 **关闭**；只有 `reorderMode && reorderAvailable`（= `canReorder`）成立时，才渲染拖拽手柄、
+    ↑↓ 上移下移按钮，`<li>` 才带 `draggable`。
+    **为什么必须这样**：步骤顺序**有业务含义** —— `flow._may_submit` 用「首个 / 最后一个步骤的实施人」
+    判断谁能提交完成；列表默认可拖时，用户本想滚动或勾选「完成」，手一抖就把步骤拖走，
+    会**静默改变谁能点完成**。开关打开时顶部亮 warning 横幅提示"拖完请关闭"。
+    `reorderAvailable` = 有管理权 + 已接收 + 步骤数 > 1；`watch` 在前提不再成立时**自动关掉开关**，
+    避免留下"看起来开着但拖不动"的假状态。后端 `reorder_subtasks` 不感知该开关（纯前端护栏，
+    接口仍按原契约校验 `ordered_ids` 全量一致）。
   - **整单派发 vs 步骤指派（v2.4）**：**有实施步骤时禁止整单派发**
     （`flow_assign` → `_assert_no_subtasks_for_assign`，422 `HAS_SUBTASKS`），
     因为两处都写 `task.assignee_id`（只有一个值）会互相覆盖，形成"双重派发"。
@@ -196,14 +274,38 @@ python3 -m app.worker            # 另开终端：巡检调度 + 采集 + 预警
 ```bash
 cd web
 npm run dev                        # http://127.0.0.1:5173（Vite 代理 /api → 127.0.0.1:8000）
+npm run restart                    # **改完源码看不到效果时先跑这个**：杀掉占用 5173 的旧进程 → 清 .vite 缓存 → 同端口重启
+npm run dev:clean                  # 只清 Vite 缓存再启动（不杀进程，用于依赖变更后）
 npm run build                      # 生产构建（产物 dist/）
 npm run type-check                 # tsc --noEmit
 npm run check:views                # 全量 .vue 单文件编译检查（懒加载页面也覆盖）
 node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 ```
 
-> 前端工具链锁定 **Vite 6 / @vitejs/plugin-vue 5 / vue-tsc 2**（Node 20.9 可用；Vite 8 需要 Node ≥20.19）。
+> **前端工具链锁定 Vite 6 / @vitejs/plugin-vue 5 / vue-tsc 2**（Node 20.9 可用；Vite 8 需要 Node ≥20.19）。
 > 开发机 npm 默认源 `r.cnpmjs.org` 证书过期，安装依赖时加 `--registry=https://registry.npmjs.org/`。
+
+> ⚠️ **「改了源码但页面还是旧的」——先怀疑 dev server，不是再怀疑代码**（2026-12-11 真实踩坑）：
+> dev server 从 12-10 起一直没重启，`AddProgressDialog.vue` 源码里的 `accept="image/*"` 早已删除，
+> 但 `GET /src/components/task/AddProgressDialog.vue` 返回的编译结果里**还带着它**，页面一直显示旧的「截图」上传。
+> Vite 的 HMR 在下列情况会失效而**不报错**：长期不重启（模块图缓存旧内容）、
+> 改的是 `unplugin-vue-components` / `unplugin-auto-import` 自动注册的东西、新增/删除文件、
+> 改 `<script setup>` 的 props 签名。**自检方法**（不改代码、不改页面）：
+> ```bash
+> # PowerShell 取 dev server 实际返回的模块（务必按字节读 UTF-8，直接 .Content 会因编码变成乱码而漏判）
+> $r = Invoke-WebRequest "http://127.0.0.1:5173/src/components/task/X.vue" -UseBasicParsing
+> $t = [System.Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
+> $t -match '你以为已经删掉的字符串'
+> ```
+> 命中 = dev server 在发旧代码 → `npm run restart`。
+> **同理，`dist/` 也是独立的旧产物**：改完源码不 `npm run build`，生产/预览环境永远看不到改动；
+> 判断产物新旧看 `dist/assets/<组件>-<hash>.js` 里是否还含旧文案，不要只看文件名。
+
+> **Windows 上跑 vite/build 的两个环境坑**：
+> 1. `npm run xxx` 可能因 PowerShell 执行策略被拦（`npm.ps1 cannot be loaded`）→ 直接调 `node node_modules/vite/bin/vite.js build`；
+> 2. esbuild 默认往系统 `%TEMP%` 写临时文件，被沙箱拒绝时报 `Access is denied`
+>    → `$env:TEMP="D:\...\web\.tmp-build"; $env:TMP=$env:TEMP` 后重跑。
+> 另：`spawn EPERM` 是**沙箱禁止子进程**的表现，需要更宽的权限才能构建，不是代码问题。
 
 ### 2.4 测试
 
@@ -753,6 +855,72 @@ dsj-helper/
     - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
       G1 不过说明抽象不到位，不许合入。
 
+24. **浏览器桌面通知（第 12 轮，无迁移）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
+    人不在这个标签页就完全收不到预警/派单。现补一层 **Web Notifications**，前端实现 `web/src/utils/browserNotify.ts` + `DefaultLayout.vue`。
+    - **纯前端能力，后端零改动**：数据源就是已有的 `GET /notifications?unread_only=true`，**不新增表、不加推送通道**（内网 HTTP 无 Service Worker 推送条件）。
+    - **权限只能由用户手势申请**：`Notification.requestPermission()` 在非点击调用里会被 Chrome 静默忽略（返回 `default` 且不弹框）。
+      因此**只有**顶栏「桌面通知」按钮 / 抽屉里的开关能触发申请（`requestPermission()`），轮询里拿到 `default` **不申请**、只显示提示。
+    - **内网 HTTP 不是安全上下文**：`'Notification' in window` 在 `http://10.x.x.x` 下可能为 false。
+      这不是 bug，必须用 `explainUnavailable()` 明确告诉用户原因（改用 Chrome/Edge 或把地址加进「允许的不安全来源」），
+      **禁止**只弹一句"请开启权限"。
+    - **首次开启不刷屏**：`pollOnce({baseline:true})` 先把当前未读全部写进"已见"表（localStorage `dsj_browser_notify_seen`，只留最近 300 条），
+      之后**新增**的才弹；否则一开开关就是几十张桌面卡片。
+    - **去重是硬要求**：轮询 60s 一次，同一条通知只弹一次；点开卡片走 `router.push(link)`（`link` 是后端给的 `/task/12` 这类站内路径）。
+    - **两种轮询行为不同，不要合并**：未读数仍是 **30s 且页面可见时才跑**；桌面通知 **60s 且页面隐藏时照跑**（这正是它的意义）。
+      页面重新可见时补跑一次同步角标。
+    - **免打扰**：本地时间窗口（默认 22:00–08:00，`QUIET_HOURS_KEY` 可改/关闭），夜间不弹桌面通知但站内信照常记录，避免半夜把人吵醒。
+    - **页面在前台时不弹系统通知**（用户已能看到铃铛），只刷新角标。
+    - ⚠️ **`ref` 赋值必须写 `.value`**：`deskNotifyOn.value = true` 漏掉 `.value` 会**直接覆盖整个 ref**，
+      表现为"开关点了、localStorage 存了，但按钮不亮、再点也关不掉"（本轮真实踩到）。
+    - 验证限制：开发机 Chromium 的通知权限被策略锁死（headless 下 `Browser.grantPermissions`/`setPermission` 均被忽略），
+      因此端到端只能验证到「申请→开启→基线不刷屏→隐藏时新通知弹桌面→同一条不重弹」这条链路（用受控 `Notification` 替身），
+      **系统横幅本身需在真实桌面环境复核**。
+
+25. **建单「提出人」可选可填（第 12 轮，无迁移）**：用户反馈每次新建任务都要重新敲反馈人姓名。
+    接口 **`GET /tasks/reporter-candidates?keyword=&limit=&scope=mine|all`**（实现在 `task/service.py: reporter_history()`，
+    **必须排在 `/tasks/{task_id}` 之前**）。
+    - **聚合键是 `reporter_name`**（三方人员没有 `reporter_user_id`，只能按姓名去重）；同一姓名取**最新一次**任务的
+      `reporter_org` / `reporter_contact` / `reporter_user_id` 作为推荐值，所以「选中后所属/联系方式一起带出来」。
+    - **`scope=mine` 是默认**：只统计"我建过的任务"的提出人。`scope=all` 需要 `map_service.can_see_all_tasks()`，
+      不满足时 **403 且不静默降级**（与 `/tasks/map` 同一口径，**不要用 `task:edit` 判断**）。
+    - **永不抛异常**：候选只是辅助，查询失败返回空列表，**不能阻止建单**（`try/except` 只用 warning 记日志）。
+    - **前端不一定用 `el-select` 的 `allow-create`**：`filterable + allow-create` 在"手输了文字却没回车"时会**把输入框清空**
+      （value 仍是旧字符串），用户以为填的字被吞了。现实现 `components/task/ReporterPicker.vue`：
+      左侧普通 `el-input`（写什么就是什么、永不丢字）+ 右侧独立「历史」下拉按钮；选中后才出现「所属 / 联系方式」两个可改的补充框，
+      **随建单一起提交** `reporter_org` / `reporter_contact` / `reporter_user_id`。
+    - 两个建单入口**必须用同一控件**：`views/task/TaskListView.vue`（建单弹窗）与 `components/task/CreateTaskDialog.vue`（专项内建单）。
+    - `ReporterPicker` 不是 `el-*` 表单控件，拿不到 Element 自动加的 `is-error` 类：红框由 `el-form` 的 `@validate` 事件回调
+      `onFormValidate()` 翻成 `:invalid`（`prop` 可能是字符串或数组）。
+    - 回归：`tests/test_task_reporter_candidates.py`（11 例：路由不被 `{task_id}` 抢占、按姓名聚合取最新联系方式、
+      空提出人不入候选、`mine` 隔离、`all` 越权 403、关键字、limit、选中值落库后下次仍是候选）。
+
+26. **处理记录的附件与子任务动作留痕（第 12 轮，无迁移）**：用户反馈「处理记录把子任务上传附件、修改操作记录下来，
+    显示出来，附件要可以预览下载」。改成两件事：
+    - **`progress[].files[]` 由后端一次给出**（`task/service.py: list_progress()` → `_progress_file_meta()`，
+      复用 `subtasks.file_brief()` 的字段口径）：`id/name/size/is_image/mime/download_url`。
+      历史实现只给 `file_ids`，前端要**逐个**请求 `GET /files/{id}/meta`（N 条记录 × M 个附件），
+      拿不到文件名时界面只剩「附件 #123」。**新增任何"列表里带附件"的接口都照此办理，不要让前端 N+1 查元信息。**
+      元信息查询失败**只降级为少附件、不抛异常**（时间线必须照常返回，`files=[]`、`file_ids` 保留）。
+    - **子任务上的动作要进主任务处理记录**：`subtasks.update_subtask()` 收集本次"到底改了什么"
+      （上传/移除附件、步骤状态变化、备注变化），最后调 `_write_subtask_change()` **写一条** `task_progress`：
+      `action='process'`（= 补记语义，**不推进状态机**，`from_status == to_status`）、内容以「【实施步骤】「步骤名」…」开头、
+      **新上传的附件进 `file_ids`**（所以记录里能直接预览图片、下载其它文件）。
+      - **"没变化就不写"**：重复保存同一备注、空 `file_ids` 都不产生记录（否则时间线被刷屏）；
+      - 状态用**中文名**（待处理/进行中/已完成/已取消），不把 `done/doing` 代号甩给用户（§4.0 F1）；
+      - **通知口径**：上传附件/改状态 → 通知主任务相关人（`flow._flow_notify_targets`，**排除操作人自己**，
+        标题「任务步骤有更新」）；**纯备注修改只留痕不通知**（与「补记」一致，避免打扰）。
+      - ⚠️ **务必在 `_auto_advance_main()` 之前写**：那个函数可能把主任务从 received/assigned 推进到
+        processing，先写能让记录的 `from_status/to_status` 与"操作发生时"一致；且**它之后**还可能有别的 flush，
+        顺序写反会导致"步骤状态已变、记录里的状态却是新状态"的自相矛盾。
+    - **前端 `TaskProgressList.vue`**：直接用 `rec.files[]` 渲染 —— 图片走 `AuthImage`（鉴权 blob → 缩略图 →
+      点击 `el-image-viewer` 大图，左右可切同一条记录里的其它图）；非图片显示「文件名 + 大小 + 下载」，
+      下载走 `downloadFile(id, name)`（**带 Bearer 的 blob**，`/api/v1/files/{id}?download=1` 返回 200）。
+      `file_ids` 仍在，老数据（只有 id 没有元信息）按图片兜底渲染，不会显示成"加载失败"。
+    - ⚠️ **改完后端必须重启 API 进程**：本轮验证时后端逻辑已改好，但 8000 端口上跑的还是旧进程，
+      表现为"接口 200、记录就是不出现"——排查花了很久。**任何后端改动验证前先确认进程是新起的**。
+    - 回归：`tests/test_task_progress_files.py`（9 例：`files[]` 元信息、无附件为空数组、元信息失败不拖垮时间线、
+      子任务传附件写记录并挂附件、状态变化用中文名、备注变化留痕、**无变化不写记录**、移除附件留痕、变更通知相关人）。
+
 24. **浏览器桌面通知（第 12 轮落地，第 15 轮已屏蔽）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
     人不在这个标签页就完全收不到预警/派单。现补一层 **Web Notifications**，前端实现 `web/src/utils/browserNotify.ts` + `DefaultLayout.vue`。
     - **纯前端能力，后端零改动**：数据源就是已有的 `GET /notifications?unread_only=true`，**不新增表、不加推送通道**（内网 HTTP 无 Service Worker 推送条件）。
@@ -861,7 +1029,6 @@ dsj-helper/
       表现为"接口 200、记录就是不出现"——排查花了很久。**任何后端改动验证前先确认进程是新起的**。
     - 回归：`tests/test_task_progress_files.py`（9 例：`files[]` 元信息、无附件为空数组、元信息失败不拖垮时间线、
       子任务传附件写记录并挂附件、状态变化用中文名、备注变化留痕、**无变化不写记录**、移除附件留痕、变更通知相关人）。
-
 ---
 
 ## 6. 部署（内网离线）
