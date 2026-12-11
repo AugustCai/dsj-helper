@@ -765,7 +765,11 @@ let notifyTimer: ReturnType<typeof setInterval> | null = null
 
 function startNotifyPolling() {
   stopNotifyPolling()
-  // 60s 一次：比未读数轮询慢一倍，够及时又不至于把接口压满
+  // **挂载后立刻拉一次**（用户要求：刷新页面时有未读就要弹卡片）。
+  // 只挂定时器的话，用户刷新后要干等 60 秒才看到卡片，体验上等于"没生效"。
+  // 这一次就是本次会话的全量提示（见 `pollNotifications` 的 baseline 口径）。
+  void pollBrowserNotify()
+  // 之后 60s 一次：比未读数轮询慢一倍，够及时又不至于把接口压满
   notifyTimer = setInterval(() => void pollBrowserNotify(), 60_000)
 }
 

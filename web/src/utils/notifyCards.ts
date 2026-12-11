@@ -172,30 +172,34 @@ export function buildCards(items: NotifyItem[]): NotifyCard[] {
 export type NotifySnapshotHandler = (fresh: NotifyItem[], all: NotifyItem[]) => void
 
 const handlers = new Set<NotifySnapshotHandler>()
-/** 本模块是否已建过基线（每次进入系统只建一次，避免刷新页面后又把历史未读全弹一遍） */
+/** 本模块是否已建过基线（每次进入系统只跑一次"全量提示"，避免 60s 轮询反复弹同一批） */
 let baselined = false
-/**
- * **进入页面的时刻**（模块求值 = 页面加载那一刻），作为"哪些通知算新到"的分界线。
- *
- * 这是本功能最核心的一处口径，踩过两次：
- * ① 按「已见 id 集合」判定 → `unread_only` 只返回最新 20 条，基线轮询到达时已经躺在列表里的
- *    新通知会被一并写成"已见"，**永久吞掉**；
- * ② 按「基线那一批里最新的 created_at」判定 → 基线轮询发生在页面加载后 60 秒，
- *    这 60 秒里到达的通知会被当成"基线时刻之前"，**同样被吞掉**
- *    （用户实测"新通知没弹卡片"就是这个：他在打开系统后才推的通知，正好落在这 60 秒里）。
- *
- * 正确口径：**进入页面的那一刻**为界。之后到达的（`created_at >= 进入时刻`）一律要提醒；
- * 之前的属于"打开系统前积压的存量"，只记不弹。这样"我打开系统之后才来的通知"永远不会丢。
- */
-const enteredAt = Date.now()
 
 /**
- * 拉一次未读，把"本会话新出现的"分发给所有订阅者。
+ * 拉一次未读，把"需要提示的"分发给所有订阅者。
  *
  * **这是站内卡片与浏览器桌面通知共用的唯一轮询入口**：只调这一个函数，
  * 两个通道各自决定怎么展示，去重表是同一条。
  *
- * @param opts.baseline 强制只建基线（首次开启某个通道时用）
+ * ## 口径（第 14 轮调整，以用户要求为准）
+ *
+ * **每次刷新/打开页面，把当前的未读全部弹一遍卡片**，不再区分"进入之前"与"进入之后"。
+ *
+ * 为什么不再按"进入时刻"划线：用户明确要求「每次刷新浏览器页面时，有未读消息也弹出卡片」。
+ * 场景很实在 —— 通知是在用户**没开页面的时候**产生的（夜里、通勤路上、在别的系统里忙），
+ * 打开系统那一刻正是他最需要看到"有几件事等着我"的时候；如果只提示"进入之后新到的"，
+ * 这些恰好是用户最该知道的，反而一张都不弹。
+ *
+ * 两条必须守住的边界：
+ * - **本会话只全量弹一次**：`baselined` 之后走的仍是"增量"分支，所以 60 秒轮询不会把同一批
+ *   反复弹出来（去重表 `dsj_browser_notify_seen` 也还在，跨标签页/跨刷新不会重复弹第二次以后）。
+ * - **数量有上限**：未读可能有几十条，卡片一次最多 `MAX_CARDS` 张，其余折叠成「还有 N 条」，
+ *   不会糊满屏幕。
+ *
+ * 桌面通知（页面不可见时）**不受此影响**：它仍然只弹"本轮新出现的"（`fresh` 已按去重表过滤），
+ * 否则切到后台再回来会被几十条系统通知轰炸。
+ *
+ * @param opts.baseline 强制重跑一次全量提示（首次开启某个通道时用）
  */
 export async function pollNotifications(opts?: { baseline?: boolean }): Promise<{
   fresh: NotifyItem[]
@@ -210,46 +214,36 @@ export async function pollNotifications(opts?: { baseline?: boolean }): Promise<
   const all = (res?.items || []).filter((n) => n && n.id)
   const seen = readSeen()
 
+  // 不在已见表里的 = 这一轮新出现的（桌面通知只吃这一批，见函数注释）
+  const fresh = all.filter((n) => !seen.has(Number(n.id)))
+
   if (opts?.baseline || !baselined) {
     baselined = true
-    // 基线：把**进入页面之前**就存在的未读记为"已见"，只记录不弹（否则一进系统就是几十张卡片）。
-    // 进入之后到达的**不写已见**，留给下一轮当 fresh 弹出来。
-    for (const n of all) {
-      if (timeOf(n) < enteredAt) seen.add(Number(n.id))
-    }
+    // 全量提示：本次会话第一次拿到未读快照时，**全部**交给订阅者弹卡片（用户要求）。
+    // 只是把这些 id 记为已提示，避免下一轮 60s 轮询再弹一次。
+    for (const n of all) seen.add(Number(n.id))
     writeSeen(seen)
-    return { fresh: [], all }
+    dispatch(all, all)
+    return { fresh, all }
   }
-
-  // 新到达 = 不在已见表 **且** 是进入页面之后产生的。
-  // 后半个条件既兜住"基线那一批里漏记的"，也兜住"别的标签页把 id 提前写进已见表"的情况 ——
-  // 只要它确实是在我进入之后到的，就应该提醒我。
-  const fresh = all.filter((n) => !seen.has(Number(n.id)) && timeOf(n) >= enteredAt)
 
   // 标记为已提示（无论订阅者最终展示不展示 —— 展示与否由各自开关决定，不该重复提示）
   for (const n of fresh) seen.add(Number(n.id))
   writeSeen(seen)
+  dispatch(fresh, all)
+  return { fresh, all }
+}
 
+/** 把一批通知分发给所有订阅者（单个订阅者出错不影响其他人） */
+function dispatch(items: NotifyItem[], all: NotifyItem[]) {
+  if (!items.length) return
   for (const h of handlers) {
     try {
-      h(fresh, all)
+      h(items, all)
     } catch {
       /* 单个订阅者出错不影响其他人 */
     }
   }
-  return { fresh, all }
-}
-
-/**
- * `created_at` → 毫秒时间戳。
- *
- * ⚠️ **解析失败返回 `Infinity`（不是 0）**：后端给的是 `as_iso()` 的 ISO8601，正常都能解析；
- * 一旦某条解析不了，把它当成"老存量"（0）会让它被静默吞掉，当成"最新的"（Infinity）则最多多弹一张卡。
- * 宁可多弹也别漏 —— 这是通知类功能的底线。
- */
-function timeOf(item: NotifyItem): number {
-  const t = Date.parse(String(item.created_at || ''))
-  return Number.isFinite(t) ? t : Number.POSITIVE_INFINITY
 }
 
 /** 订阅新的未读通知（组件卸载时自动退订） */
@@ -286,19 +280,22 @@ export function useNotifyCards(opts: { onOpen?: (link: string) => void } = {}) {
     if (!enabled.value || !items.length) return
     const incoming = buildCards(items)
     if (!incoming.length) return
-    // 已经显示着的同 key 卡片：合并成一张（计数累加），不新增一条
-    const merged = cards.value.map((c) => ({ ...c }))
+    // 已经显示着的同 key 卡片：合并成一张
+    const merged = cards.value.map((c) => ({ ...c, ids: [...c.ids] }))
     for (const card of incoming) {
       const hit = merged.find((c) => c.key === card.key)
       if (hit) {
-        hit.count += card.count
-        hit.ids = [...hit.ids, ...card.ids]
+        // ⚠️ `ids` 必须去重再合并：同一批通知可能因为"全量提示 + 增量提示"被推两次，
+        // 直接拼会让这张卡在「知道了」时对同一条通知重复调用标记已读。
+        const idSet = new Set([...hit.ids, ...card.ids])
+        hit.ids = [...idSet]
+        hit.count = idSet.size
         hit.title = card.title
         hit.content = card.content || hit.content
         hit.link = card.link || hit.link
         if (card.level === 'danger' || (card.level === 'warning' && hit.level === 'info')) hit.level = card.level
       } else {
-        merged.unshift(card)
+        merged.unshift({ ...card, ids: [...card.ids] })
       }
     }
     repush(merged)
