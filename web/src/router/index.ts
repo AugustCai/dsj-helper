@@ -62,6 +62,11 @@ const routes: RouteRecordRaw[] = [
       // ⚠️ 必须排在上面 `project` 之后（`project` 是精确路径，同前缀不冲突，但顺序保持"静态在前"的约定）。
       { path: 'project/:id(\\d+)', name: 'project-detail', component: () => import('@/views/project/ProjectDetailView.vue'), meta: { title: '专项详情', parent: '/project', page_key: 'proj.detail' } },
       { path: 'applink', name: 'applink', component: () => import('@/views/applink/AppLinkView.vue'), meta: { title: '应用导航', page_key: 'app.home' } },
+      // 台账（docs/23a §13.1 第 6 步）：**新增台账只加这一行**。
+      // 复用通用 `LedgerPage.vue`（列/表单/筛选全由后端 `GET /ledger/meta/{code}` 驱动），
+      // **不要写 `XxxLedgerView.vue` 包装组件**。`props.code` = spec.code（表名），不是 page_key。
+      // `meta.page_key` 必须与后端 `PageDef.key` 完全一致（`test_page_route_paths_exist_in_frontend_router` 守）。
+      { path: 'ledger/delivery', name: 'ledger-delivery', component: () => import('@/views/ledger/LedgerPage.vue'), props: { code: 'ledger_delivery' }, meta: { title: '下发台账', page_key: 'ledger.delivery' } },
       { path: 'system/users', name: 'sys-users', component: () => import('@/views/system/UserView.vue'), meta: { title: '用户与角色', page_key: 'sys.user' } },
       { path: 'system/orgs', name: 'sys-orgs', component: () => import('@/views/system/OrgView.vue'), meta: { title: '组织架构', page_key: 'sys.org' } },
       { path: 'system/datasources', name: 'sys-datasources', component: () => import('@/views/system/DatasourceView.vue'), meta: { title: '数据源', page_key: 'sys.datasource' } },

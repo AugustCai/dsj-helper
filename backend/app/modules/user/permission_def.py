@@ -102,8 +102,7 @@ PAGES: list[PageDef] = [
     PageDef("ops.duty", "值班排班", "ops", "/ops/duty", "ops-duty", "运维日历", "AlarmClock"),
     PageDef("ops.directory", "通讯录", "ops", "/ops/directory", "ops-directory", "运维日历", "Notebook"),
     # ---- 专项 ----
-    PageDef("proj.list", "专项管理", "project", "/project", "project", "专项", "Flag"),
-    # 专项详情（docs/20 §4.1 / §10.1）：文档库 / 任务 / 里程碑 / 成员 / 动态 五个 tab。
+    PageDef("proj.list", "专项管理", "project", "/project", "project", "专项", "Flag"),    # 专项详情（docs/20 §4.1 / §10.1）：文档库 / 任务 / 里程碑 / 成员 / 动态 五个 tab。
     # hidden_in_menu=True —— 详情页不进侧栏（从列表点进去），但**仍有自己的页面码**，
     # `require_page("proj.detail")` 与前端路由 meta.page_key 都用它（否则成员/文档接口无页面闸门）。
     PageDef(
@@ -132,6 +131,27 @@ PAGES: list[PageDef] = [
     PageDef("sys.perm", "权限配置", "system", "/system/access", "sys-access", "权限配置", "Lock"),
 ]
 
+# ---- 台账（docs/23a §13.2：**由 SPECS 生成式展开，禁止逐台账手写**）----
+# 每张台账自动得到：1 个页面 + 1 条菜单叶子 + 5 个操作码（read/write/delete/import/export）。
+# 新增台账只需在 `app/modules/ledger/specs/__init__.py` 的 `_SPEC_LIST` 登记一行，这里自动生效。
+# ⚠️ 模块级导入放这里（PAGES 定义之后）：`ledger.specs` 只依赖 `ledger.spec`，不反向依赖本模块，
+#    不会形成循环导入。
+from app.modules.ledger.specs import SPECS as _LEDGER_SPECS  # noqa: E402
+
+for _s in _LEDGER_SPECS:
+    PAGES.append(
+        PageDef(
+            key=_s.page_key,
+            name=_s.title,
+            module="ledger",
+            route_path=_s.route_path,
+            route_name=_s.page_key.replace(".", "-"),
+            group="台账管理",
+            icon=_s.icon,
+            description=f"台账：{_s.title}",
+        )
+    )
+
 PAGE_BY_KEY: dict[str, PageDef] = {p.key: p for p in PAGES}
 
 # 页面 key → 页面码（含详情页）；无码页面（工作台/个人中心）不在其中
@@ -151,6 +171,8 @@ PAGE_GROUP_ORDER: list[str] = [
     "数据看板",
     "运维日历",
     "专项",
+    # 台账管理（docs/23a）：分组由 SPECS 自动展开页面，但分组名只需要在这里登记**一次**
+    "台账管理",
     "应用导航",
     "报告",
     "系统管理",
@@ -317,6 +339,33 @@ ACTIONS: list[ActionDef] = [
     _a("sys.perm.preview", "角色预览", "access:preview", "sys.perm"),
 ]
 
+# ---- 台账操作码（docs/23a §13.2：**由 SPECS 生成式展开，禁止逐台账手写**）----
+# 每张台账自动得到 5 个操作码：read / write / delete / import / export。
+# `readonly_action` 口径：read / export 只读（默认给内置角色），其余由 `_LEDGER_NO_DEFAULT_ACTION_CODES` 与
+# `_role_default_codes()` 的 `operator_skip` 控制（见本文件下方）。
+# ⚠️ 顺序固定（READ/WRITE/DELETE/IMPORT/EXPORT），保证同一台账的权限点稳定排序。
+_LEDGER_VERBS: tuple[tuple[str, str, bool], ...] = (
+    # (verb, 中文名, readonly_action)
+    ("read", "查看{title}", True),
+    ("write", "新建 / 编辑{title}", False),
+    ("delete", "删除{title}记录", False),
+    ("import", "导入{title} Excel", False),
+    ("export", "导出{title} Excel", True),
+)
+
+for _s in _LEDGER_SPECS:
+    for _verb, _name_tpl, _readonly in _LEDGER_VERBS:
+        ACTIONS.append(
+            _a(
+                _s.action_key(_verb),
+                _name_tpl.format(title=_s.title),
+                _s.action_code(_verb),
+                _s.page_key,
+                desc=f"台账「{_s.title}」的{_verb}操作",
+                readonly=_readonly,
+            )
+        )
+
 ACTION_BY_KEY: dict[str, ActionDef] = {a.key: a for a in ACTIONS}
 # 旧调用点可能引用的"读码" → 操作 key（后端 require_action 支持动作语义化命名）
 ACTION_CODE_BY_KEY: dict[str, str] = {a.key: a.code for a in ACTIONS}
@@ -395,6 +444,9 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("ops.duty", sort=63, group_key="menu.ops"),
     _leaf("ops.directory", sort=64, group_key="menu.ops"),
     # 专项：已移入「工作任务」分组（见上方 menu.task 分组的 `_leaf("proj.list", ...)`）
+    # 台账管理（docs/23a）：顶层分组 + 由 SPECS 展开的叶子。sort 70~79 段
+    # （刚好落在「运维日历 60」之后、「应用导航 80」之前，与 docs/23 §4.1 的要求一致）。
+    _group("menu.ledger", "台账管理", "Tickets", 70),
     # 应用导航（顶层单项）
     MenuDef(key="menu.app.home", title="应用导航", icon="Grid", page_key="app.home", sort=80),
     # 系统管理
@@ -410,6 +462,20 @@ DEFAULT_NAV: list[MenuDef] = [
     # 权限配置（顶层单项，故意不放进"系统管理"分组：便于单独授给权限管理员）
     MenuDef(key="menu.sys.perm", title="权限配置", icon="Lock", page_key="sys.perm", sort=100),
 ]
+
+# ---- 台账叶子菜单（docs/23a §13.2：由 SPECS 生成式展开）----
+# 叶子 sort 必须落在 **71~79** 区间（分组 70，下一个顶层菜单「应用导航」是 80）——
+# 不能用 `70 + spec.sort`：`spec.sort` 是"分组内第几名"（下发台账 = 10），加出来正好撞上 80，
+# 叶子会被排到「应用导航」后面（视觉上像掉出分组）。这里用**登记顺序**做序号。
+_LEDGER_MENU_BASE = 70
+for _i, _s in enumerate(_LEDGER_SPECS, start=1):
+    DEFAULT_NAV.append(
+        _leaf(_s.page_key, icon=_s.icon, sort=_LEDGER_MENU_BASE + _i, group_key="menu.ledger")
+    )
+
+# 菜单顺序稳定化：`DEFAULT_NAV` 的顺序 = 侧栏渲染顺序 = `sort` 的兜底。
+# seed 按 `sort` 写库，这里排序只为「同一 sort 时顺序可预测」（生成式追加不保证位置）。
+DEFAULT_NAV.sort(key=lambda m: (m.sort, m.key))
 
 MENU_BY_KEY: dict[str, MenuDef] = {m.key: m for m in DEFAULT_NAV}
 # 有页面码的菜单（叶子且非详情页/非无码页面）
@@ -518,6 +584,8 @@ PERMISSION_GROUP_ORDER: list[str] = [
     "数据看板",
     "运维日历",
     "专项",
+    # 台账管理（docs/23a §13.2）：与 `PAGE_GROUP_ORDER` 必须同步，且顺序放在「运维日历」之后
+    "台账管理",
     "应用导航",
     "系统管理",
     "权限配置",
@@ -756,6 +824,9 @@ _SHARED_PAGE_KEYS = (
     #    注意它**不派生任何动作码**——专项的 10 个新动作由 `_PROJECT_EXTRA_ACTION_CODES`
     #    显式排除（决策 D1：授权归管理员，代码不改默认授权）。
     + ["proj.list", "proj.detail", "app.home"]
+    # 台账（docs/23 §4.2）：leader + operator 都默认能进台账页面。
+    # 页面码在此；**操作码的默认授权口径**见下方 `_LEDGER_NO_DEFAULT_ACTION_CODES` 与 `operator_skip`。
+    + [_s.page_key for _s in _LEDGER_SPECS]
 )
 
 _LEADER_ONLY_PAGE_KEYS: list[str] = []
@@ -824,12 +895,22 @@ _CATEGORY_NO_DEFAULT_ACTION_CODES: frozenset[str] = frozenset(
 )
 
 
+# docs/23 §4.2 / docs/23a §13.2：台账的**导入**操作码只声明不默认授权。
+# 为什么是 `import` 而不是 `write`：docs/23 §4.2 定案「leader 含 delete、operator 不含 delete；
+# `import` 默认不给任何内置角色」。`delete` 走 `_role_default_codes()` 的 `operator_skip` 单独排除，
+# 这样 leader 仍然拿得到 delete、只有 operator 拿不到（与既有 `resource:delete` 同口径）。
+_LEDGER_NO_DEFAULT_ACTION_CODES: frozenset[str] = frozenset(
+    {_s.action_code("import") for _s in _LEDGER_SPECS}
+)
+
+
 def _action_codes_for(pages: list[str], *, skip: set[str] | None = None) -> list[str]:
     skip = (
         set(skip or set())
         | SYS_ONLY_CODES
         | _PROJECT_EXTRA_ACTION_CODES
         | _CATEGORY_NO_DEFAULT_ACTION_CODES
+        | _LEDGER_NO_DEFAULT_ACTION_CODES
     )
     out: list[str] = []
     for action in ACTIONS:
@@ -871,6 +952,9 @@ def _role_default_codes() -> dict[str, list[str]]:
     operator_skip = {
         "resource:delete",
         "resource:owner",
+        # 台账（docs/23 §4.2）：operator **不给删除**（leader 仍给）；
+        # `import` 已由 `_LEDGER_NO_DEFAULT_ACTION_CODES` 统一排除（不给任何内置角色），此处不重复。
+        *{_s.action_code("delete") for _s in _LEDGER_SPECS},
         "project:create",
         "project:delete",
         "project:write",

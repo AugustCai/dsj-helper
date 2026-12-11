@@ -1,25 +1,25 @@
 """台账 spec 注册中心（docs/23a §13.1 第 4 步：**新增台账只加一行**）。
 
-```python
-# 本期（S1 框架阶段）为空：还没有装任何具体台账。
-# 装台账时只在这里追加一行（+ 一行改 docs），框架代码一行都不用动：
-from app.modules.ledger.specs.delivery import DELIVERY_SPEC
+装台账时只在这里往 `_SPEC_LIST` 追加一行，框架代码一行都不用动：
 
-SPECS: list[LedgerSpec] = [DELIVERY_SPEC]
+```python
+from app.modules.ledger.specs.delivery import DELIVERY_SPEC   # ← 新增台账：加一行 import
+_SPEC_LIST: list[LedgerSpec] = [DELIVERY_SPEC]                # ← 再加一行登记
 ```
 
 `SPECS` 的顺序 = 菜单排序参考 = `/ledger/specs` 返回顺序。
-导入本模块即完成 `spec.REGISTRY` 登记（`register_all` 幂等保护见下）。
+导入本模块即完成 `spec.REGISTRY` 登记（`_sync` 幂等保护见下）。
 """
 from __future__ import annotations
 
-from app.modules.ledger.spec import SPECS as _REGISTERED
+from app.modules.ledger.spec import SPECS as _REGISTERED  # noqa: F401  (兼容旧导入路径)
 from app.modules.ledger.spec import LedgerSpec, register
+from app.modules.ledger.specs.delivery import DELIVERY_SPEC
 
-# ⚠️ 每张台账在这里登记一次。**框架阶段为空列表**（连一个"示例台账"都不装：
-# 装示例台账会让生产库多一张空表，且 `test_ledger_framework.py` 用测试内构造的 demo spec 覆盖，
-# 不污染真实 SPECS）。
-_SPEC_LIST: list[LedgerSpec] = []
+# ⚠️ 每张台账在这里登记一次。顺序 = 菜单顺序。
+_SPEC_LIST: list[LedgerSpec] = [
+    DELIVERY_SPEC,  # 下发台账（docs/23）—— S2 首张台账
+]
 
 
 def _sync() -> list[LedgerSpec]:

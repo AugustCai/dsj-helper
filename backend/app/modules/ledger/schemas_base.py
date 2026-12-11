@@ -115,6 +115,43 @@ def _str_normalizer(f: FieldDef):
     return _go
 
 
+def _date_truncator(f: FieldDef):
+    """`kind=date` 的归一器：**带时分一律截断为当天**，不报错（docs/23 §3.4「日精度」）。
+
+    为什么必须显式做：pydantic 把 `date` 字段收到 `datetime`（含时分）时会直接抛
+    `date_from_datetime_inexact`（422）。而业务口径是"前端/导入可能带时分，**归约到日**、
+    不拒绝"——`2026-12-10T15:30` 应落成 `2026-12-10`，而不是让用户看到参数校验失败。
+
+    时区口径：入参视为**业务自然日**（前端已按北京时间选日期），这里只取日期部分，
+    不做任何时区换算（换算统一在 `service_base.coerce_value()` → `local_day_start_utc()`）。
+    """
+    from datetime import date as _date, datetime as _datetime
+
+    def _go(v: Any) -> Any:
+        if v is None or v == "":
+            return None
+        if isinstance(v, _datetime):
+            return v.date()
+        if isinstance(v, _date):
+            return v
+        if isinstance(v, str):
+            s = v.strip()
+            if not s:
+                return None
+            # "2026-12-10 15:30" / "2026-12-10T15:30:00" → 取日期段
+            for sep in ("T", " "):
+                if sep in s:
+                    s = s.split(sep, 1)[0]
+                    break
+            try:
+                return _date.fromisoformat(s)
+            except ValueError:
+                raise ValueError(f"{f.label}日期格式无法识别：{v}")
+        return v
+
+    return _go
+
+
 def _annotated(py: Any, f: FieldDef) -> Any:
     """给字段类型挂 `BeforeValidator`。
 
@@ -126,6 +163,8 @@ def _annotated(py: Any, f: FieldDef) -> Any:
         return Annotated[py, BeforeValidator(_choice_validator(f))]
     if f.kind in (KIND_STR, KIND_TEXT):
         return Annotated[py, BeforeValidator(_str_normalizer(f))]
+    if f.kind == KIND_DATE:
+        return Annotated[py, BeforeValidator(_date_truncator(f))]
     return py
 
 
