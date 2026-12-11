@@ -92,6 +92,7 @@ declare module 'vue' {
     GridBoard: typeof import('./components/board/GridBoard.vue')['default']
     MarkdownEditor: typeof import('./components/markdown/MarkdownEditor.vue')['default']
     MarkdownView: typeof import('./components/markdown/MarkdownView.vue')['default']
+    NotifyCards: typeof import('./components/common/NotifyCards.vue')['default']
     PageContainer: typeof import('./components/common/PageContainer.vue')['default']
     PageError: typeof import('./components/common/PageError.vue')['default']
     PdfViewer: typeof import('./components/common/PdfViewer.vue')['default']

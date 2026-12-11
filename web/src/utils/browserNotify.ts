@@ -163,49 +163,21 @@ function showOne(item: NotifyItem, onClick: (link: string) => void) {
 }
 
 /**
- * 拉一次未读通知并**只弹新到的那几条**。
+ * 弹一条**桌面通知**（第 12 轮改为"由调用方决定弹什么"的纯展示函数）。
  *
- * @param opts.baseline 只在首次启用时用：把当前未读全部记为"已见"而不弹窗
- * @param opts.onBadge 拿到未读数时回调（顶栏铃铛同步）
- * @param opts.onClick 点通知卡片时回调（参数是后端给的 `link`，形如 `/task/12`）
+ * ⚠️ 拉取未读、去重、基线**都不在这里**：那部分统一收敛到 `utils/notifyCards.ts` 的
+ * `pollNotifications()`，因为站内卡片与桌面通知消费的是同一批未读。历史上两处各自拉取 + 各自去重，
+ * 会出现"桌面弹了、页面没弹"或"两边各弹一次"。
+ *
+ * @param item 后端给的一条未读通知
+ * @param onClick 点桌面通知时回调（参数是 `link`，形如 `/task/12`）
  */
-export async function pollOnce(opts: {
-  baseline?: boolean
-  onBadge?: (count: number) => void
-  onClick: (link: string) => void
-  /** 页面是否在前台（前台时不弹系统通知，只刷新角标） */
-  visible?: boolean
-}): Promise<{ popped: number; unread: number }> {
-  const res = await get<{ items?: NotifyItem[] }>(
-    '/notifications',
-    { page: 1, page_size: 20, unread_only: true },
-    true,
-  ).catch(() => null)
-  const items = (res?.items || []).filter((n) => n && n.id)
-  const seen = new Set(readSeen())
-  const fresh = items.filter((n) => !seen.has(Number(n.id)))
-  const perms = permission()
-  const canPop =
-    perms === 'granted' && isEnabled() && !isQuietNow() && !opts.visible
-  opts.onBadge?.(items.length)
-  let popped = 0
-  if (opts.baseline) {
-    // 首次启用：只建基线，不刷屏
-    markSeen(items.map((n) => Number(n.id)))
-    return { popped: 0, unread: items.length }
-  }
-  if (canPop) {
-    // 后端按时间倒序返回：最老的先弹，最新的一张留在最上面
-    for (const item of [...fresh].reverse()) {
-      showOne(item, opts.onClick)
-      popped += 1
-    }
-  }
-  markSeen(fresh.map((n) => Number(n.id)))
-  return { popped, unread: items.length }
+export function showDesktop(item: NotifyItem, onClick: (link: string) => void) {
+  showOne(item, onClick)
 }
 
-function isQuietNow(): boolean {
+/** 当前是否处于免打扰时段（桌面通知与站内卡片共用这一条口径） */
+export function isQuietNow(): boolean {
   return inQuietHours()
 }
 

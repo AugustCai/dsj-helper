@@ -720,7 +720,7 @@ dsj-helper/
     - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
       G1 不过说明抽象不到位，不许合入。
 
-24. **浏览器桌面通知（第 12 轮，无迁移）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
+24. **浏览器桌面通知（第 12 轮落地，第 15 轮已屏蔽）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
     人不在这个标签页就完全收不到预警/派单。现补一层 **Web Notifications**，前端实现 `web/src/utils/browserNotify.ts` + `DefaultLayout.vue`。
     - **纯前端能力，后端零改动**：数据源就是已有的 `GET /notifications?unread_only=true`，**不新增表、不加推送通道**（内网 HTTP 无 Service Worker 推送条件）。
     - **权限只能由用户手势申请**：`Notification.requestPermission()` 在非点击调用里会被 Chrome 静默忽略（返回 `default` 且不弹框）。
@@ -740,6 +740,49 @@ dsj-helper/
     - 验证限制：开发机 Chromium 的通知权限被策略锁死（headless 下 `Browser.grantPermissions`/`setPermission` 均被忽略），
       因此端到端只能验证到「申请→开启→基线不刷屏→隐藏时新通知弹桌面→同一条不重弹」这条链路（用受控 `Notification` 替身），
       **系统横幅本身需在真实桌面环境复核**。
+    - ⚠️ **第 13 轮起 `pollOnce()` 已删除**，轮询/去重/基线全部收敛到 `utils/notifyCards.ts` 的 `pollNotifications()`
+      （见 §5 第 27 条），桌面通知只剩纯展示的 `showDesktop(item, onClick)`。**不要再各自拉取 + 各自去重。**
+
+27. **站内通知卡片（第 13 轮，无迁移）**：站内信原本只有「铃铛 + 抽屉」，用户挂在系统里看别的页面时
+    依然察觉不到新派单/新评论。现补一层**右上角弹出卡片**（`web/src/components/common/NotifyCards.vue` +
+    `web/src/utils/notifyCards.ts`）。
+    - **与桌面通知的分工（必须同时存在，不要合并成一个开关）**：**站内卡片**管「页面在前台」——
+      用户在系统里干什么都会浮出来；**桌面通知**管「页面在后台/切走」。两者互补。
+    - **唯一轮询入口 `pollNotifications()`**：站内卡片与桌面通知**共用同一次拉取、同一条去重表**
+      （`localStorage['dsj_browser_notify_seen']`），各订阅者自行决定怎么展示（`onNotifications()` 订阅）。
+      历史实现两处各自 `GET /notifications` + 各自维护已见表，必然出现"桌面弹了页面没弹"/"两边各弹一次"。
+    - **基线必须按「时刻」而不是按「id 集合」**（**本轮真实踩到的坑**）：`unread_only` 只返回最新 20 条，
+      如果只把这 20 条 id 写进已见表，那么**基线轮询到达时已经躺在列表里的新通知会被永久吞掉、再也不弹**
+      （验证脚本在登录后 20 秒内推了 3 条，全部被第一轮基线吃掉，页面 0 张卡）。
+      现口径：基线记下 `baselineAt` = 该批里最大的 `created_at`；之后 **`fresh = 不在已见表 且 created_at >= baselineAt`**。
+    - **必须手动关闭**（用户明确要求）：卡片**不设自动消失计时器**，只有点「知道了」/「×」/「查看详情」才走
+      leave 动画。为防止糊屏另加两条约束：**同时最多 `MAX_CARDS=3` 张**，多出来的折叠成「还有 N 条新通知」一行。
+    - **同一业务对象合并成一张卡**：按 `biz_type + biz_id` 合并（一条任务的「派发 + 状态更新 + 评论」只出一张卡，
+      显示「共 N 条」），标题取最新、正文取最新的非空、级别取**最严重**的那条。
+    - **点「知道了」= 关闭 + 标已读**（`POST /notifications/read {ids}`，`ids` 是这张卡代表的**全部**通知 id）；
+      「查看详情」= 跳转 + 标已读；**打开抽屉只清屏、不标已读**（用户可能只是想先看清手头的事）。
+    - **纯文本化不要伤到标识符**：卡片不渲染富文本，但**只能去掉行首的 Markdown 记号与成对的 `**粗体**`/反引号代码**，
+      **绝不能一上来把 `* _ ` # >` 全删** —— 表名/字段名里全是下划线，会把 `ods_order_detail`
+      变成 `odsorderdetail`（本轮真实踩到，用户会以为数据错了）。
+    - **抽屉同步增强**：加「全部 / 未读」筛选 + 「加载更多」分页（`notifyHasMore` 由后端 `total` 推算），
+      点条目即置读并跳转；打开抽屉时收起卡片（用户已经进来看完整列表了）。
+    - 开关 `localStorage['dsj_inapp_card_enabled']`（**默认开**，页面上的可见提醒不该默认静默），入口在通知抽屉页脚。
+    - 纯函数（`buildCards` / `plain` / `bizLabel`）用 `web/check-notifycards.mjs` 在 node 里直跑校验
+      （前端无单测框架，不引新依赖）；端到端用 CDP 驱动真实页面验证（**不要手动 import 模块去催 poll**：
+      Vite HMR 会让 `notifyCards.ts` 出现第二个模块实例，订阅挂在旧实例上，会得到"页面正常但脚本测不到"的假象——
+      验证必须走页面自身的 60s 定时器）。
+
+    - 🚫 **第 15 轮已整体屏蔽（用户要求）**：主流浏览器陆续收紧/禁用网页桌面通知，内网 HTTP 更不满足安全上下文，
+      开关点了也发不出去，留着只会让用户以为"系统坏了"。屏蔽由 `DefaultLayout.vue` 的**一处常量**
+      `DESKTOP_NOTIFY_ENABLED = false` 控制，三处生效：① 顶栏 `desk-notify-btn` 图标不渲染；
+      ② 抽屉里的「新通知弹到桌面」开关与「免打扰时段」不渲染；③ `desktopNotify()` 直接 return，
+      **绝不调用 `new Notification()`**。`utils/browserNotify.ts` 与相关变量**全部保留**，
+      恢复时只需把常量改成 `true`，不要删代码、也不要改模板结构。
+      - 屏蔽期间会把 `localStorage['dsj_browser_notify_enabled']` 归零：否则恢复功能时，
+        以前开过的人会**在毫不知情的情况下**重新开始弹桌面通知。
+      - **站内卡片不受影响**（第 27 条），仍是主要提醒方式；`useNotifyCards` 与 `pollNotifications` 的去重/基线口径
+        与桌面通知无关，屏蔽后行为完全不变。
+      - 任何"页面隐藏时"的能力都不要重新挂到桌面通知上：它现在是死开关，写了也不会生效。
 
 25. **建单「提出人」可选可填（第 12 轮，无迁移）**：用户反馈每次新建任务都要重新敲反馈人姓名。
     接口 **`GET /tasks/reporter-candidates?keyword=&limit=&scope=mine|all`**（实现在 `task/service.py: reporter_history()`，
