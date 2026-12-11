@@ -482,8 +482,17 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("sys.ai", sort=96, group_key="menu.system"),
     _leaf("sys.audit", sort=97, group_key="menu.system"),
     _leaf("sys.pref", sort=98, group_key="menu.system"),
-    # 权限配置（顶层单项，故意不放进"系统管理"分组：便于单独授给权限管理员）
-    MenuDef(key="menu.sys.perm", title="权限配置", icon="Lock", page_key="sys.perm", sort=100),
+    # 权限配置（第 17 轮：**移入「系统管理」分组**，sort=99）。
+    # 理由：它和「用户与角色」「组织架构」一样都属于**系统管理员职责**，放在系统管理下才符合操作习惯
+    # （历史上是顶层单项，注释写着"故意不放进系统管理分组：便于单独授给权限管理员"）。
+    # ⚠️ **移动的是菜单位置，不是授权口径**：
+    #   - 它的可见性仍由**叶子自己的** `menu:sys.perm` 决定（`build_nav` 对叶子要求
+    #     "自己有权限 **且** 指向页面有页面码"），所以「进得了系统管理、但看不到权限配置」**依然成立**；
+    #   - 分组 `menu:system` 只按"自己有权限 **或** 任一子菜单可见"显示（`build_nav`），
+    #     因此把 `menu:sys.perm` 单独授给权限管理员、不授 `menu:system` 也能看到这一项。
+    #   - 老库的 `sys_menu.parent_menu_key` 由 `access_service.sync_catalog()` 按 `DEFAULT_NAV` 修正
+    #     （`is_dirty=1` 即管理员手工改过的行不会被覆盖）。
+    _leaf("sys.perm", sort=99, group_key="menu.system"),
 ]
 
 # ---- 台账叶子菜单（docs/23a §13.2：由 SPECS 生成式展开）----

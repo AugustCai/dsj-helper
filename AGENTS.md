@@ -41,6 +41,14 @@
   - 契约测试 `tests/test_access_catalog.py`：`require_action/require_page` 引用的 key 必须存在、页面路由必须存在于前端、内置角色默认授权不能漏页面、级联/防锁死/别名/双闸门/R4 均有断言。
   - 过渡开关 `ACCESS_STRICT`（`.env`，默认 `strict`）：设为 `off` 时 `require_page/require_action` 只保留登录校验，用于"先上线再逐个角色确认授权"；`python -m app.cli access-sync --report` 可列出各角色待补授权。
   - **授权入口只有一个**：「权限配置」`/system/access`。「用户与角色 → 角色管理」tab **只做角色 CRUD**，不含权限矩阵——历史上两处都能改授权、且走两套后端逻辑（老的直写 `sys_role_permission` **不带级联**），互相覆盖导致"勾了操作却看不到菜单"。
+  - **「权限配置」菜单在「系统管理」分组内（第 17 轮调整）**：`menu.sys.perm` 的 `group_key="menu.system"`、sort=99（排在「系统偏好」之后）。
+    理由：它与「用户与角色」「组织架构」同属**系统管理员职责**，归在一个分组下符合操作习惯。
+    ⚠️ **移动的只是菜单位置，不是授权口径**：可见性仍由**叶子自己的** `menu:sys.perm` 决定
+    （`build_nav` 对叶子要求"自己有权限 **且** 页面有码"），因此
+    ① 只授 `menu:sys.perm`、不授 `menu:system` → **仍能单独看到这一项**（分组按"自己有权限或任一子菜单可见"显示）；
+    ② 有 `menu:system` 但没有 `menu:sys.perm` → **看不到**。
+    历史上它是顶层单项（注释写"故意不放进系统管理分组"），改为分组内子项后**不影响**单独授权能力。
+    老库的 `sys_menu.parent_menu_key` 由 `access_service.sync_catalog()` 按 `DEFAULT_NAV` 修正（`is_dirty=1` 不覆盖）。
   - **编辑类 schema 必须 `extra="forbid"`（v1.12 强制）**：`UserUpdateIn/UserCreateIn/RoleUpdateIn/ProjectUpdateIn/DatasourceUpdateIn/DatasourceCreateIn/CategoryUpdateIn` 全部开启。
     Pydantic 默认 `extra="ignore"` 会把**后端不认识的字段静默丢弃**，接口照样 200、界面提示"保存成功"，但实际没改 ——
     本项目因此连踩三次：`role_ids`(应 role_codes)、`enabled`(应 status)、用户上的 `data_scope`(属于角色)。
