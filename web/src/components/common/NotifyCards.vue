@@ -7,41 +7,42 @@
     这里自绘卡片，行为完全可控（z-index 在抽屉之下、不挡顶栏操作）。
   -->
   <teleport to="body">
-    <transition-group name="nc" tag="div" class="notify-cards" appear>
-      <div
-        v-for="c in cards"
-        :key="c.key"
-        class="nc-card"
-        :class="`lv-${c.level}`"
-        role="alert"
-        aria-live="polite"
-      >
-        <div class="nc-head">
-          <el-icon class="nc-icon"><BellFilled /></el-icon>
-          <span class="nc-biz">{{ bizLabel(c.biz_type) }}</span>
-          <span v-if="c.count > 1" class="nc-count">共 {{ c.count }} 条</span>
-          <span class="nc-time">{{ fromNow(c.created_at) }}</span>
-          <el-tooltip content="关闭（不标记已读以外的动作）" placement="top">
-            <el-button text class="nc-close" :icon="Close" @click="emit('dismiss', c.key)" />
-          </el-tooltip>
-        </div>
+    <!--
+      ⚠️ 这里**不用 `transition-group`**：它要求子节点全部参与列表进出场，
+      而下面还有一个"折叠提示"是条件渲染的非列表项，两者混用会让 Vue 在 patch 时
+      把整棵子树判为不需要更新（实测：容器渲染出来了、`cards` 里也有数据，但一张卡都不出现，
+      且控制台没有任何报错）。改用普通容器 + 单项 `Transition`，行为简单可预期。
+    -->
+    <div class="notify-cards">
+      <Transition v-for="c in cards" :key="c.key" name="nc" appear>
+        <div class="nc-card" :class="`lv-${c.level}`" role="alert" aria-live="polite">
+          <div class="nc-head">
+            <el-icon class="nc-icon"><BellFilled /></el-icon>
+            <span class="nc-biz">{{ bizLabel(c.biz_type) }}</span>
+            <span v-if="c.count > 1" class="nc-count">共 {{ c.count }} 条</span>
+            <span class="nc-time">{{ fromNow(c.created_at) }}</span>
+            <el-tooltip content="关闭这条提醒" placement="top">
+              <el-button text class="nc-close" :icon="Close" @click="emit('dismiss', c.key)" />
+            </el-tooltip>
+          </div>
 
-        <div class="nc-title" :title="c.title" @click="emit('open', c.key)">{{ c.title }}</div>
-        <div v-if="c.content" class="nc-body" @click="emit('open', c.key)">{{ c.content }}</div>
+          <div class="nc-title" :title="c.title" @click="emit('open', c.key)">{{ c.title }}</div>
+          <div v-if="c.content" class="nc-body" @click="emit('open', c.key)">{{ c.content }}</div>
 
-        <div class="nc-foot">
-          <el-button size="small" text type="primary" @click="emit('dismiss', c.key)">知道了</el-button>
-          <el-button v-if="c.link" size="small" type="primary" plain @click="emit('open', c.key)">
-            查看详情
-          </el-button>
+          <div class="nc-foot">
+            <el-button size="small" text type="primary" @click="emit('dismiss', c.key)">知道了</el-button>
+            <el-button v-if="c.link" size="small" type="primary" plain @click="emit('open', c.key)">
+              查看详情
+            </el-button>
+          </div>
         </div>
-      </div>
+      </Transition>
 
       <!-- 超出 MAX_CARDS 的部分折叠成一行，避免糊屏；点开进抽屉看完整列表 -->
-      <div v-if="folded > 0" key="__folded" class="nc-more" @click="emit('more')">
+      <div v-if="folded > 0" class="nc-more" @click="emit('more')">
         还有 {{ folded }} 条新通知 · 点此查看全部
       </div>
-    </transition-group>
+    </div>
   </teleport>
 </template>
 

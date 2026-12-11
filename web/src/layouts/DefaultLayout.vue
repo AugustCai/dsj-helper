@@ -172,8 +172,8 @@
 
     <!-- 右上角站内通知卡片（第 12 轮）：新通知到达即弹出，**必须手动关闭** -->
     <NotifyCards
-      :cards="notifyCards.cards.value"
-      :folded="notifyCards.folded.value"
+      :cards="cardList"
+      :folded="cardFolded"
       @dismiss="onCardDismiss"
       @open="onCardOpen"
       @more="openNotify"
@@ -216,9 +216,9 @@
       <template #footer>
         <div class="notify-foot">
           <!-- 站内卡片开关（第 12 轮）：页面在前台时的提醒，与下面的桌面通知互补 -->
-          <div class="bn-row" :class="{ on: notifyCards.enabled.value }">
+          <div class="bn-row" :class="{ on: cardEnabled }">
             <el-switch
-              :model-value="notifyCards.enabled.value"
+              :model-value="cardEnabled"
               size="small"
               @change="(v: boolean | string | number) => notifyCards.setEnabled(!!v)"
             />
@@ -229,7 +229,7 @@
               </span>
               <span class="bn-help">
                 {{
-                  notifyCards.enabled.value
+                  cardEnabled
                     ? '已开启：本页面有新的未读通知时，右上角弹出提醒卡片（需手动关闭）'
                     : '已关闭：新通知只会增加铃铛角标，不再弹卡片'
                 }}
@@ -512,6 +512,21 @@ function openLink(link: AppLink) {
  * 去重表也是同一条 —— 否则两个通道会各弹一次、或者一个弹了另一个不弹。
  */
 const notifyCards = useNotifyCards({ onOpen: (link) => router.push(link) })
+
+/**
+ * 卡片列表 / 折叠数：**必须用 computed 转发**，不能直接在模板里写 `notifyCards.cards.value`。
+ *
+ * 为什么：`notifyCards` 是 `useNotifyCards()` 返回的**普通对象**（不是 ref/Pinia store），
+ * Vue 模板不会对它内部属性做代理。直接写 `notifyCards.cards.value` 时，模板编译器把
+ * `notifyCards.cards` 当成 ref 自动解包、再取 `.value`，拿到的是一个**一次性的值**，
+ * 后续 `cards.value = [...]` 的赋值不会触发这个绑定重新求值 ——
+ * 表现为「数据已经进 ref 了（`cards.value.length` 有值），但组件 props 永远是空数组，DOM 一张卡都没有」。
+ * 本轮用户实测"新通知没弹卡片"就是这个原因，且 `console` 里完全没有任何报错，极难发现。
+ */
+const cardList = computed(() => notifyCards.cards.value)
+const cardFolded = computed(() => notifyCards.folded.value)
+/** 站内卡片开关的当前值（同上：普通对象里的 ref 必须经 computed 转发才响应式） */
+const cardEnabled = computed(() => notifyCards.enabled.value)
 
 function onCardDismiss(key: string) {
   void notifyCards.dismiss(key).then(() => refreshUnread())

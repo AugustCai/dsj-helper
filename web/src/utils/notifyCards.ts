@@ -175,15 +175,19 @@ const handlers = new Set<NotifySnapshotHandler>()
 /** 本模块是否已建过基线（每次进入系统只建一次，避免刷新页面后又把历史未读全弹一遍） */
 let baselined = false
 /**
- * 基线时刻：'准备好弹卡片'这一刻的**服务器时间**（用响应里的通知 created_at 最大值近似，取不到时用本机时间）。
+ * **进入页面的时刻**（模块求值 = 页面加载那一刻），作为"哪些通知算新到"的分界线。
  *
- * 为什么基线不能只看"当前未读 id 集合"：`unread_only` 只返回最新 20 条，而基线轮询**到达时**
- * 已经在这 20 条里的新通知会被一并写成"已见"，于是**永久当基线吞掉、永远不弹**。
- * （验证时真实踩到：脚本在登录后 20 秒内推了 3 条，全部被第一轮基线吃掉，页面一张卡都没有。）
- * 改成"与基线时刻比较"：基线只吞**早于基线时刻**的通知，晚于它的照常弹 —— 这才是用户
- * 真正能接受的语义（"我进来之后到的通知，才需要提醒我"）。
+ * 这是本功能最核心的一处口径，踩过两次：
+ * ① 按「已见 id 集合」判定 → `unread_only` 只返回最新 20 条，基线轮询到达时已经躺在列表里的
+ *    新通知会被一并写成"已见"，**永久吞掉**；
+ * ② 按「基线那一批里最新的 created_at」判定 → 基线轮询发生在页面加载后 60 秒，
+ *    这 60 秒里到达的通知会被当成"基线时刻之前"，**同样被吞掉**
+ *    （用户实测"新通知没弹卡片"就是这个：他在打开系统后才推的通知，正好落在这 60 秒里）。
+ *
+ * 正确口径：**进入页面的那一刻**为界。之后到达的（`created_at >= 进入时刻`）一律要提醒；
+ * 之前的属于"打开系统前积压的存量"，只记不弹。这样"我打开系统之后才来的通知"永远不会丢。
  */
-let baselineAt = 0
+const enteredAt = Date.now()
 
 /**
  * 拉一次未读，把"本会话新出现的"分发给所有订阅者。
@@ -208,17 +212,19 @@ export async function pollNotifications(opts?: { baseline?: boolean }): Promise<
 
   if (opts?.baseline || !baselined) {
     baselined = true
-    // 基线时刻 = 这一批里最新的 created_at（取不到就退回本机时间）。
-    // 比它早的一律视为"进来之前的存量"，只记录不弹。
-    baselineAt = latestTime(all)
-    for (const n of all) seen.add(Number(n.id))
+    // 基线：把**进入页面之前**就存在的未读记为"已见"，只记录不弹（否则一进系统就是几十张卡片）。
+    // 进入之后到达的**不写已见**，留给下一轮当 fresh 弹出来。
+    for (const n of all) {
+      if (timeOf(n) < enteredAt) seen.add(Number(n.id))
+    }
     writeSeen(seen)
     return { fresh: [], all }
   }
 
-  // 新到达 = 不在已见表 **且** 晚于基线时刻（"晚于"是兜底：即使 id 被别的标签页提前写进已见，
-  // 只要它确实是在我进入之后产生的，也应该提醒我）
-  const fresh = all.filter((n) => !seen.has(Number(n.id)) && timeOf(n) >= baselineAt)
+  // 新到达 = 不在已见表 **且** 是进入页面之后产生的。
+  // 后半个条件既兜住"基线那一批里漏记的"，也兜住"别的标签页把 id 提前写进已见表"的情况 ——
+  // 只要它确实是在我进入之后到的，就应该提醒我。
+  const fresh = all.filter((n) => !seen.has(Number(n.id)) && timeOf(n) >= enteredAt)
 
   // 标记为已提示（无论订阅者最终展示不展示 —— 展示与否由各自开关决定，不该重复提示）
   for (const n of fresh) seen.add(Number(n.id))
@@ -234,18 +240,16 @@ export async function pollNotifications(opts?: { baseline?: boolean }): Promise<
   return { fresh, all }
 }
 
-/** `created_at` → 毫秒时间戳（解析失败按 0 处理，不影响其它条目） */
+/**
+ * `created_at` → 毫秒时间戳。
+ *
+ * ⚠️ **解析失败返回 `Infinity`（不是 0）**：后端给的是 `as_iso()` 的 ISO8601，正常都能解析；
+ * 一旦某条解析不了，把它当成"老存量"（0）会让它被静默吞掉，当成"最新的"（Infinity）则最多多弹一张卡。
+ * 宁可多弹也别漏 —— 这是通知类功能的底线。
+ */
 function timeOf(item: NotifyItem): number {
   const t = Date.parse(String(item.created_at || ''))
-  return Number.isFinite(t) ? t : 0
-}
-
-/** 一批通知里最新的 created_at（毫秒）；全解析不到时退回本机当前时间 */
-function latestTime(items: NotifyItem[]): number {
-  let max = 0
-  for (const it of items) max = Math.max(max, timeOf(it))
-  // 服务端时间与本机可能有分钟级偏差：退回本机时间时把缓存里的存量都算作"基线之前"。
-  return max || Date.now()
+  return Number.isFinite(t) ? t : Number.POSITIVE_INFINITY
 }
 
 /** 订阅新的未读通知（组件卸载时自动退订） */
