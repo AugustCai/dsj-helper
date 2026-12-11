@@ -458,18 +458,30 @@ class TestTemplate:
 # ====================================================================== 7. importer 全链路（biz_type 分派）
 @pytest.fixture()
 def registered():
-    """把 demo adapter 注册进 importer 的 ADAPTERS，用完还原（不污染其它用例）。"""
+    """把 demo adapter 注册进 importer 的 ADAPTERS，用完还原（不污染其它用例）。
+
+    ⚠️ 三个模块级容器都要还原，且必须**整体替换**而不是 `update`：
+    `register_adapter` 会同时改 `ADAPTERS` / `BIZ_ACTION` / `SUPPORTED_BIZ_TYPES`，
+    只还原 `ADAPTERS` 会让后面的用例看到凭空多出来的 `ledger_demo`
+    （`test_importer_adapters.TestRegistry::test_biz_action_map_matches` 曾因此按文件顺序随机失败）。
+    """
     import app.modules.importer.adapters as imp_adapters
 
-    before = dict(imp_adapters.ADAPTERS)
+    before_adapters = dict(imp_adapters.ADAPTERS)
+    before_action = dict(imp_adapters.BIZ_ACTION)
+    before_supported = tuple(imp_adapters.SUPPORTED_BIZ_TYPES)
     adapter = build_ledger_adapter(DEMO_SPEC)
     imp_adapters.register_adapter(adapter)
     try:
         yield adapter
     finally:
         imp_adapters.ADAPTERS.clear()
-        imp_adapters.ADAPTERS.update(before)
-        imp_adapters.BIZ_ACTION.update({k: v.action_code for k, v in before.items()})
+        imp_adapters.ADAPTERS.update(before_adapters)
+        imp_adapters.BIZ_ACTION.clear()
+        imp_adapters.BIZ_ACTION.update(before_action)
+        # SUPPORTED_BIZ_TYPES 是 tuple（不可变），`register_adapter` 用 `global` 重新绑定，
+        # 这里必须同样重新绑定，不能原地切片赋值。
+        imp_adapters.SUPPORTED_BIZ_TYPES = before_supported
 
 
 class TestImporterIntegration:

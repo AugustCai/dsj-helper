@@ -807,18 +807,26 @@ class TestImportExportSkeleton:
         assert ad.biz_type == ad.spec.code  # biz_type == spec.code（与 import_job.biz_type 口径一致）
         assert ad.action_code == f"{ad.spec.code}:import"
 
-        # 真实注册一次（模拟 S1-c 的接入方式），然后还原，避免污染其它用例
+        # 真实注册一次（模拟 S1-c 的接入方式），然后还原，避免污染其它用例。
+        # ⚠️ `register_adapter` 会同时改 ADAPTERS / BIZ_ACTION / SUPPORTED_BIZ_TYPES 三个模块级容器，
+        # 还原时**三个都要还原**，且 BIZ_ACTION 必须先 clear 再 update（直接 update 会留下新 key）。
+        # 漏还原会让 `test_importer_adapters.TestRegistry::test_biz_action_map_matches`
+        # 在按文件顺序执行时看到凭空多出来的 `ledger_demo`（真实发生过）。
         import app.modules.importer.adapters as imp_adapters
 
-        before = dict(imp_adapters.ADAPTERS)
+        before_adapters = dict(imp_adapters.ADAPTERS)
+        before_action = dict(imp_adapters.BIZ_ACTION)
+        before_supported = tuple(imp_adapters.SUPPORTED_BIZ_TYPES)
         try:
             register_adapter(ad)
             assert imp_adapters.get_adapter(ad.biz_type) is ad
             assert imp_adapters.action_code_for(ad.biz_type) == ad.action_code
         finally:
             imp_adapters.ADAPTERS.clear()
-            imp_adapters.ADAPTERS.update(before)
-            imp_adapters.BIZ_ACTION.update({k: v.action_code for k, v in before.items()})
+            imp_adapters.ADAPTERS.update(before_adapters)
+            imp_adapters.BIZ_ACTION.clear()
+            imp_adapters.BIZ_ACTION.update(before_action)
+            imp_adapters.SUPPORTED_BIZ_TYPES = before_supported
 
     def test_build_adapters_covers_all_specs(self):
         """`build_adapters()` 为每张台账生成 `biz_type → adapter`（S1-c 接 ADAPTERS 时直接消费）。"""

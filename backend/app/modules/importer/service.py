@@ -37,7 +37,8 @@ from app.core.storage import (
     validate_upload,
 )
 from app.core.timeutil import as_iso, now_utc
-from app.modules.importer.adapters import SUPPORTED_BIZ_TYPES, action_code_for, get_adapter
+from app.modules.importer import adapters as _adapters
+from app.modules.importer.adapters import action_code_for, get_adapter
 from app.modules.importer.models import (
     ACTIVE_IMPORT_STATUSES,
     BIZ_HOLIDAY,
@@ -615,3 +616,16 @@ __all__ = [
     "BIZ_RESOURCE",
     "BIZ_HOLIDAY",
 ]
+
+
+def __getattr__(name: str):
+    """`SUPPORTED_BIZ_TYPES` 动态代理到 `adapters` 模块（PEP 562）。
+
+    ⚠️ 不要改成 `from ...adapters import SUPPORTED_BIZ_TYPES`：那样在 import 时就固化成
+    `('resource',)` 的快照，而 `register_adapter()` 是用 `global` **重新绑定**
+    `adapters.SUPPORTED_BIZ_TYPES`（tuple 不可变），本模块的名字永远不会跟着变——
+    `service.SUPPORTED_BIZ_TYPES` 会一直停在初始值，新注册的业务类型查不出来。
+    """
+    if name == "SUPPORTED_BIZ_TYPES":
+        return _adapters.SUPPORTED_BIZ_TYPES
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

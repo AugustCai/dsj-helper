@@ -108,15 +108,32 @@ def seeded(db):
 
 @pytest.fixture()
 def clean_adapters():
-    """用例内注册的临时 adapter 用完即摘（不污染其他用例的注册表）。"""
-    snapshot = dict(ad.ADAPTERS)
-    yield ad.ADAPTERS
+    """把注册表**强制重置为只含内置 resource**，用完还原进入时的快照。
+
+    为什么是"强制重置"而不只是"用完还原"：需要干净注册表的用例（如
+    `TestServiceUsesRegistry`）不应依赖"本文件先于其它文件执行"——
+    `test_ledger_*.py` 会 `register_adapter(demo 台账)`，pytest 按文件顺序收集时
+    这里就会看到多出来的 `ledger_demo`（曾真实导致按文件顺序随机失败）。
+    """
+    saved_adapters = dict(ad.ADAPTERS)
+    saved_action = dict(ad.BIZ_ACTION)
+    saved_supported = tuple(ad.SUPPORTED_BIZ_TYPES)
+
+    resource = ad.ADAPTERS.get(BIZ_RESOURCE)
     ad.ADAPTERS.clear()
-    ad.ADAPTERS.update(snapshot)
+    if resource is not None:
+        ad.ADAPTERS[BIZ_RESOURCE] = resource
     ad.BIZ_ACTION.clear()
     ad.BIZ_ACTION.update({k: v.action_code for k, v in ad.ADAPTERS.items()})
-    # SUPPORTED_BIZ_TYPES 由 register_adapter 重新计算；这里直接同步回快照
     ad.SUPPORTED_BIZ_TYPES = tuple(sorted(ad.ADAPTERS))
+    try:
+        yield ad.ADAPTERS
+    finally:
+        ad.ADAPTERS.clear()
+        ad.ADAPTERS.update(saved_adapters)
+        ad.BIZ_ACTION.clear()
+        ad.BIZ_ACTION.update(saved_action)
+        ad.SUPPORTED_BIZ_TYPES = saved_supported
 
 
 # ====================================================================== 1. 注册表自洽
@@ -355,8 +372,13 @@ class TestResourceAdapterEquivalence:
 
 # ====================================================================== 4. service 白名单 / 鉴权由注册表驱动
 class TestServiceUsesRegistry:
-    def test_create_job_accepts_registered_biz_types(self):
-        """白名单 == ADAPTERS 的 key：现在只有 resource。"""
+    def test_create_job_accepts_registered_biz_types(self, clean_adapters):
+        """白名单 == ADAPTERS 的 key（`clean_adapters` 保证只含 resource）。
+
+        ⚠️ 必须显式依赖 `clean_adapters`：只靠"本文件先跑"来保证注册表干净是错的——
+        `test_ledger_*.py` 会注册 demo 台账 adapter，pytest 按文件顺序调用时
+        这里就会看到多出来的 `ledger_demo`（曾按文件顺序随机失败）。
+        """
         from app.modules.importer import service as imp
 
         assert set(imp.SUPPORTED_BIZ_TYPES) == set(ad.ADAPTERS) == {BIZ_RESOURCE}
