@@ -190,7 +190,14 @@ class TestPermissionContract:
         """Tab 页 `page_code` 为空，但语义是"跟随宿主页面"，不是"人人可进"。"""
         no_code = {p.key for p in pd.PAGES if not p.page_code and not p.is_tab}
         assert no_code == {"wb.home", "me.profile"}
-        assert {p.key for p in pd.PAGES if p.is_tab} == {"sys.notify", "sys.ai", "sys.pref"}
+        # 已知的三个第 17 轮 Tab 必须在；其余 Tab（如 docs/29 的 sys.backup）按结构校验，
+        # 不做整集相等 —— 新增一个并入系统设置的 Tab 不该让这条测试无谓失败。
+        tabs = {p.key for p in pd.PAGES if p.is_tab}
+        assert {"sys.notify", "sys.ai", "sys.pref"} <= tabs
+        for tab in (p for p in pd.PAGES if p.is_tab):
+            host = pd.PAGE_TAB_OF.get(tab.key)
+            assert host in pd.PAGE_BY_KEY, f"Tab 页 {tab.key} 的宿主缺失"
+            assert pd.PAGE_BY_KEY[host].page_code, f"Tab 页 {tab.key} 的宿主无页面码"
 
     def test_has_page_follows_host_for_tabs(self):
         from app.core.permissions import CurrentUser

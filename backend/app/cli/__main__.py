@@ -6,6 +6,7 @@
   seed             仅执行种子数据
   check            自检（数据库/Redis/存储/模型表数量）
   access-sync      菜单/页面/操作/权限码 代码→库 同步（--dry-run / --report）
+  backup           立即备份数据库（--wait 同步等待；升级脚本用它，失败返回非 0 中止升级）
   fix-subtask-files 修复历史子任务附件缺少 biz_type/biz_id（--dry-run / --file-ids）
 """
 from __future__ import annotations
@@ -269,6 +270,107 @@ def cmd_report_schedule(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup(args: argparse.Namespace) -> int:
+    """立即备份数据库（docs/29）。
+
+    **升级脚本依赖它**：`--wait` 时同步执行，成功返回 0、失败返回 1，
+    `upgrade.sh` 据此**中止升级**（用户已确认：备份失败不继续）。
+
+    走 CLI 而不是 HTTP 的两个理由：
+    1. 不需要管理员 token（也就不需要伪造一个）；
+    2. 能在**旧镜像的 api 容器**里执行 —— 备份必须发生在 `docker compose up` 之前。
+    """
+    import time
+
+    from app.core.timeutil import now_utc
+    from app.db.session import SessionLocal
+    from app.modules.backup import dumper, service
+
+    repo = SessionLocal()
+    try:
+        try:
+            row = service.enqueue(
+                repo,
+                triggered_by=None,
+                source="upgrade" if str(getattr(args, "note", "") or "").startswith("upgrade") else "cli",
+                note=getattr(args, "note", None),
+                # 命令行备份**不因已有任务而失败**：排队即可（但要提醒）
+                allow_duplicate=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("备份入队失败：%s", exc)
+            return 1
+        backup_id = int(row.id)
+        print(f"备份已入队：id={backup_id} filename={row.filename}")
+        if not getattr(args, "wait", False):
+            print("提示：由 worker 的 backup_jobs 线程执行，可在「系统设置 → 数据备份」查看进度")
+            return 0
+
+        print("等待备份完成…")
+        timeout = int(getattr(args, "timeout", 0) or 0) or getattr(settings, "BACKUP_TIMEOUT_SECONDS", 1800)
+        deadline = time.monotonic() + max(10, timeout)
+        # CLI 自己执行（不依赖 worker 是否在跑）：先抢一次 claim，成功就直接跑，
+        # 抢不到说明 worker 正在跑别的备份 → 轮询等它把自己这条领走。
+        result: dict | None = None
+        while time.monotonic() < deadline:
+            claimed = service.claim_one(repo, worker_id="cli")
+            if claimed is not None and int(claimed.id) == backup_id:
+                result = service.execute(repo, claimed, timeout=timeout)
+                break
+            repo.expire_all()
+            fresh = service.get(repo, backup_id)
+            if fresh is None:
+                print("❌ 备份记录已被删除")
+                return 1
+            if fresh.status == "success":
+                result = {"status": "success", "filename": fresh.filename, "size_bytes": fresh.size_bytes}
+                break
+            if fresh.status == "failed":
+                result = {"status": "failed", "error": fresh.error_msg}
+                break
+            time.sleep(2)
+
+        if result is None:
+            print(f"❌ 等待备份超时（>{timeout}s）")
+            return 1
+        if result.get("status") != "success":
+            print(f"❌ 备份失败：{result.get('error')}")
+            return 1
+        size = result.get("size_bytes") or 0
+        path = dumper.backup_dir() / str(result.get("filename"))
+        print(f"✅ 备份完成：{result.get('filename')}（{size / 1024 / 1024:.2f} MB）")
+        print(f"   位置：{path}")
+        print(f"   时间：{now_utc().isoformat(timespec='seconds')}（UTC）")
+        return 0
+    finally:
+        repo.close()
+
+
+def cmd_backup_schedule(args: argparse.Namespace) -> int:
+    """打印定时备份设置与下次执行时间（运维核对用）。"""
+    from app.db.session import SessionLocal
+    from app.modules.backup import config_service
+
+    db = SessionLocal()
+    try:
+        cfg = config_service.load_schedule(db)
+        nxt = config_service.next_run_at(cfg)
+        window = config_service.due_window(cfg, last_run=config_service.last_run_local(db))
+    finally:
+        db.close()
+    print(f"定时备份：{'已开启' if cfg.enabled else '已关闭'}（{cfg.cron_label}）")
+    print(f"保留份数：{cfg.keep}")
+    print(f"补跑窗口：错过执行后 {cfg.catchup_hours} 小时内仍补跑")
+    print(f"下次执行：{nxt.strftime('%Y-%m-%d %H:%M') if nxt else '（未开启）'}")
+    if cfg.enabled:
+        due = window["due_at"]
+        due_text = due.strftime("%Y-%m-%d %H:%M") if due else "-"
+        print(f"本轮到点：{'是' if window['ready'] else '否'}（本轮计划时刻 {due_text}）")
+    else:
+        print("提示：在「系统设置 → 数据备份」中开启后才会自动执行")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     setup_logging()
     parser = argparse.ArgumentParser(prog="python -m app.cli")
@@ -302,6 +404,15 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("report-schedule", help="打印周报生成设置与下次触发时刻")
     p.set_defaults(func=cmd_report_schedule)
+
+    p = sub.add_parser("backup", help="立即备份数据库（升级脚本用它，--wait 失败即返回非 0）")
+    p.add_argument("--wait", action="store_true", help="同步等待完成（升级脚本必须加）")
+    p.add_argument("--note", default=None, help="备注，如 'upgrade to 1.0.16'")
+    p.add_argument("--timeout", type=int, default=0, help="等待/执行超时秒数，默认取 BACKUP_TIMEOUT_SECONDS")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("backup-schedule", help="打印定时备份设置与下次执行时间")
+    p.set_defaults(func=cmd_backup_schedule)
 
     p = sub.add_parser(
         "fix-subtask-files",

@@ -231,6 +231,10 @@ PAGES: list[PageDef] = [
     TabHiddenPageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统设置", "Message", tab_of="sys.settings"),
     TabHiddenPageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统设置", "MagicStick", tab_of="sys.settings"),
     TabHiddenPageDef("sys.pref", "系统偏好", "system", "/system/preferences", "sys-prefs", "系统设置", "Setting", tab_of="sys.settings"),
+    # 数据备份（docs/29）：第 17 轮「系统设置用多个 Tag 装」的延续，**同样不给独立页面码**。
+    # 进这个 Tab 靠宿主 `menu:sys.settings`；能不能备份/下载/删除/改定时，各由 `backup:*` 操作码决定
+    # （默认只给 admin，见 `SYS_ONLY_CODES`）。
+    TabHiddenPageDef("sys.backup", "数据备份", "system", "/system/settings?tab=backup", "sys-backup", "系统设置", "FolderOpened", tab_of="sys.settings"),
 ]
 
 # ---- 台账（docs/23a §13.2：**由 SPECS 生成式展开，禁止逐台账手写**）----
@@ -473,6 +477,15 @@ ACTIONS: list[ActionDef] = [
     # `menu:sys.log` 控"能不能进这个页面"，`sys.log.read` 控"接口放不放行"，两者都要授。
     _a("sys.log.read", "查看系统日志", "log:view", "sys.log", "按 trace_id 查运行异常与堆栈"),
     _a("sys.pref.write", "系统偏好", "system:config", "sys.pref"),
+    # ------------------------------------------------------------------ 数据备份（docs/29）
+    # 五档分权：能看 ≠ 能备 ≠ 能下 ≠ 能删 ≠ 能改定时。
+    # 「下载」单独一档是因为导出的是**整库快照**（含用户密码哈希、全部业务数据），
+    # 拿到手就等于拿到泄露面，不该跟"看一眼备份列表"绑在一起。
+    _a("sys.backup.read", "查看备份列表", "backup:view", "sys.backup"),
+    _a("sys.backup.create", "立即备份", "backup:create", "sys.backup"),
+    _a("sys.backup.download", "下载备份", "backup:download", "sys.backup", "整库快照，含敏感数据"),
+    _a("sys.backup.delete", "删除备份", "backup:delete", "sys.backup"),
+    _a("sys.backup.config", "定时备份设置", "backup:config", "sys.backup"),
     # ------------------------------------------------------------------ 权限配置
     _a("sys.perm.grant", "角色授权编辑", "role:manage", "sys.perm", "保存后立即生效"),
     _a("sys.perm.menu_edit", "维护菜单树", "access:menu_manage", "sys.perm", "受「最后一个不可剥夺」保护"),
@@ -1001,6 +1014,8 @@ _SYS_PAGE_KEYS = {
     "sys.perm",
     "sys.report_template",
     "sys.settings",
+    # 数据备份（docs/29）：Tab 页，跟随 sys.settings 的宿主关系，但操作码默认只给 admin
+    "sys.backup",
 }
 
 # 「系统管理 / 权限配置」相关权限码：**默认只给 admin**（Q7 确认）。
@@ -1030,6 +1045,14 @@ SYS_ONLY_CODES: set[str] = {
     # 周报模板 / 生成设置（docs/27 §6.8）：默认只给管理员，页面也在 sys.* 下
     "report_template:read",
     "report_template:write",
+    # 数据备份（docs/29）：**默认只给 admin**。
+    # 备份产物是整库快照（含 sys_user.password_hash），能下载就等于能拿到全站凭据；
+    # 能删除就等于能毁掉事故恢复的唯一依据。确需可单独授权给运维负责人。
+    "backup:view",
+    "backup:create",
+    "backup:download",
+    "backup:delete",
+    "backup:config",
 }
 
 # 页面码默认授权（leader / operator 共同的部分）

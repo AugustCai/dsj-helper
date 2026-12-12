@@ -47,6 +47,8 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data/files:/app/data/files
+      # 数据库备份产物（docs/29）：落宿主目录，容器重建/升级都不丢；管理员可从这里取走做异地保存
+      - ./data/backups:/app/data/backups
       - ./logs:/app/logs
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://127.0.0.1:8000/api/v1/healthz"]
@@ -73,6 +75,8 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data/files:/app/data/files
+      # 备份实际由 worker 的 backup_jobs 线程执行，**worker 也必须挂同一个目录**
+      - ./data/backups:/app/data/backups
       - ./logs:/app/logs
       - ./app/worker/logs:/app/worker/logs
     depends_on:

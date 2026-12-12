@@ -18,6 +18,7 @@ import sys
 
 from app.core.logging import get_logger, setup_logging
 from app.worker import (
+    backup_jobs,
     evaluator,
     importer,
     project_jobs,
@@ -70,6 +71,8 @@ def main() -> int:
             ("project_jobs", project_jobs.run_forever),
             # 周报：scheduler 负责"到点入队"，这里负责"逐份生成"（docs/27 §5.2）
             ("report_jobs", report_jobs.run_forever),
+            # 数据库备份：scheduler 负责"到点入队"，这里负责"执行 mysqldump"（docs/29 §5.4）
+            ("backup_jobs", backup_jobs.run_forever),
         ],
     )
 

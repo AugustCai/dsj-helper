@@ -52,6 +52,10 @@ def tick(db: Session, *, now: datetime | None = None, use_lock: bool = True) -> 
         weekly = _enqueue_weekly_reports(db, now)
         if weekly is not None:
             result["weekly_report"] = weekly
+        # 定时数据库备份（docs/29 §4.3）：与上面两块同构（时间判断 + system_config 标记防重复）
+        backup = _enqueue_scheduled_backup(db, now)
+        if backup is not None:
+            result["scheduled_backup"] = backup
         heartbeat(db, "scheduler", status="ok", detail={**result, "at": as_iso(now)})
         db.commit()
     except Exception as exc:  # noqa: BLE001 - 调度异常不能退出循环
@@ -111,6 +115,38 @@ def _enqueue_weekly_reports(db: Session, now: datetime) -> dict[str, Any] | None
         return enqueue_weekly(db, now=now)
     except Exception as exc:  # noqa: BLE001 - 周报派发失败不能挂掉调度
         logger.exception("周报自动派发失败：%s", exc)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def _enqueue_scheduled_backup(db: Session, now: datetime) -> dict[str, Any] | None:
+    """到点把「定时数据库备份」放进队列（docs/29 §4.3）。
+
+    - 判定全在 `backup.config_service.due_window()`（**唯一时间口径**）；
+    - 入队后立刻写 `last_run` 标记，防止 30s tick 在同一周期内重复入队；
+    - 与手动备份**共用队列**：`allow_duplicate=True` 表示排队等待而非报错
+      （手动正在跑时定时任务不该失败，worker 会串行处理）；
+    - 异常只吞掉并记录：备份派发失败不能阻断巡检计划推进。
+    """
+    try:
+        from app.modules.backup import config_service, service
+
+        cfg = config_service.load_schedule(db)
+        if not cfg.enabled:
+            return None
+        window = config_service.due_window(cfg, now, last_run=config_service.last_run_local(db))
+        if not window.get("ready"):
+            return None
+        row = service.enqueue(db, triggered_by=None, source="scheduled", note=cfg.cron_label, allow_duplicate=True)
+        config_service.mark_last_run(db, now)
+        db.commit()
+        logger.info("定时备份已入队：id=%s（%s）", row.id, cfg.cron_label)
+        return {"backup_id": row.id, "cron_label": cfg.cron_label}
+    except Exception as exc:  # noqa: BLE001 - 备份派发失败不能挂掉调度
+        logger.exception("定时备份派发失败：%s", exc)
         try:
             db.rollback()
         except Exception:  # noqa: BLE001

@@ -43,7 +43,7 @@
 
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { MagicStick, Message, Setting } from '@element-plus/icons-vue'
+import { FolderOpened, MagicStick, Message, Setting } from '@element-plus/icons-vue'
 import { computed, defineAsyncComponent, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -69,7 +69,7 @@ import { useAuthStore } from '@/stores/auth'
  */
 interface SettingsTab {
   /** 与路由 query `?tab=` 一致；旧路由 /system/notify → tab=notify 等靠它落位 */
-  name: 'notify' | 'ai' | 'pref'
+  name: 'notify' | 'ai' | 'pref' | 'backup'
   label: string
   icon: Component
   /** 任一权限码满足即可见（空数组 = 人人可见；本页目前没有这种 Tag） */
@@ -106,6 +106,14 @@ const TABS: SettingsTab[] = [
     codes: ['system:config'],
     comp: defineAsyncComponent(() => import('@/views/system/PreferenceView.vue')),
   },
+  {
+    // 数据备份（docs/29）：整库快照，**默认只给 admin**（五个 backup:* 码都在 SYS_ONLY_CODES）
+    name: 'backup',
+    label: '数据备份',
+    icon: FolderOpened,
+    codes: ['backup:view'],
+    comp: defineAsyncComponent(() => import('@/views/system/BackupView.vue')),
+  },
 ]
 
 /**
@@ -129,7 +137,7 @@ const activeComp = computed(() => visibleTabs.value.find((t) => t.name === curre
 /** URL 里的 `?tab=` 是唯一事实来源（可分享、可刷新、可从旧路径重定向进来） */
 function tabFromRoute(): SettingsTab['name'] | null {
   const raw = String(route.query.tab ?? '')
-  return (['notify', 'ai', 'pref'] as const).find((t) => t === raw) ?? null
+  return (['notify', 'ai', 'pref', 'backup'] as const).find((t) => t === raw) ?? null
 }
 
 /**
