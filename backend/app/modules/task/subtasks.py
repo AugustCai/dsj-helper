@@ -22,6 +22,7 @@ from app.core.logging import get_logger
 from app.core.permissions import CurrentUser, team_user_ids
 from app.core.timeutil import as_iso, now_utc
 from app.modules.task import service as task_service
+from app.modules.ai.prompt_registry import get_prompt
 from app.modules.task.models import (
     ACT_MEMBER,
     MEMBER_ROLE_COLLABORATOR,
@@ -1024,17 +1025,7 @@ def delete_subtask(db: Session, user: CurrentUser, task_id: int, subtask_id: int
 
 
 # ====================================================================== AI 拆解
-SYSTEM_PROMPT_SPLIT = """你是运维工单的实施步骤拆解助手。用户会给你一个运维任务的标题和「问题描述」。
-请把它拆成 3~8 个**可执行、可指派**的实施步骤，每个步骤是运维人员真正能做的动作（例如"确认源表最新分区"、"联系 DBA 开放权限"、"重跑下游调度"）。
-
-严格输出 JSON（不要任何解释、不要代码块）：
-{"steps": [{"title": "短标题，不超过 30 字", "detail": "怎么做/验收标准，一句话"}]}
-
-要求：
-1. 步骤之间**有先后顺序**，先定位再处理再验证；
-2. 不要臆造问题里没有的信息，不要编造具体人名、IP、表名；
-3. title 用动词开头（确认/排查/联系/重启/重跑/验证…）；
-4. 最多 8 个步骤，最少 3 个。"""
+# 提示词已迁到 prompt_registry.PROMPT_SUBTASK_SPLIT（docs/26）
 
 
 def _rule_split(main: Task, problem: str) -> list[dict[str, str]]:
@@ -1148,7 +1139,8 @@ async def ai_split_steps(db: Session, main: Task, *, user_id: int | None = None)
 
     fallback_steps = _rule_split(main, problem)
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_SPLIT},
+        # docs/26：提示词走注册表（管理员可在「AI 配置 → 提示词」改）
+        {"role": "system", "content": get_prompt(db, BIZ_SUBTASK_SPLIT)},
         {"role": "user", "content": f"任务标题：{main.title}\n问题描述：{problem[:4000] or '（未填写）'}"},
     ]
     import json

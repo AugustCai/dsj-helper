@@ -1,20 +1,24 @@
 <template>
-  <PageContainer title="AI 配置" sub="用于「转任务」自动生成任务初稿、任务正文润色、图片识别建任务">
+  <PageContainer title="AI 配置" sub="模型服务、连通测试与各功能的提示词">
     <template #actions>
-      <el-button :icon="Refresh" :loading="loading" @click="load">重载</el-button>
-      <el-button type="primary" :loading="saving" :disabled="!canEdit" @click="save">保存配置</el-button>
+      <el-button v-if="tab === 'service'" :icon="Refresh" :loading="loading" @click="load">重载</el-button>
+      <el-button v-if="tab === 'service'" type="primary" :loading="saving" :disabled="!canEdit" @click="save">保存配置</el-button>
     </template>
 
-    <div class="layout">
-      <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">模型服务</h3>
-          <div class="flex gap-8">
-            <el-tag v-if="cfg.enabled" size="small" type="success" effect="plain">已启用</el-tag>
-            <el-switch v-model="cfg.enabled" :disabled="!canEdit" />
-          </div>
-        </div>
-        <el-form label-width="120px" class="form">
+    <!-- docs/26：提示词成为「AI 配置」的第二个 tab，管理员可直接编辑 -->
+    <div class="card tab-card">
+      <el-tabs v-model="tab">
+        <el-tab-pane label="模型服务" name="service">
+          <div class="layout">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">模型服务</h3>
+                <div class="flex gap-8">
+                  <el-tag v-if="cfg.enabled" size="small" type="success" effect="plain">已启用</el-tag>
+                  <el-switch v-model="cfg.enabled" :disabled="!canEdit" />
+                </div>
+              </div>
+              <el-form label-width="120px" class="form">
           <el-form-item label="Provider">
             <el-radio-group v-model="cfg.provider" :disabled="!canEdit">
               <el-radio-button v-for="opt in providerOptions" :key="opt.value" :value="opt.value">
@@ -122,9 +126,16 @@
         </div>
       </div>
 
-    </div>
+          </div>
+        </el-tab-pane>
 
+        <el-tab-pane label="提示词" name="prompts">
+          <AiPromptPanel v-if="tab === 'prompts'" />
+        </el-tab-pane>
+      </el-tabs>
+    </div>
   </PageContainer>
+
 </template>
 
 <script setup lang="ts">
@@ -133,11 +144,15 @@ import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 
 import { post, put, safeGet } from '@/api/http'
+import AiPromptPanel from '@/components/system/AiPromptPanel.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const canEdit = computed(() => auth.has('system:config') || auth.isAdmin)
+
+/** tab：模型服务 / 提示词（docs/26：提示词并入 AI 配置，管理员可改） */
+const tab = ref<'service' | 'prompts'>('service')
 
 /** 最大输出长度硬上限：256M tokens（后端 AiConfigIn.max_tokens le=268435456） */
 const MAX_TOKENS_LIMIT = 256 * 1024 * 1024

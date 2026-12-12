@@ -21,6 +21,7 @@ from app.core.errors import AppError, conflict, forbidden, not_found, validation
 from app.core.logging import get_logger
 from app.core.timeutil import as_iso, now_utc
 from app.core.permissions import CurrentUser
+from app.modules.ai.prompt_registry import get_prompt
 from app.modules.task.models import (
     ACT_PROCESS,
     PROBLEM_REVIEW_STATUS_COMPLETED,
@@ -48,30 +49,7 @@ MAX_PROBLEM_LEN = 20000  # 并入后的问题描述上限（与 service.MAX_PROB
 
 
 # ====================================================================== 提示词
-SYSTEM_PROMPT_REVIEW = """你是资深运维工单接收人。用户会给你一个运维任务的标题、问题描述、附件清单，以及到目前为止的问答记录。
-你的任务是判断：**一个完全不了解背景的运维同事，能否只凭现在的问题描述直接开始处理？**
-
-请按下面 6 个检查项找缺口，只问仍然缺失的：
-1. 现象与报错原文（具体表现是什么，有无报错信息）
-2. 影响范围与业务影响（哪些系统/报表/用户受影响，严重程度）
-3. 首次发现时间与频次（什么时候开始，是否周期性出现）
-4. 已做过的排查与重试（有没有试过重跑/重启，结果如何）
-5. 期望结果与验收标准（要恢复成什么样算解决）
-6. 涉及对象（库/表/系统/环境，具体名称）
-
-严格输出 JSON（不要任何解释、不要代码块）：
-{"status": "asking" | "done",
- "questions": [{"id": "q1", "text": "问题内容，一句话", "why": "为什么问这个（简短）",
-                "options": ["可选答案1", "可选答案2"], "allow_text": true}],
- "summary": "问题描述已清楚时的澄清摘要（status=done 时必填，否则留空字符串）"}
-
-要求：
-1. 已经写清楚的检查项**绝对不要重复追问**；
-2. 每轮最多 3 个问题，尽量合并同类问题；
-3. 每个问题都要给 2~5 个**贴近运维场景**的可选项（options），并允许用户自由作答；
-4. 不要臆造问题描述里没有的信息，不要编造人名、IP、表名；
-5. 当 6 个检查项的关键信息都已具备，输出 status=done 并给出 summary；
-6. 用户回答"不确定"或明确表示无法提供时，**不要再追问同一个问题**，接受现状。"""
+# 提示词已迁到 prompt_registry.PROMPT_PROBLEM_REVIEW（docs/26）
 
 
 # ====================================================================== 归一化
@@ -379,7 +357,8 @@ async def _ask_ai(
 
     filenames = [f.get("name") or "" for f in _attachment_names(db, row) if f.get("name")]
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_REVIEW},
+        # docs/26：提示词走注册表（管理员可在「AI 配置 → 提示词」改）
+        {"role": "system", "content": get_prompt(db, BIZ_PROBLEM_REVIEW)},
         {"role": "user", "content": _build_user_prompt(row, session, problem, filenames)},
     ]
     turn = session.turn
