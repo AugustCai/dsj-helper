@@ -13,9 +13,14 @@ ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 
 WORKDIR /app
 
-# curl 用于容器健康检查；tzdata 保证 TZ 生效
+# curl 用于容器健康检查；tzdata 保证 TZ 生效；
+# default-mysql-client 提供 mysqldump —— 数据备份功能（docs/29）在 worker/api 里直接调用它，
+# 缺这个包时备份会以「找不到 mysqldump」失败（错误信息已在 dumper 里写明排查方向）。
+# 注意 default-mysql-client 在 Debian 上是 MariaDB 客户端，其 mysqldump 对 MySQL 8.4 服务端
+# 兼容（--single-transaction / --set-gtid-purged 均支持）；若将来遇到兼容问题，
+# 改为 `mysql-community-client` 或直接把 mysql 官方镜像的 mysqldump 拷进来。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl tzdata \
+    && apt-get install -y --no-install-recommends curl tzdata default-mysql-client \
     && rm -rf /var/lib/apt/lists/*
 
 # 依赖：若构建上下文含 wheels/（离线包），则完全离线安装

@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     # ---- 附件存储：local(默认，数据卷持久化) / minio(可选，已有 MinIO 时) ----
     STORAGE_BACKEND: str = "local"
     STORAGE_LOCAL_DIR: str = "./data/files"
+    # ---- 数据库备份产物目录（docs/29）----
+    # 生产由 compose 挂载到宿主 ./data/backups，容器重建不丢；下载/删除接口只认这个目录下的平坦文件名
+    BACKUP_DIR: str = "./data/backups"
+    # 单次备份超时（秒）：4.7MB 的库秒级完成，给大库留足余量
+    BACKUP_TIMEOUT_SECONDS: int = 1800
     MINIO_ENDPOINT: str = "127.0.0.1:9000"
     MINIO_ACCESS_KEY: str = "minioadmin"
     MINIO_SECRET_KEY: str = "minioadmin"

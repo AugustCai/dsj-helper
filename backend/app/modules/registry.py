@@ -41,4 +41,7 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     ("app.modules.ledger.router", "router", "/api/v1", "ledger"),
     # ---- 告警事件（批次层，docs/06 §4.0）----
     ("app.modules.alert.event_router", "router", "/api/v1", "alert-event"),
+    # ---- 数据安全备份（docs/29）----
+    # `router.py` 内部已保证 `/system/backups/meta|schedule` 先于 `/system/backups/{backup_id}`
+    ("app.modules.backup.router", "router", "/api/v1", "backup"),
 ]

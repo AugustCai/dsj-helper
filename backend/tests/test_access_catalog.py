@@ -58,12 +58,19 @@ class TestCatalogContract:
         assert not offenders, f"这些 router 仍在用 require_perm（应改 require_page/require_action）：{offenders}"
 
     def test_page_route_paths_exist_in_frontend_router(self):
-        """每个 PageDef.route_path 必须在前端路由表里真实存在（防"菜单指向不存在的页面"）。"""
+        """每个 PageDef.route_path 必须在前端路由表里真实存在（防"菜单指向不存在的页面"）。
+
+        ⚠️ **Tab 页例外**（`TabHiddenPageDef`）：它们并入宿主页面，前端**不会**为它们单独注册路由
+        （`/system/notify` 等只是重定向）。它们的 `route_path` 可能带 `?tab=` 这种前端不认的形式，
+        所以这里跳过 —— 真正的可见性由宿主页面码保证，见 `test_menu_reorg.py`。
+        """
         if not ROUTER_FILE.exists():  # 只交付后端时跳过
             pytest.skip("前端路由文件不存在")
         text = ROUTER_FILE.read_text(encoding="utf-8")
         missing = []
         for page in pd.PAGES:
+            if getattr(page, "is_tab", False):
+                continue
             route = page.route_path.lstrip("/")
             probe = route.split("/:")[0]  # 详情页 /task/:id → task
             # 前端有两种写法：`path: 'task/list'`（layout 子路由）与 `path: '/project'`
@@ -868,7 +875,19 @@ class TestNoCodePages:
             f"无码页面集变了：{sorted(no_code)}；新增/删除人人可进的页面必须同步 "
             "web/src/stores/auth.ts 的 NO_CODE_PAGES，否则前端守卫会判 403"
         )
-        assert {p.key for p in pd.PAGES if p.is_tab} == {"sys.notify", "sys.ai", "sys.pref"}
+        # 至少要有三个已知 Tab 页（防止 Tab 机制被整体删掉而这条测试静默通过）
+        tabs = {p.key for p in pd.PAGES if p.is_tab}
+        assert {"sys.notify", "sys.ai", "sys.pref"} <= tabs, f"已知 Tab 页缺失：{tabs}"
+        # Tab 页的真正约束：每个 Tab 都必须挂在一个**有页面码的宿主页面**上，
+        # 否则宿主无码 → 等于人人可进（第 17 轮事故的成因）。
+        # 这里不做"逐个列举"（新增 Tab 会让枚举断言白白失败），而是校验结构正确。
+        for tab in (p for p in pd.PAGES if p.is_tab):
+            host = pd.PAGE_TAB_OF.get(tab.key)
+            assert host, f"Tab 页 {tab.key} 没有 tab_of，会变成人人可进"
+            assert host in pd.PAGE_BY_KEY, f"Tab 页 {tab.key} 的宿主 {host} 不存在"
+            assert pd.PAGE_BY_KEY[host].page_code, (
+                f"Tab 页 {tab.key} 的宿主 {host} 无页面码 → 等于对所有人放开"
+            )
 
     def test_coded_pages_still_have_page_code(self):
         """其余页面照常生成页面码（不能因为修 bug 把权限闸门整体放开）。"""

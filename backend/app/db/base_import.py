@@ -18,6 +18,7 @@ _MODELS = [
     "app.modules.task.models",
     "app.modules.ai.models",
     "app.modules.report.models",
+    "app.modules.backup.models",     # sys_backup_job（数据库备份队列，docs/29）
     "app.modules.dashboard.models",
     "app.modules.applink.models",
     "app.modules.audit.models",

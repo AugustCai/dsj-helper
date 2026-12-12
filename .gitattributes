@@ -1,0 +1,34 @@
+# 统一换行符：避免 Windows 检出后 CRLF 被提交，导致 Linux 上脚本执行报
+#   syntax error near unexpected token `$'\r''
+# 背景：本仓库曾在 Windows 上把 deploy/*.sh 以 CRLF 提交（core.autocrlf=true 但索引里仍是 CRLF），
+# 这种文件在 Linux/Docker 里会直接语法崩溃。见 docs/29 部署章节。
+
+# 文本文件一律按 LF 存储；检出到 Windows 时再转 CRLF（不影响提交内容）
+* text=auto
+
+# Shell 脚本与 Docker 相关文件：**强制 LF**，禁止 CRLF（Linux 容器内执行/解析）
+*.sh          text eol=lf
+*.bash        text eol=lf
+Dockerfile*   text eol=lf
+*.dockerfile  text eol=lf
+*.conf        text eol=lf
+*.yml         text eol=lf
+*.yaml        text eol=lf
+
+# Python / 前端源码：LF 存储
+*.py          text eol=lf
+*.ts          text eol=lf
+*.vue         text eol=lf
+*.json        text eol=lf
+*.md          text eol=lf
+*.sql         text eol=lf
+
+# 二进制：不做任何转换
+*.png         binary
+*.jpg         binary
+*.gif         binary
+*.ico         binary
+*.wasm        binary
+*.whl         binary
+*.tar         binary
+*.gz          binary
