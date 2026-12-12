@@ -1,5 +1,5 @@
 <template>
-  <PageContainer title="AI 配置" sub="模型服务、连通测试与各功能的提示词">
+  <PageContainer title="AI 配置" sub="模型服务、连通测试与各功能的提示词" :embedded="embedded">
     <template #actions>
       <el-button v-if="tab === 'service'" :icon="Refresh" :loading="loading" @click="load">重载</el-button>
       <el-button v-if="tab === 'service'" type="primary" :loading="saving" :disabled="!canEdit" @click="save">保存配置</el-button>
@@ -146,7 +146,11 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { post, put, safeGet } from '@/api/http'
 import AiPromptPanel from '@/components/system/AiPromptPanel.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
+import StateTag from '@/components/common/StateTag.vue'
 import { useAuthStore } from '@/stores/auth'
+
+// 第 17 轮：并入「系统设置」后由父页面渲染页头，子页面只渲染内容（见 PageContainer 的 embedded）
+withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
 
 const auth = useAuthStore()
 const canEdit = computed(() => auth.has('system:config') || auth.isAdmin)

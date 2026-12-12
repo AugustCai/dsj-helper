@@ -37,6 +37,9 @@ export const FALLBACK_NAV: NavNode[] = [
       { menu_key: 'menu.res.list', title: '资源台账', icon: 'Coin', is_group: false, page_key: 'res.list', path: '/resource/list', perm_code: 'menu:menu.res.list' },
       { menu_key: 'menu.res.plan', title: '巡检计划', icon: 'Timer', is_group: false, page_key: 'res.plan', path: '/resource/plans', perm_code: 'menu:menu.res.plan' },
       { menu_key: 'menu.res.job', title: '采集记录', icon: 'List', is_group: false, page_key: 'res.job', path: '/resource/jobs', perm_code: 'menu:menu.res.job' },
+      // 第 17 轮菜单重组：数据源 / 分类与标签 从「系统管理」移到这里（页面码与路径都不变）
+      { menu_key: 'menu.sys.datasource', title: '数据源', icon: 'Coin', is_group: false, page_key: 'sys.datasource', path: '/system/datasources', perm_code: 'menu:menu.sys.datasource' },
+      { menu_key: 'menu.sys.category', title: '分类与标签', icon: 'CollectionTag', is_group: false, page_key: 'sys.category', path: '/system/categories', perm_code: 'menu:menu.sys.category' },
     ],
   },
   {
@@ -73,6 +76,22 @@ export const FALLBACK_NAV: NavNode[] = [
       { menu_key: 'menu.ops.leave', title: '请假与审核', icon: 'Document', is_group: false, page_key: 'ops.leave', path: '/ops/leaves', perm_code: 'menu:menu.ops.leave' },
       { menu_key: 'menu.ops.duty', title: '值班排班', icon: 'AlarmClock', is_group: false, page_key: 'ops.duty', path: '/ops/duty', perm_code: 'menu:menu.ops.duty' },
       { menu_key: 'menu.ops.directory', title: '通讯录', icon: 'Notebook', is_group: false, page_key: 'ops.directory', path: '/ops/directory', perm_code: 'menu:menu.ops.directory' },
+    ],
+  },
+  // 系统管理（第 17 轮菜单重组后的形状）：子项从 8 项降到 5 项。
+  // 通知配置 / AI 配置 / 系统偏好 合并为「系统设置」一项（页内多个 Tag）；权限配置移入本分组。
+  {
+    menu_key: 'menu.system',
+    title: '系统管理',
+    icon: 'Setting',
+    is_group: true,
+    perm_code: 'menu:menu.system',
+    children: [
+      { menu_key: 'menu.sys.user', title: '用户与角色', icon: 'User', is_group: false, page_key: 'sys.user', path: '/system/users', perm_code: 'menu:menu.sys.user' },
+      { menu_key: 'menu.sys.org', title: '组织架构', icon: 'OfficeBuilding', is_group: false, page_key: 'sys.org', path: '/system/orgs', perm_code: 'menu:menu.sys.org' },
+      { menu_key: 'menu.sys.settings', title: '系统设置', icon: 'Tools', is_group: false, page_key: 'sys.settings', path: '/system/settings', perm_code: 'menu:menu.sys.settings' },
+      { menu_key: 'menu.sys.audit', title: '审计日志', icon: 'Tickets', is_group: false, page_key: 'sys.audit', path: '/system/audit', perm_code: 'menu:menu.sys.audit' },
+      { menu_key: 'menu.sys.perm', title: '权限配置', icon: 'Lock', is_group: false, page_key: 'sys.perm', path: '/system/access', perm_code: 'menu:menu.sys.perm' },
     ],
   },
 ]

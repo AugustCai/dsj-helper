@@ -73,15 +73,23 @@ const routes: RouteRecordRaw[] = [
       { path: 'system/orgs', name: 'sys-orgs', component: () => import('@/views/system/OrgView.vue'), meta: { title: '组织架构', page_key: 'sys.org' } },
       { path: 'system/datasources', name: 'sys-datasources', component: () => import('@/views/system/DatasourceView.vue'), meta: { title: '数据源', page_key: 'sys.datasource' } },
       { path: 'system/categories', name: 'sys-categories', component: () => import('@/views/system/CategoryView.vue'), meta: { title: '分类与标签', page_key: 'sys.category' } },
-      { path: 'system/notify', name: 'sys-notify', component: () => import('@/views/system/NotifyView.vue'), meta: { title: '通知配置', page_key: 'sys.notify' } },
-      { path: 'system/ai', name: 'sys-ai', component: () => import('@/views/system/AiView.vue'), meta: { title: 'AI 配置', page_key: 'sys.ai' } },
+      // ---- 系统设置（第 17 轮菜单重组）----
+      // 「通知配置 / AI 配置 / 系统偏好」三个页面**合并成一个菜单 + 页内多个 Tag**，
+      // 页面码只有 `menu:sys.settings`；三个子页面在后端是 TabHiddenPageDef（无页面码、跟随本页面）。
+      // `?tab=notify|ai|pref` 决定打开哪个 Tag（可分享、可刷新）。
+      { path: 'system/settings', name: 'sys-settings', component: () => import('@/views/system/SystemSettingsView.vue'), meta: { title: '系统设置', page_key: 'sys.settings' } },
+      // 旧路径兼容：收藏/分享/其它页面里写死的 `/system/notify` 等不能 404，按 tab 落到对应 Tag。
+      // ⚠️ 重定向目标**不带** page_key（`redirect` 函数返回的 location 经过新路由的 meta），
+      //    权限仍由 `/system/settings` 上的 `menu:sys.settings` 把关。
+      { path: 'system/notify', redirect: (to: any) => ({ path: '/system/settings', query: { ...to.query, tab: 'notify' } }) },
+      { path: 'system/ai', redirect: (to: any) => ({ path: '/system/settings', query: { ...to.query, tab: 'ai' } }) },
+      { path: 'system/preferences', redirect: (to: any) => ({ path: '/system/settings', query: { ...to.query, tab: 'pref' } }) },
       // 系统日志（docs/25 合并页）：运行日志 / 审计日志 / AI 调用日志 三个 tab。
       // ⚠️ `system/audit` 路由**已删除**（原「审计日志」独立页并入本页 tab）。
       //    老书签 /system/audit 会落到 404——这里保留一条**重定向**，
       //    指向合并页并带上 tab 参数，避免用户丢入口（见下）。
       { path: 'system/logs', name: 'sys-logs', component: () => import('@/views/system/LogsView.vue'), meta: { title: '系统日志', page_key: 'sys.log' } },
       { path: 'system/audit', redirect: { path: '/system/logs', query: { tab: 'audit' } } },
-      { path: 'system/preferences', name: 'sys-prefs', component: () => import('@/views/system/PreferenceView.vue'), meta: { title: '系统偏好', page_key: 'sys.pref' } },
       // 周报模板（docs/27 §7.6）：正文模板 / AI 提示词 / 生成时间（星期几 + 几点）
       { path: 'system/report-template', name: 'sys-report-template', component: () => import('@/views/system/ReportTemplateView.vue'), meta: { title: '周报模板', page_key: 'sys.report_template' } },
       // 权限配置（三层权限：菜单树维护 + 页面/操作×角色授权 + 角色预览）

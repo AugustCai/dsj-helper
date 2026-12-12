@@ -20,7 +20,7 @@
           </el-option>
         </el-select>
         <div v-if="!(datasources?.length)" class="form-hint">
-          还没有数据源，先到 <el-link type="primary" :underline="false" @click="$router.push('/system/datasources')">系统管理 · 数据源</el-link> 添加
+          还没有数据源，先到 <el-link type="primary" :underline="false" @click="$router.push('/system/datasources')">数据资源 · 数据源</el-link> 添加
         </div>
       </el-form-item>
       <el-form-item label="库 / Schema">

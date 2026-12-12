@@ -85,14 +85,22 @@ class CurrentUser:
         return cache
 
     def has_page(self, page_key: str) -> bool:
-        """页面访问权（无页面码的页面——工作台/个人中心——人人可进）。"""
+        """页面访问权。
+
+        - 无页面码的页面（工作台/个人中心）→ 人人可进；
+        - **Tab 页**（第 17 轮：系统设置下的通知配置 / AI 配置 / 系统偏好）→ 跟随宿主页面，
+          这不是"人人可进"，见 `PageDef.is_tab` 的说明。
+        """
         if self.is_admin:
             return True
-        from app.modules.user.permission_def import PAGE_BY_KEY
+        from app.modules.user.permission_def import PAGE_BY_KEY, PAGE_TAB_OF
 
         page = PAGE_BY_KEY.get(page_key)
         if page is None:
             return False
+        if page.is_tab:
+            host = PAGE_TAB_OF.get(page_key)
+            return self.has_page(host) if host else False
         if not page.page_code:  # 无码页面
             return True
         return self.has(page.page_code)

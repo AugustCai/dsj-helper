@@ -481,6 +481,18 @@ def _role_codes(db: Session, role_id: int) -> set[str]:
 
 
 # ====================================================================== 目录读取（权限配置页）
+def _host_page_of(page_key: str | None) -> str | None:
+    """操作/页面在权限矩阵里**实际展示**的宿主页面。
+
+    第 17 轮起，系统设置下的三个 Tab 页（通知配置 / AI 配置 / 系统偏好）已并入 `sys.settings`：
+    它们的操作码仍各自保留（细粒度授权不变），但在矩阵里要**挂在「系统设置」这一行下面**，
+    否则管理员会看到三个"没有页面码的页面行"，既勾不了页面、也找不到操作属于哪一页。
+    """
+    if not page_key:
+        return page_key
+    return pd.PAGE_TAB_OF.get(page_key, page_key)
+
+
 def list_catalog(db: Session, *, include_deprecated: bool = False) -> dict[str, Any]:
     """页面/操作目录 + 每个码的中文名，供「权限配置」页渲染。
 
@@ -502,6 +514,10 @@ def list_catalog(db: Session, *, include_deprecated: bool = False) -> dict[str, 
     for p in pages:
         defn = pd.PAGE_BY_KEY.get(p.page_key)
         code = defn.page_code if defn else None
+        # 第 17 轮：Tab 页（无页面码、已并入宿主页面）**不进权限矩阵**——它的操作已经在宿主页面
+        # 「系统设置」下展示，再列一行没有页面码的页面等于凭空多出一个码。
+        if defn is not None and defn.is_tab:
+            continue
         items = [
             {
                 "id": a.id,
@@ -512,7 +528,7 @@ def list_catalog(db: Session, *, include_deprecated: bool = False) -> dict[str, 
                 "perm": _perm(a.code),
             }
             for a in actions
-            if a.page_key == p.page_key
+            if _host_page_of(a.page_key) == p.page_key
         ]
         page_nodes.append(
             {
@@ -593,6 +609,15 @@ def _expand_with_parents(codes: set[str]) -> tuple[set[str], list[str]]:
         page = pd.PAGE_BY_KEY.get(page_key)
         if page is None:
             return
+        # 第 17 轮：Tab 页（系统设置下的通知配置 / AI 配置 / 系统偏好）**没有自己的页面码**
+        # （进入页面的闸门是宿主页面的 `menu:sys.settings`）。所以勾 Tab 内的操作时要
+        # 沿 `PAGE_TAB_OF` 直接爬到宿主页面，把「系统设置」的页面码与菜单码一起带上；
+        # 否则会出现"勾了 AI 配置却进不去系统设置"的悬空授权。
+        if page.is_tab:
+            host = pd.PAGE_TAB_OF.get(page_key)
+            if host:
+                _page_chain(host)
+            return
         if page.page_code:
             _add(page.page_code)
         _menu_chain(page_key)
@@ -606,11 +631,19 @@ def _expand_with_parents(codes: set[str]) -> tuple[set[str], list[str]]:
             _menu_chain(parent)
 
     for code in list(codes):
-        # 1) 操作码 → 宿主页面（及该页面所属菜单链）
+        # 1) 操作码 → **它所有宿主页面**的菜单链。
+        #    第 17 轮踩坑：这里原来只取 `ACTION_KEYS_BY_CODE[code][0]`（第一个动作）的宿主页面。
+        #    `system:config` 同时挂在「分类与标签」「AI 配置」「系统偏好」三个页面上，
+        #    只取第一个 → 勾「AI 配置」里的 `system:config` 只补了分类与标签的链路，
+        #    **没补系统设置的页面码**，表现为"勾了却进不去系统设置"。
+        #    改为遍历该码下所有动作的宿主页面（含 Tab → 宿主的跳转，见 _page_chain）。
+        host_pages: set[str] = set()
         for key in pd.ACTION_KEYS_BY_CODE.get(code, []):
-            action = pd.ACTION_BY_KEY[key]
+            action = pd.ACTION_BY_KEY.get(key)
             if action is not None:
-                _page_chain(action.page_key)
+                host_pages.add(action.page_key)
+        for page_key in host_pages:
+            _page_chain(page_key)
         # 2) 页面码 → 所属菜单链
         for page in pd.PAGES:
             if page.page_code == code:
