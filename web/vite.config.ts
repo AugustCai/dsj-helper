@@ -104,7 +104,12 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     proxy: {
-      '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      // 默认指向 8000；本机 8000 被别的实例占用时可用环境变量覆盖：
+      //   VITE_API_TARGET=http://127.0.0.1:8001 npm run dev
+      '/api': {
+        target: process.env.VITE_API_TARGET || 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
     },
     watch: {
       // Windows + 新版 Node 下，编辑器原子写入产生的 `.xxx.tmpdir/` 临时目录

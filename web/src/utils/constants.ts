@@ -339,7 +339,10 @@ export const REPORT_STATUS: { value: string; label: string; type: string; help: 
   { value: 'incomplete', label: '待补充', type: 'warning', help: '带 * 的必填章节还没填写，点「编辑」补齐即可' },
   { value: 'failed', label: '生成失败', type: 'danger', help: '可点「重新生成」再排队一次' },
   { value: 'cancelled', label: '已取消', type: 'info', help: '本次生成已取消' },
-  { value: 'archived', label: '历史归档', type: 'info', help: '月报等历史报告，只读（月报功能已下线）' },
+  // ⚠️ **不再暴露 `archived`（历史归档）**（2026-12-12 用户要求「分类中的月报删掉」）：
+  // 改版前的月报/团队/专项/全体报告统一归为 `archived`，数据仍保留在库里（只读），
+  // 但**不进状态分类下拉**、列表默认也不返回 —— 前端把它当作"已下线的历史产物"，
+  // 不再作为一个可筛选的"报告类型"存在。需要时由后端 `?status=archived` 直查。
 ]
 
 /** 生成阶段（"生成中"时给一句人话，避免只转圈） */

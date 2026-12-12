@@ -18,66 +18,97 @@
     <!-- 批次进度 -->
     <ReportJobProgress :job="activeJob" @open="openJobDetail" @retried="loadAll" />
 
-    <div class="report-layout">
-      <!-- 左：周报列表 -->
-      <aside class="card list-panel">
+    <!--
+      布局（2026-12-12 用户要求）：**先看列表、点进去看全文**，不再是左右分栏。
+      周报是正文型内容（大段文字 + 表格），右侧栏被挤到 600px 宽时读起来很难受；
+      改成整宽列表 → 点进去整宽正文，符合"读文档"的直觉。
+    -->
+    <div v-show="viewMode === 'list'" class="list-view">
+      <div class="card list-card">
         <div class="list-head">
-          <el-radio-group v-model="scope" size="small" @change="reload()">
-            <el-radio-button value="mine">我的周报</el-radio-button>
-            <el-radio-button v-if="canViewAll" value="all">全部周报</el-radio-button>
-          </el-radio-group>
-          <el-select v-model="statusFilter" size="small" placeholder="全部状态" clearable style="width: 108px" @change="reload()">
-            <el-option v-for="s in REPORT_STATUS" :key="s.value" :label="s.label" :value="s.value" />
-          </el-select>
+          <div class="lh-left">
+            <el-radio-group v-model="scope" size="small" @change="reload()">
+              <el-radio-button value="mine">我的周报</el-radio-button>
+              <el-radio-button v-if="canViewAll" value="all">全部周报</el-radio-button>
+            </el-radio-group>
+            <el-select
+              v-model="statusFilter"
+              size="small"
+              placeholder="全部状态"
+              clearable
+              style="width: 120px"
+              @change="reload()"
+            >
+              <el-option v-for="s in REPORT_STATUS" :key="s.value" :label="s.label" :value="s.value" />
+            </el-select>
+          </div>
+          <span class="text-3 lh-count">共 {{ total }} 份</span>
         </div>
 
-        <el-skeleton v-if="listLoading && !reports.length" :rows="8" animated style="padding: 12px" />
+        <el-skeleton v-if="listLoading && !reports.length" :rows="8" animated style="padding: 16px" />
 
-        <el-scrollbar v-else class="list-scroll">
-          <div
-            v-for="r in reports"
-            :key="r.id"
-            class="report-item"
-            :class="{ active: current?.id === r.id }"
-            @click="select(r)"
-          >
-            <div class="ri-top">
-              <span class="ri-title ellipsis" :title="r.title || defaultTitle(r)">{{ r.title || defaultTitle(r) }}</span>
-            </div>
-            <div class="ri-meta">
-              <el-tag size="small" :type="statusMeta(r).type as any" effect="plain">{{ statusMeta(r).label }}</el-tag>
-              <el-tag v-if="r.is_edited" size="small" type="warning" effect="plain">已编辑</el-tag>
-              <el-tag v-if="r.ai_degraded" size="small" type="info" effect="plain">AI 未生成</el-tag>
-              <span class="ri-right text-3">{{ fmtTime(r.finished_at || r.created_at, 'MM-DD HH:mm') }}</span>
-            </div>
-            <div v-if="r.user_name && scope === 'all'" class="ri-scope text-3">报告人：{{ r.user_name }}</div>
-            <div v-if="r.queue_status === 'queued'" class="ri-scope text-3">
-              排队第 {{ r.queue_position || '-' }} 位
-            </div>
-          </div>
+        <EmptyState v-else-if="!reports.length" description="还没有周报">
+          <el-button type="primary" size="small" @click="openGenerate">生成本周周报</el-button>
+        </EmptyState>
 
-          <EmptyState v-if="!reports.length && !listLoading" description="还没有周报">
-            <el-button type="primary" size="small" @click="openGenerate">生成本周周报</el-button>
-          </EmptyState>
-        </el-scrollbar>
+        <!-- 列表用表格：整宽下信息密度更高，"点进去看全文"也更明确 -->
+        <el-table v-else :data="reports" class="report-table" @row-click="onRowOpen">
+          <el-table-column label="周次" min-width="200">
+            <template #default="{ row }">
+              <div class="cell-week">
+                <span class="week-label">{{ row.period_label || '-' }}</span>
+                <span class="text-3 week-range">{{ row.period_range }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="scope === 'all'" prop="user_name" label="报告人" width="110" />
+          <el-table-column label="状态" width="150">
+            <template #default="{ row }">
+              <el-tag size="small" :type="(typeOf(REPORT_STATUS, row.status) || 'info') as any" effect="plain">
+                {{ labelOf(REPORT_STATUS, row.status) || row.status }}
+              </el-tag>
+              <el-tag v-if="row.is_edited" size="small" type="warning" effect="plain" style="margin-left: 4px">已编辑</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="本周完成" width="100" align="right">
+            <template #default="{ row }">
+              <b>{{ row.done_count || 0 }}</b> <span class="text-3">项</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="生成时间" width="150">
+            <template #default="{ row }">
+              <span class="text-3">{{ fmtTime(row.finished_at || row.created_at, 'YYYY-MM-DD HH:mm') }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="" width="110" align="right">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click.stop="openReport(row as Report)">查看全文</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
 
         <div v-if="total > reports.length" class="list-more">
           <el-button link type="primary" size="small" :loading="listLoading" @click="loadMore">
             加载更多（{{ reports.length }}/{{ total }}）
           </el-button>
         </div>
-      </aside>
+      </div>
+    </div>
 
-      <!-- 右：周报详情 -->
-      <section class="card detail-panel">
-        <div v-if="!current" class="detail-empty">
-          <EmptyState description="从左侧选择一份周报查看" />
-        </div>
+    <!-- 详情页：整宽正文 -->
+    <div v-show="viewMode === 'detail'" class="detail-view">
+      <div v-if="!current" class="card detail-empty">
+        <EmptyState description="请选择一份周报">
+          <el-button size="small" @click="backToList">返回列表</el-button>
+        </EmptyState>
+      </div>
 
-        <template v-else>
+      <section v-else class="card detail-panel">
+        <template v-if="current">
           <div class="detail-head">
             <div class="dh-main">
               <div class="dh-sub">
+                <el-button link type="primary" size="small" :icon="ArrowLeft" @click="backToList">返回列表</el-button>
                 <el-tag size="small" type="primary" effect="plain">周报</el-tag>
                 <span class="text-3">
                   {{ current.period_label }}<template v-if="current.period_range">（{{ current.period_range }}）</template>
@@ -293,7 +324,7 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, DocumentCopy, Download, Edit, Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowLeft, DocumentCopy, Download, Edit, Plus, Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -349,6 +380,16 @@ const statusFilter = ref<string>('')
 const current = ref<Report | null>(null)
 const schedule = ref<ReportScheduleInfo | null>(null)
 const activeJob = ref<ReportJob | null>(null)
+
+/**
+ * 视图模式（2026-12-12 用户要求：先看列表、点进去看全文）。
+ * - `list`：整宽周报列表（表格）
+ * - `detail`：整宽正文 + 操作按钮
+ *
+ * **为什么不用路由参数**：报告中心是单页查询，切列表/详情不需要 URL 变化，
+ * 用本地状态更轻；但要支持浏览器后退 → 见 `backToList()` 的 history 处理。
+ */
+const viewMode = ref<'list' | 'detail'>('list')
 
 const canViewAll = computed(() => auth.isAdmin || auth.has('report:view:all') || auth.has('report:view:team'))
 const canEdit = computed(() => Boolean(current.value?.permissions?.can_edit))
@@ -434,7 +475,8 @@ async function loadList(append = false) {
     const items = res.items || []
     reports.value = append ? [...reports.value, ...items] : items
     total.value = res.total ?? items.length
-    if (!current.value && reports.value.length) await select(reports.value[0])
+    // **不再自动选中第一份**：v1.7 起是"先看列表、点进去看全文"，
+    // 自动跳详情会让用户刚进页面就离开列表（且详情是空的还要等加载）。
   } catch {
     /* 拦截器已提示 */
   } finally {
@@ -443,7 +485,9 @@ async function loadList(append = false) {
 }
 
 function reload() {
+  // 切换筛选条件 → 回列表（否则会停在上一份详情上，看起来像"筛选没生效"）
   current.value = null
+  viewMode.value = 'list'
   return loadList()
 }
 
@@ -456,6 +500,26 @@ async function select(r: Report) {
   editing.value = false
   current.value = r
   await loadDetail(r.id)
+}
+
+/** 点「查看全文」/ 点表格行 → 进入详情（整宽正文）。 */
+async function openReport(r: Report) {
+  viewMode.value = 'detail'
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+  await select(r)
+}
+
+/** el-table 行点击（`@row-click` 的回调第一个参数是 row）。 */
+function onRowOpen(row: any) {
+  void openReport(row as Report)
+}
+
+/** 返回列表（回到顶部，并清掉详情态，避免下次进来闪一下旧内容）。 */
+function backToList() {
+  viewMode.value = 'list'
+  editing.value = false
+  sourceMode.value = false
+  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 async function loadDetail(id: number) {
@@ -483,9 +547,8 @@ async function doGenerate() {
     genVisible.value = false
     ElMessage.success('已进入生成队列，完成后自动刷新')
     await loadAll()
-    const newId = res.report_id ?? res.id
-    const found = reports.value.find((r) => r.id === newId)
-    if (found) await select(found)
+    // 生成后**回到列表**（不跳详情）：此刻内容还在排队，跳过去只会看到空白 + 加载
+    backToList()
   } catch {
     /* 拦截器已提示 */
   } finally {
@@ -750,10 +813,11 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibility)
   await Promise.all([loadSchedule(), loadList(), loadActiveJob()])
   if (route.query.job) openJobDetail(Number(route.query.job))
+  // 深链 `?report=123`（批次明细点进来 / 站内信链接）→ 直接进详情
   if (route.query.report) {
     const id = Number(route.query.report)
     const found = reports.value.find((r) => r.id === id)
-    await select(found || ({ id } as Report))
+    await openReport(found || ({ id } as Report))
   }
   ensurePolling()
 })
@@ -774,18 +838,12 @@ onUnmounted(() => {
 .mb12 {
   margin-bottom: 12px;
 }
-.report-layout {
-  display: flex;
-  gap: 16px;
-  align-items: flex-start;
-}
-.list-panel {
-  width: 320px;
-  flex: 0 0 320px;
-  display: flex;
-  flex-direction: column;
-  max-height: calc(100vh - 260px);
-  min-height: 420px;
+/* ======================================================================
+ * 布局（v1.7，2026-12-12 用户要求）：列表 → 详情 的上下结构
+ * 原来是左右分栏（左 320px 列表 + 右详情），周报是正文型内容，
+ * 右侧被挤到 600px 读起来很难受；改成整宽列表 + 整宽正文。
+ * ====================================================================== */
+.list-card {
   padding: 0;
 }
 .list-head {
@@ -793,57 +851,44 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--el-border-color-lighter);
   flex-wrap: wrap;
 }
-.list-scroll {
-  flex: 1;
-  min-height: 0;
-}
-.report-item {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  cursor: pointer;
-  transition: background 0.15s;
-  &:hover {
-    background: var(--el-fill-color-light);
-  }
-  &.active {
-    background: var(--el-color-primary-light-9);
-    box-shadow: inset 3px 0 0 var(--el-color-primary);
-  }
-}
-.ri-top {
-  margin-bottom: 6px;
-}
-.ri-title {
-  font-size: 13px;
-  font-weight: 500;
-}
-.ri-meta {
+.lh-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lh-count {
   font-size: 12px;
 }
-.ri-right {
-  margin-left: auto;
+.report-table {
+  // 行可点击进详情
+  :deep(.el-table__row) {
+    cursor: pointer;
+  }
 }
-.ri-scope {
-  margin-top: 4px;
+.cell-week {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.week-label {
+  font-weight: 500;
+  font-size: 13px;
+}
+.week-range {
   font-size: 12px;
 }
 .list-more {
-  padding: 8px;
+  padding: 10px;
   text-align: center;
   border-top: 1px solid var(--el-border-color-lighter);
 }
 .detail-panel {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
+  min-height: 60vh;
 }
 .detail-empty {
   padding: 80px 0;
