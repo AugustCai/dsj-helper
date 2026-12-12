@@ -41,6 +41,14 @@
   - 契约测试 `tests/test_access_catalog.py`：`require_action/require_page` 引用的 key 必须存在、页面路由必须存在于前端、内置角色默认授权不能漏页面、级联/防锁死/别名/双闸门/R4 均有断言。
   - 过渡开关 `ACCESS_STRICT`（`.env`，默认 `strict`）：设为 `off` 时 `require_page/require_action` 只保留登录校验，用于"先上线再逐个角色确认授权"；`python -m app.cli access-sync --report` 可列出各角色待补授权。
   - **授权入口只有一个**：「权限配置」`/system/access`。「用户与角色 → 角色管理」tab **只做角色 CRUD**，不含权限矩阵——历史上两处都能改授权、且走两套后端逻辑（老的直写 `sys_role_permission` **不带级联**），互相覆盖导致"勾了操作却看不到菜单"。
+  - **「权限配置」菜单在「系统管理」分组内（第 17 轮调整）**：`menu.sys.perm` 的 `group_key="menu.system"`、sort=99（排在「系统偏好」之后）。
+    理由：它与「用户与角色」「组织架构」同属**系统管理员职责**，归在一个分组下符合操作习惯。
+    ⚠️ **移动的只是菜单位置，不是授权口径**：可见性仍由**叶子自己的** `menu:sys.perm` 决定
+    （`build_nav` 对叶子要求"自己有权限 **且** 页面有码"），因此
+    ① 只授 `menu:sys.perm`、不授 `menu:system` → **仍能单独看到这一项**（分组按"自己有权限或任一子菜单可见"显示）；
+    ② 有 `menu:system` 但没有 `menu:sys.perm` → **看不到**。
+    历史上它是顶层单项（注释写"故意不放进系统管理分组"），改为分组内子项后**不影响**单独授权能力。
+    老库的 `sys_menu.parent_menu_key` 由 `access_service.sync_catalog()` 按 `DEFAULT_NAV` 修正（`is_dirty=1` 不覆盖）。
   - **编辑类 schema 必须 `extra="forbid"`（v1.12 强制）**：`UserUpdateIn/UserCreateIn/RoleUpdateIn/ProjectUpdateIn/DatasourceUpdateIn/DatasourceCreateIn/CategoryUpdateIn` 全部开启。
     Pydantic 默认 `extra="ignore"` 会把**后端不认识的字段静默丢弃**，接口照样 200、界面提示"保存成功"，但实际没改 ——
     本项目因此连踩三次：`role_ids`(应 role_codes)、`enabled`(应 status)、用户上的 `data_scope`(属于角色)。
@@ -53,6 +61,35 @@
 - 农历显示（docs/17 §3.3）：月历格子**每天都显示完整农历（含月份）**，取后端 `days[].lunar`（如"冬月十三"/"腊月初一"，已处理闰月与正月/冬月/腊月月名），前端**不自行拼月份**；命中节日时格子农历位留空，节日名由 🎉 角标展示。
 - 日历请假/值班展示（docs/17 §3.1.1）：**不使用斜纹底纹**，改为 Apple 日历风格**事件条**——`张三 休假一天` / `李四 上午病假` / `王五 值班一天`；待审核加「（待审）」+ 虚线边框；超过 3 条折叠为 `+N`。假别命名：**年假/调休**用"休假"统称，**病假/事假/出差/培训/其他**保留具体假别。实现见 `CalendarView.vue` 的 `cellEvents()`。
 - **系统名称统一为「运维支撑平台」**（旧称"数据资源巡检运维平台"已废弃）：页面标题取 `system_config.pref.brand_name`（默认值见 `settings.APP_NAME`、`audit/schemas.PreferencesOut.brand_name`），登录页/分享页/侧栏兜底文案均为「运维支撑平台」
+- **任务看板与人员归属口径（C 口径，第 16 轮，docs/24）**：
+  - **「谁在做这个任务」只有一个口径**，实现在 `task/service.py`：`PERSON_ROLE_HOST` / `PERSON_ROLE_DECIDER`、
+    `task_host_clause()` / `task_decider_clause()` / `task_person_clause()`（SQL 形态）、
+    `host_user_ids_of()`（批量内存形态）。**禁止在别的模块另写一份"谁在做"** —— 历史上三处各自实现，
+    导致同一份数据在不同页面数字不同（`_team_load` 超期 > 未闭环、`rank.tasks` 只统计建单人、
+    个人周报里没有组员干的活）。
+  - **承办人（host）**＝未取消步骤的实施人（`task_subtask.assignee_ids`，权威字段）；
+    **该任务没有任何有效步骤时**退化为 `task.assignee_id`。**已取消步骤不算**（全取消 = 视同无步骤）；
+    **已完成步骤仍算**（人还挂在单上推进，另用 `step_done` 标记）。
+  - **决策人（decider）**＝`received_by`，为空时退 `created_by`（与 `flow._may_confirm` 的兜底一致，
+    否则代录待认领的单会整批消失）。
+  - **⚠️ 只按 `assignee_id` 统计会漏人（实测）**：一条单拆 3 步派给张三/王五/李四时 `assignee_id` 只有一个值
+    （首个实施人），王五这类**只做中间步骤**的人会整个消失（实测王五 4 张只算成 2 张）。
+    `tests/test_task_board.py::TestHostClause` 锁死该回归。
+  - **SQL 与内存两形态必须一致**：`task_host_clause` ↔ `host_user_ids_of` 分叉 = 看板与列表各说各话，
+    `test_host_clause_matches_host_map` 守。
+  - **无主清单不可省**：待接收 / 已接收但没拆步骤的单，两个口径都算不出人（原开发库 73 张未闭环里占 55 张）。
+    只给承办人矩阵会让组长以为"组里没人干活"，任务看板必须并列 `orphans.unclaimed` / `received_no_steps`。
+  - **`_team_load` 的三列**：`open`（承办中）/ `deciding`（决策中）/ `unclosed`（并集），
+    `overdue` 与 `open` **同口径**（硬约束 `overdue ≤ open`）；前端「人员负载」看 `unclosed` 才是"这个人身上有多少事"。
+  - **报告口径**：`report/service._scope_clause_for_tasks` 的个人/团队范围按「承办 ∪ 决策」取并集，
+    不再用 `Task.owner_id`（它建单后基本不变，等于统计"谁建的单"）。
+  - **任务看板页面** `board.task`（`/board/task`，`GET /boards/task-board`）：**默认只授 admin + leader**，
+    operator 不授（管理视角）；`scope=team` 再叠 `can_see_all_tasks()`，**不静默降级**。
+    路由 `/boards/task-board` **必须排在 `/boards/{board_id}` 之前**。
+  - **实施踩坑（必读）**：① `OVERDUE_BUCKETS` 的字段名不能用连字符（`f"overdue_4-7"` 与初始化的 `overdue_4_7`
+    对不上 → KeyError → 整块矩阵**静默降级成空表**），现用四元组把展示标签与字段名分开；
+    ② **`has_table()` 会清空 SQLite 内存库**（`StaticPool` 下 `inspect()` 另开/回收连接，
+    让同 session 后续查询全部返回空），任务看板因此不使用它，测试里必须用时 `monkeypatch` 掉（生产 MySQL 不受影响）。
 - **任务停止 / 挂起 / 附件化 / 协作人与优先级**（第 13 轮，迁移 `0016_task_stop_suspend`）：
   - **处理记录的「截图」改为「附件」**，**上限统一 = 10**（第 14 轮定案，第 13 轮一度到 20）。
     上限只有一处口径：`service.MAX_PROGRESS_ATTACHMENTS` = `MAX_TASK_ATTACHMENTS` = `subtasks.MAX_FILES` = **10**，
@@ -384,6 +421,10 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 **第五轮新增测试（任务导图 docs/21）**：
 - `test_task_map.py`（20）**`GET /tasks/map`**：路由不被 `{task_id}` 抢占、401/403、`scope=mine` 与 `/tasks?mine=true` 条数一致、`scope=all` 越权 403（**不静默降级**）、**D3 可见性口径**（`can_see_all_tasks` 按 `data_scope`，`task:edit` 不算）、五层结构、**L2 标签来自 `task_category.name`**、节点统计自洽（`open+resolved+done==total`、子节点之和==父节点）、**进度取算术平均不是求和**、叶子进度==详情 `progress_info.percent`、**专项任务 6 态映射**（draft0/open10/in_progress50/pending40/resolved90/closed100）、逾期判定（已关闭不算）、**跨期关闭计入本期**、**时间窗与报告同源**（`task_in_period_clause`）、置顶按用户、**两种截断分离**（`leaf_truncated` vs 顶层 `truncated`）、专项分支、空数据、非法参数
 
+**第 16 轮新增测试（任务看板 / C 口径，docs/24）**：
+- `test_task_board.py`（21）**人员归属口径 + 任务看板**：只做中间步骤的人**必须**算承办人（并用同一用例证明「只按 `assignee_id`」会漏）、多实施人每人各计、已取消步骤不算 / 已完成步骤仍算、无步骤回落 `assignee_id`、步骤全取消等同无步骤、**SQL 口径 == 内存口径**、决策人接收人/创建人兜底、待接收与已接未派活进无主清单、路由不被 `{board_id}` 抢占、运维人员 403、组长能看到组员的承办任务、`scope=team` 无团队范围时拒绝不降级、`overdue ≤ todo` 且分桶之和 == 超期数、无样本时 `ontime_rate is None`、`_team_load` 超期不超未闭环、`rank.tasks` 中间步骤选手上榜且建单人不顶替
+- 同步更新：`test_access_catalog.py`（operator 页面豁免加 `board.task`）、`test_workbench_todo.py`（人员负载断言改为 `unclosed`/`deciding` 并校验新增列）
+
 **第 16 轮新增测试（报告中心改版 · 个人周报 docs/25，共 156 例）**：
 - `test_report_period_label.py`（12）**中文周次**：用户确认的例子（`12-07~12-13`=十二月第二周）、跨月周按周四判
   （`11-30~12-06`=十二月第一周，附"按周一/周日判会重号"的反证）、跨年周带年份、连续 4 年每周不重号不跳号
@@ -405,6 +446,23 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - **改造的既有用例**（不是放松断言，是被测对象随 docs/25 变化）：`test_task_map.py` 的"时间窗同源"改为校验
   `collect_my_week_tasks` 走 `period_bounds_utc()`；`test_task_category_stats.py` / `test_task_category_integration.py`
   的 `by_category` 断言改为直接校验同源函数 `task_in_period_clause()` 与 `/task-categories/stats`
+
+**docs/25 运行日志（P1~P4 已实施，第 17 轮）**：
+- `test_trace_id.py`（7）**P1**：500 是 JSON 且含 `trace_id`、四个 handler 都写 `X-Trace-Id`、**日志里用同一 ID 能查到堆栈**（回归"中间件 finally 先 reset、handler 在外层执行 → 日志丢 trace_id"）、401/403/404/422 零变化
+- `test_logging_file.py`（4）**P2**：`WatchedFileHandler` 写 `LOG_DIR/app.log`、JSON 可解析且含 trace_id、默认关闭、目录不可写时降级不阻启动
+- `test_sys_log.py`（22）**P3 地基**：`redact()` 九类敏感信息（`password=`/JSON 双引号/`Authorization: Bearer`/裸 Bearer/连接串/手机/邮箱/身份证/普通文案不误伤）、`DBLogHandler` 只写 WARNING+ 且**落库内容已脱敏**、`exc_text` 与 `extra` 字段（trace/path/method/status/duration/user）落列、非请求日志 `trace_id IS NULL`、超长截断、**表不存在一次即熔断且不再刷 stderr**、`emit()` 不外抛异常、worker 默认不挂 DB handler
+- `test_sys_log_api.py`（17）**P3 接口**：`extract_trace_id`（裸 ID/大写归一下/整段 P4 提示文案/日志行/无 ID）、管理员可查、**粘贴整段提示能查到**、**抽不出 ID → 422 而非空列表**、级别/关键字（含堆栈）筛选、**operator 403**、授权后可查（页面码+操作码双闸门）、查询写审计、链路按时间正序、`meta` 路由不被抢占、按保留天数只删旧记录
+
+> ⚠️ **迁移编号踩坑（2026-12-12，必读）**：`report-center-weekly-redesign` 分支的 `0017_weekly_report` 与本分支原本的
+> `0017_sys_log` **都挂在 `0016_task_stop_suspend` 下**。两边各自应用到开发库 `dsj_helper` 后
+> `alembic_version=0017_weekly_report`，而本分支没有那个 revision 文件 → `alembic current` 直接报
+> `Can't locate revision identified by '0017_weekly_report'`，**整条迁移链不可用**。
+> 已把 sys_log 改为 **`0018_sys_log`（down_revision=`0017_weekly_report`）**。
+> **合并时以报告中心分支的 `0017_weekly_report.py` 为准**（本分支曾放副本仅为链路可解析，合并后副本已丢弃）。
+> **新增迁移前必须先 `alembic heads` / `alembic branch` 确认当前 head，不要按"下一个数字"硬猜。**
+
+**docs/26 AI 提示词可配置（第 19 轮）**：
+- `test_ai_prompts.py`（28）**注册表 + 渲染 + 覆盖 + 接口**：每段有出厂默认与给人看的标题说明、**key 必须能在 `SCENE_LABELS` 查到中文名**（守"加了提示词忘登记场景"）、声明了 `variables` 就必须在默认文本里真的出现 `${var}`、**JSON 输出示例的大括号原样保留**（并用反例证明 `str.format()` 会 KeyError）、未知变量**原样保留不抛**、畸形模板（结尾 `$`）不炸、`get_prompt(None, ...)` 回落默认、**清空文本 = 恢复默认**、填回与默认相同不产生覆盖行、超长/未知 key 拒绝、`reset`/`reset-all`、只读接口 403（operator）、**写接口只认管理员**（授了读权限也不能改）、静态路径不被 `{key}` 抢占
 
 > **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
 > `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
@@ -470,7 +528,7 @@ dsj-helper/
 | `resource` | `resource_category/tag/resource/resource_owner/resource_tag` | `/resources*`, `/categories*`, `/tags*` |
 | `project` | `project/project_member/project_resource` + **专项文档库**：`project_folder/project_document/project_document_version/project_folder_rule/project_doc_lock` + **分期里程碑**：`project_phase` | `/projects*`<br>**专项中心（docs/20，第 8 轮）**：<br>**本体**：`POST/PUT /projects`、`GET /projects/{id}`、`POST /projects/{id}/archive|restore|renew`、`DELETE` → **410 `PROJECT_ARCHIVE_ONLY`（专项只能归档不能删除）**；`GET /projects/{id}/member-capabilities`<br>**成员**（`router_member.py`）：`GET/POST /projects/{id}/members`、`POST .../members/{uid}/confirm`、`PUT/DELETE .../members/{uid}`、`POST /projects/{id}/leave`<br>**文档库**（`router_doc.py`，**必须注册在 `project.router` 之前**，否则 `GET /projects/doc-kinds` 被 `{project_id}` 抢占 → 422）：`GET /projects/doc-kinds`（文件类型三档唯一事实来源）、`GET /projects/{id}/folders/tree`、`POST /projects/{id}/folders`、`GET/POST /projects/{id}/documents`（**流式上传**）、`GET /projects/{id}/trash`、`PUT/DELETE /folders/{fid}`、`GET/PUT /folders/{fid}/rule`、`GET/PUT /documents/{did}`、`PUT /documents/{did}/move`、`POST /documents/{did}/replace`、`DELETE /documents/{did}`、`POST /documents/{did}/restore`、`DELETE /documents/{did}/purge?confirm_name=`、`GET /documents/{did}/download|raw|render/html`、`GET/PUT /documents/{did}/content`、`GET /documents/{did}/versions`、`GET /documents/{did}/versions/{v}`、`GET /documents/{did}/versions/{v}/diff`、`POST /documents/{did}/versions/{v}/restore`、`GET/POST/PATCH/DELETE /documents/{did}/lock`（编辑锁 TTL 90s）<br>**分期里程碑**（`router_phase.py`）：`GET/POST /projects/{id}/phases`、`GET/PUT /phases/{pid}`、`POST /phases/{pid}/start|achieve|close|next`、`POST /phases/{pid}/tasks`、`GET /phases/{pid}/tasks`、`DELETE /phases/{pid}/tasks/{task_id}`、`GET /projects/{id}/tasks`、`POST /projects/{id}/tasks/link`<br>**模块文件**：`service.py`（`_capability()` 12 个能力名：`view/upload/download/edit/delete_doc/purge_doc/manage_member/invite/archive/settings/manage_phase/link_task`；`visible_filter()`）、`document_service.py`（`doc_kinds_payload/purge_trash/trim_all_versions`）、`phase_service.py`（`on_task_closed/on_task_phase_changed` 钩子、`recalc_all_phases`） |
 | `applink` | `app_link` | `/app-links*` |
-| `audit` | `audit_log`, `system_config`（含 `/system/preferences`） | `/audit-logs`, `/system/preferences`；写审计统一调用 `audit.service.record()` |
+| `audit` | `audit_log`, `system_config`（含 `/system/preferences`）, **`sys_log`（运行日志，docs/25）** | `/audit-logs`, `/system/preferences`；写审计统一调用 `audit.service.record()`<br>**系统日志（docs/25 P3）**：`GET /system/logs?trace_id=&level=&keyword=&path=&from=&to=&page=`、`GET /system/logs/trace/{trace_id}`、`GET /system/logs/meta`（**静态子路径必须排在 `/audit-logs/{log_id}` 之外，本组用 `/system/logs` 前缀天然不冲突，但同组内 `meta`/`trace/*` 必须先于任何 `{id}`**）。页面 `sys.log`（`/system/logs`）**默认只授 admin**，操作码 `sys.log.read`（老码别名 `log:view`，**故意不挂别名映射**）。`trace_id` 支持**粘贴整段错误提示**（`service.extract_trace_id()` 抽 16 位 hex，抽不到 → 422 而非空列表）。每次查询写 `audit_log`（`action=system.log.query`） |
 | `inspect` | `inspect_plan/inspect_job/inspect_snapshot/resource_daily_metric/resource_state_event` | `/inspect/*`, `/resources/{id}/timeline|series|partitions|check-now` |
 | `alert` | `alert_rule_template/alert_rule/alert/alert_event/alert_event_batch/notify_log/sys_heartbeat` | `/alerts*`, `/alert-events/*`, `/alert-rules/*` |
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
@@ -478,10 +536,10 @@ dsj-helper/
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日）<br>**按 `biz_type` 分派（`adapters.py`）**：`ImportAdapter` 协议（`biz_type` / `action_code` / `open` / `iter_rows` / `parse_row`）+ `ResourceAdapter`（仅转发 `resource_service`，行为零变化）+ `ADAPTERS` 注册表 + `register_adapter()` / `get_adapter()`。<br>`_run_claimed()` 只做调度（进度/取消/失败明细），解析交给适配器；`create_job` 白名单与鉴权码均由 `ADAPTERS` 驱动。**新增导入业务 = 注册一个适配器，禁止再在 `_run_claimed` 里写 `if biz_type == ...` 分支**；`worker/importer.py` 与 `importer/router.py` 不需要改。 |
 | `ledger` | `ledger_delivery`（下发台账主表）+ `ledger_delivery_task`（1:N 关联表）——**由 `specs/` 各台账自带**，框架本身无表 | `/ledger/meta/{code}`（渲染元数据）、`/ledger/specs`（台账目录），以及**按 `SPECS` 逐台账自动生成**的 `/ledger/<code>` 全套接口（12 个：列表/详情/增改删/template/import/export/task-options/{id}/tasks/bulk-link）。<br>**台账平台化框架（docs/23a，S1+S2 已实施）**：`spec.py`（`FieldDef`/`LedgerSpec`/`TaskLinkSpec`，7 种可编辑 `kind` 封闭集，`link/multilink` 仅作派生列）、`schemas_base.py`（按 spec 动态生成入参模型，**强制 `extra="forbid"`**；`kind=date` 挂 `_date_truncator` **把带时分的入参截断为当日**，不报错）、`service_base.py`（通用 CRUD/筛选/排序/分页/序列化/审计，`coerce_value()` 是建改导入筛选**四入口唯一归一**，时间列一律 `local_day_start_utc()`；`serialize_many()` **自动补** `tasks/task_count/task_dead_count` 与 `{field}_on` 业务自然日）、`router_base.py`（`build_router()` 工厂，**静态路径恒定先于 `{id}`** + `verify_route_order()` 自检）、`excel.py`（spec 驱动导出）、`import_adapter.py` / `import_service.py`（表头乱序匹配、缺必填列整份 422、逐行 savepoint、`parse_row` **只返回 `{ok,error}` 绝不抛异常**）、`task_link.py`（挂接上限取 `spec.task_link.limit`，**不做全局常量**）。`specs/__init__.py` 的 `SPECS` 登记台账；`ledger/router.py` 的 `_register_adapters()` 自动把 `SPECS` 批量注册进 `importer.ADAPTERS`（注册点必须在 router，放 `import_adapter.py` 顶部会循环导入）**⚠️ worker 进程不加载 router，必须自己补注册**：`app/worker/__main__.py` 的 `_register_import_adapters()` 会 `import app.modules.ledger.router` 触发模块级注册；漏了这一步时 api 提交导入返回 202、worker 却报「暂不支持的导入类型：ledger_delivery」，作业全部 failed（v1.0.14 踩过）。**新增任何"注册点在 router 模块级"的适配器都要同样检查 worker 侧。**。<br>**已装台账**：`ledger_delivery`（下发台账，docs/23，迁移 `0015`）。<br>**前端**：唯一通用页 `web/src/views/ledger/LedgerPage.vue`（`props: { code }`，列/表单/筛选全部由 `GET /ledger/meta/{code}` 驱动）+ `LedgerFilterBar` / `LedgerFormDrawer` / `LedgerTaskPicker` / `LedgerImportDialog` + `api/ledger.ts`。**后续新增台账只需一行路由复用 `LedgerPage`，不要写包装组件**。 |
 | `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`）、**`map_service.py`（任务导图：`build_map()` / `can_see_all_tasks()`，只读聚合不写库）**<br>**任务导图（docs/21）**：`GET /tasks/map?scope=mine|all&range=active|month|quarter|custom&start=&end=&task_type=all|ops|project&leaf_limit=30&max_tasks=500`（**必须排在 `/tasks/{task_id}` 之前**）；返回五层树（`type:→cat:→prio:→status:→task:`）+ `kpi` + 两种截断标记 |
-| `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
+| `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、**`/system/ai-prompts`（docs/26：GET 列表/`{key}` 详情、PUT 保存、`POST {key}/reset`、`POST /reset-all`）**、`/tasks/{id}/ai/*`；提示词见 `prompt_registry.py`（**占位符是 `${var}`**，值存 `system_config` 的 `prompt.<key>`，**空文本=恢复默认**；界面在「AI 配置 → 提示词」tab） |
 | `file` | `file_object` | `/files*` |
 | `report` | `report` + **`report_item`**（明细）+ **`report_job`**（批次/进度）+ **`report_template`**（正文模板 & 提示词）+ **`report_version`**（编辑版本） | `/reports*`（**docs/25 报告中心改版：只有「个人周报」，月报已下线**）<br>**生成（异步）**：`POST /reports` → **202 只入队**（20x 语义变了，前端必须处理 202）、`POST /reports/{id}/regenerate`（再次入队，queued 复用 / running 记 `rerun_requested`）<br>**列表/详情**：`GET /reports?scope=mine|all&week=&status=&sort=`、`GET /reports/{id}`（含 `items`/`sections`/`permissions`）、`DELETE /reports/{id}`<br>**编辑**：`PUT /reports/{id}/content`（乐观锁 `base_edited_at`）、`POST /reports/{id}/reset-content`、`GET /reports/{id}/versions`、`GET/POST /reports/{id}/versions/{v}[/restore]`<br>**复制/导出**：`GET /reports/{id}/plain`（**纯文本**，不含页脚）、`POST /reports/plain`（编辑态用，**不落库**）、`GET /reports/{id}/export?format=md|html|txt`<br>**进度**：`GET /reports/jobs?status=active`、`GET /reports/jobs/{id}`、`POST /reports/jobs/{id}/retry-failed`、`POST /reports/jobs`（管理员补派）、`GET /reports/schedule`（人人可读的"下次何时生成/生成哪一周"）、`GET /reports/preview/stats`<br>**系统管理·周报模板**：`GET/PUT /system/report-template`、`POST .../preview`、`POST .../reset`、`GET .../history`、`GET/PUT /system/report-template/config`、`POST .../config/preview`（**只算不存**）<br>**⚠️ 全部静态子路径必须定义在 `/reports/{report_id}` 之前**（`schedule`/`jobs`/`plain`/`preview`）<br>**模块文件**：`service.py`（生成编排 `generate_one()` / 序列化 / 权限 / 编辑 / 导出）、`item_service.py`（**个人周报口径** `collect_my_week_tasks()` + 完成工作表）、`queue_service.py`（批次/认领/进度/重试）、`config_service.py`（**唯一时间口径**）、`dispatch.py`（scheduler 到点派发）、`period_label.py`（中文周次）、`template_service.py`（模板解析/校验/渲染）、`ai_summary.py`（**只写「本周工作总结」一段**）、`render_text.py`（Markdown→纯文本）、`access.py`（可见性）、`schedule_view.py`（设置序列化）、`placeholders.py`（占位常量） |
-| `dashboard` | `board/board_widget` | `/boards*`, `/home/*`（**`GET /home/board`** 为工作台重设计聚合：任务 KPI + 状态漏斗 + 专项进展 + 预警摘要 + 辅助区 + 团队负载，实现在 `dashboard/home_view.py`，**分块失败只降级该块**） |
+| `dashboard` | `board/board_widget` | `/boards*`, `/home/*`（**`GET /home/board`** 为工作台重设计聚合：任务 KPI + 状态漏斗 + 专项进展 + 预警摘要 + 辅助区 + 团队负载，实现在 `dashboard/home_view.py`，**分块失败只降级该块**）<br>**任务看板（docs/24，第 16 轮）**：`GET /boards/task-board?scope=team|mine&range=week|month|quarter|custom&start=&end=&category_id=&project_id=&priority=&member_id=` —— 管理视角「谁在干什么/谁超期/完成多少」，实现在 `dashboard/task_board.py`（KPI + 承办人矩阵 + 决策人矩阵 + 无主清单 + 明细，四块各自降级）；**页面 `board.task`（`/board/task`）默认只授 admin + leader**；人员归属口径见 §1「任务看板与人员归属口径（C 口径）」 |
 
 > 新增模块：在 `app/modules/<name>/` 实现 4 件套 → 在 `app/modules/registry.py` 注册 → 在 `app/db/base_import.py` 的 `_MODELS` 登记 → 写 Alembic 迁移 → **更新本文件**。
 
@@ -518,7 +576,9 @@ dsj-helper/
 | `captcha.py` | 图形验证码：`issue()`（零依赖 SVG 点阵渲染，**不引 Pillow/字体**）、`to_data_uri()`、`consume()`（一次性、常量时间比较）、**`consume_reason()`（区分 `MISSING/EXPIRED/MISMATCH`，供登录接口给出准确提示）**；答案只存 sha256 |
 | `textdiff.py` | 编辑记录用：`diff_stats/unified_diff/make_summary` |
 | `ids.py` | 业务单号 `ALT-20261204-0001 / TSK-...` |
-| `logging.py` | JSON/明文日志 + `trace_id_var` |
+| `logging.py` | JSON/明文日志 + `trace_id_var`；**`_file_handler()`（P2：`WatchedFileHandler` 写 `LOG_DIR/app.log`，路径由 compose 按容器注入，禁写死）**；**`_db_handler()`（P3：`DBLogHandler` 挂 root logger，只收 WARNING+；**worker 进程默认不挂**，用 `_is_worker_process()`（按 `sys.argv` 判 `app.worker`）区分）；`db_handler_status()` 供 `/system/logs/meta` 回显"为什么没写进表"** |
+| `log_db.py` | **运行日志落库（docs/25 P3）**：`redact()`（密码/token/Bearer/连接串/手机/邮箱/身份证，**Handler 里统一做，不靠调用方自觉**）、`DBLogHandler`（独立 session、异常全吞、`_disable()` 熔断）。**表不存在/库连不上属结构性错误 → 一次即永久禁用**（否则 pytest 每个用例刷一大段 SQL）；`emit()` 的 **`_record_to_row` 也必须在 try 内**（`getMessage()` 格式化失败会变成"打日志导致业务失败"） |
+| `modules/ai/prompt_registry.py` | **AI 提示词注册表（docs/26）**：`PROMPT_SPECS`（10 段，唯一登记处）+ `get_prompt(db, key, vars)` + `set_prompt/reset_prompt/reset_all_prompts` + `render_prompt`。**占位符语法是 `${var}` 不是 `{}`**——提示词里有大量 JSON 输出示例（`{"steps": ...}`），`str.format()` 在 10 段里 7 段 KeyError；渲染用 `Template.safe_substitute`，**未知变量原样保留不抛异常**。值存 `system_config` 的 `prompt.<key>`，**空文本 = 删除覆盖 = 回到出厂默认** |
 | `modules/ai/image_recognize.py` | 图片识别建任务：`recognize()`（Vision 调用 + 容错归一 + 降级 `needs_manual`）、`generate_content()`、`build_task_content()`（定式正文渲染） |
 | `dbtypes.py` | `PK_TYPE`：主键类型（MySQL `BIGINT` / SQLite `INTEGER`），**所有模型主键统一用 `PkMixin`，不要直接写 `BigInteger` 主键**（否则 SQLite 单测不自增） |
 

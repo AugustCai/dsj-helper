@@ -90,7 +90,19 @@ def purge_old_rows(db: Session, *, now=None) -> dict[str, int]:
         db.rollback()
         logger.exception("清理 audit_log 失败")
 
-    # 5) 过期分享令牌标记（不物理删除，便于审计；此处仅统计）
+    # 5) 运行日志（docs/25 P3）：默认 7 天。它写入频率远高于审计日志，
+    #    而价值密度随时间快速衰减 —— 30 天会把表撑大且几乎没人查第 8 天的堆栈。
+    try:
+        from app.modules.audit.service import prune_sys_log
+
+        n = prune_sys_log(db, days=_retention_days(db, "retain_log_days", settings.RETENTION_LOG_DAYS))
+        result["sys_log"] = int(n)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("清理 sys_log 失败")
+
+    # 6) 过期分享令牌标记（不物理删除，便于审计；此处仅统计）
     try:
         from app.modules.task.models import TaskShare
 
@@ -99,7 +111,7 @@ def purge_old_rows(db: Session, *, now=None) -> dict[str, int]:
     except Exception:
         db.rollback()
 
-    # 6) 异步导入：临时文件 30 天 / 失败明细 90 天（docs/10 §14 约束 5）
+    # 7) 异步导入：临时文件 30 天 / 失败明细 90 天（docs/10 §14 约束 5）
     try:
         from app.modules.importer.service import purge_old_jobs
 
@@ -110,7 +122,7 @@ def purge_old_rows(db: Session, *, now=None) -> dict[str, int]:
         db.rollback()
         logger.exception("清理导入临时文件失败")
 
-    if any(result.get(k) for k in ("inspect_job", "inspect_snapshot", "notify_log", "audit_log", "import_files")):
+    if any(result.get(k) for k in ("inspect_job", "inspect_snapshot", "notify_log", "audit_log", "sys_log", "import_files")):
         logger.info("数据清理完成：%s", result)
     return result
 

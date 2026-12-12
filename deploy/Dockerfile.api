@@ -42,7 +42,7 @@ ENV APP_BUILD_INFO=${BUILD_INFO}
 # 非 root 运行
 RUN groupadd --system --gid 10001 dsj \
     && useradd --system --uid 10001 --gid dsj --home /app --shell /usr/sbin/nologin dsj \
-    && mkdir -p /app/data/files /app/logs \
+    && mkdir -p /app/data/files /app/logs /app/worker/logs \
     && chown -R dsj:dsj /app
 USER 10001
 

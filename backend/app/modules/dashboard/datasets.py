@@ -779,6 +779,13 @@ def _ds_dist_task_category(db: Session, user: CurrentUser, config: dict, start: 
 
 
 def _ds_rank_tasks(db: Session, user: CurrentUser, config: dict, start: date, end: date) -> dict[str, Any]:
+    """任务进度榜（按人）。
+
+    ⚠️ **口径修正（docs/24 §3，C 口径）**：历史实现按 `task.owner_id` 归集，而 `owner_id` 在建单时
+    等于 `assignee_id or 建单人`、之后基本不变 —— 运维任务普遍由「接收人建单、再拆步骤派给多人」，
+    于是这个榜统计的是**谁建的单**，真正干活的实施人（王五这类只做中间步骤的人）**完全不在榜上**，
+    完成数/超期数大面积失真。现在改为**承办人**归集（`host_user_ids_of`），一张单多人时每人各记一笔。
+    """
     columns = [
         {"key": "user_name", "label": "成员", "type": "text"},
         {"key": "total", "label": "任务数", "type": "number", "align": "right"},
@@ -789,36 +796,55 @@ def _ds_rank_tasks(db: Session, user: CurrentUser, config: dict, start: date, en
         return {"type": "table", "columns": columns, "rows": [], "meta": _meta(note="任务模块未就绪")}
     try:
         from app.modules.task.models import Task
+        from app.modules.task.service import host_user_ids_of, user_name_map
 
         start_utc = local_day_start_utc(start)
         top_n = int(config.get("top_n") or 10)
         scope_ids = _scope_user_ids(db, user)
-        stmt = select(Task.owner_id, Task.status, Task.due_at).where(Task.created_at >= start_utc)
+        stmt = select(Task.id, Task.status, Task.due_at).where(Task.created_at >= start_utc)
         if scope_ids is not None:
-            stmt = stmt.where(Task.owner_id.in_(scope_ids)) if scope_ids else stmt.where(Task.id.is_(None))
+            stmt = stmt.where(_task_scope_owner_clause(scope_ids)) if scope_ids else stmt.where(Task.id.is_(None))
         rows = db.execute(stmt).all()
+        hosts = host_user_ids_of(db, [int(r[0]) for r in rows])
     except Exception as exc:  # noqa: BLE001
         logger.debug("rank.tasks failed: %s", exc)
         return {"type": "table", "columns": columns, "rows": [], "meta": _meta()}
     now = now_utc()
     agg: dict[int, dict[str, int]] = {}
-    for owner_id, status, due_at in rows:
-        item = agg.setdefault(owner_id, {"total": 0, "done": 0, "overdue": 0})
-        item["total"] += 1
-        if status in ("resolved", "closed"):
-            item["done"] += 1
-        elif due_at is not None and due_at < now:
-            item["overdue"] += 1
+    for task_id, status, due_at in rows:
+        people = hosts.get(int(task_id)) or []
+        for uid in people:
+            item = agg.setdefault(int(uid), {"total": 0, "done": 0, "overdue": 0})
+            item["total"] += 1
+            if status in ("resolved", "closed"):
+                item["done"] += 1
+            elif due_at is not None and due_at < now:
+                item["overdue"] += 1
     names = {}
     try:
-        from app.modules.task.service import user_name_map
-
         names = user_name_map(db, agg.keys())
     except Exception:  # noqa: BLE001
         pass
     ranked = sorted(agg.items(), key=lambda x: (-x[1]["done"], x[1]["overdue"]))[:top_n]
     out_rows = [{"user_id": uid, "user_name": names.get(uid) or f"#{uid}", **v} for uid, v in ranked]
-    return {"type": "table", "columns": columns, "rows": out_rows, "meta": _meta()}
+    return {"type": "table", "columns": columns, "rows": out_rows, "meta": _meta(note="按承办人统计；多人协作的任务每人各计一次")}
+
+
+def _task_scope_owner_clause(scope_ids: list[int]):
+    """成员范围内的任务（责任人/处理人/主责/协作者任一命中）。
+
+    与 `task.service.scope_clause` 同义，但这里只需要「这些人的任务」这一个方向。
+    """
+    from app.modules.task.models import Task, TaskMember
+
+    member_ids = select(TaskMember.task_id).where(TaskMember.user_id.in_(scope_ids))
+    return or_(
+        Task.owner_id.in_(scope_ids),
+        Task.created_by.in_(scope_ids),
+        Task.received_by.in_(scope_ids),
+        Task.assignee_id.in_(scope_ids),
+        Task.id.in_(member_ids),
+    )
 
 
 def _ds_list_task(db: Session, user: CurrentUser, config: dict, start: date, end: date) -> dict[str, Any]:

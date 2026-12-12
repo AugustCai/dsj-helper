@@ -118,10 +118,12 @@ class TestCatalogContract:
 
     @pytest.mark.parametrize("role", ["leader", "operator"])
     def test_default_grants_cover_expected_pages(self, role):
-        """leader 覆盖全部业务页面；operator 例外（分类/规则/值班/全体大板/系统类不属默认职责）。"""
+        """leader 覆盖全部业务页面；operator 例外（分类/规则/值班/全体大板/任务看板/系统类不属默认职责）。"""
         granted = set(pd.ROLE_DEFAULT_CODES[role])
         # docs/22 §5.5：任务分类页面（原 task.template）只默认给 leader 只读查看，operator 不给
-        operator_exempt = {"task.category", "alert.rule", "ops.duty", "board.global"}
+        # docs/24 §3.3：任务看板（board.task）是**管理视角**，只给 leader + admin；
+        #   运维人员进来只会看到自己那几行（scope=team 直接 403），没有信息量
+        operator_exempt = {"task.category", "alert.rule", "ops.duty", "board.global", "board.task"}
         missing = [
             p.key
             for p in pd.PAGES

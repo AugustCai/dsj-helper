@@ -20,6 +20,26 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"
 
+    # ---- 日志落文件（docs/25 P2）----
+    # `LOG_DIR` 由 **compose 按容器分别注入**：api → /app/logs，worker → /app/worker/logs。
+    # 两个容器**绝不能共用同一目录/同一文件**：RotatingFileHandler 在 api 侧触发轮转时，
+    # worker 手里的句柄仍指向被改名的旧 inode → worker 日志写进旧文件或直接丢失，
+    # 表现为"按 trace_id 只能查到一半"。分目录是根上的解法。
+    LOG_TO_FILE: bool = False  # 生产在 .env 里置 true（开发保持 false：看控制台即可）
+    LOG_DIR: str = "./logs"  # 容器内为 /app/logs 或 /app/worker/logs
+    # 轮转**交给宿主机 logrotate**（copytruncate），Python 侧只用 WatchedFileHandler 感知文件被换。
+    # 下面两项仅供 logrotate 配置参考与运维核对，代码不据此轮转（避免"双轮转"互相覆盖）。
+    LOG_FILE_MAX_MB: int = 50
+    LOG_FILE_BACKUP: int = 7
+    # 是否把 WARNING+ 写入 sys_log 表（docs/25 P3，界面按 trace_id 查日志的数据源）。
+    # 表不存在时 handler 会自动失效并只在 stderr 提示——**不会**影响服务启动。
+    LOG_TO_DB: bool = True
+    # worker 是否也写 sys_log（默认 **False**，见 docs/25 §4.3.7）。
+    # worker 不是请求驱动的、trace_id 恒为 NULL，界面上按 trace_id 查不到；而它每小时跑一批任务，
+    # 与 api 的 2 个 worker 进程 **三方并发写同一张表** 只会添锁竞争。worker 的日志本来就在
+    # `/app/worker/logs/app.log`，排查直接看文件；确实要汇总进界面时把它打开即可。
+    LOG_TO_DB_WORKER: bool = False
+
     # ---- 系统库（复用已有 MySQL 8.4）----
     DB_HOST: str = "127.0.0.1"
     DB_PORT: int = 3306
@@ -71,6 +91,8 @@ class Settings(BaseSettings):
     RETENTION_JOB_DAYS: int = 30
     RETENTION_AUDIT_DAYS: int = 365
     RETENTION_NOTIFY_DAYS: int = 90
+    # 运行日志 sys_log（docs/25 P3）：7 天。价值密度随时间快速衰减，而写入频率远高于审计日志。
+    RETENTION_LOG_DAYS: int = 7
 
     # ---- AI（OpenAI 兼容）----
     AI_ENABLED: bool = False

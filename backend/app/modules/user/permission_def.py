@@ -99,6 +99,9 @@ PAGES: list[PageDef] = [
     PageDef("board.mine", "我的看板", "dashboard", "/board/mine", "board-mine", "数据看板", "DataAnalysis"),
     PageDef("board.project", "专项看板", "dashboard", "/board/projects", "board-projects", "数据看板", "DataAnalysis"),
     PageDef("board.global", "全体大板", "dashboard", "/board/global", "board-global", "数据看板", "DataBoard"),
+    # 任务看板（docs/24）：管理视角——组内「谁在干什么 / 谁超期 / 完成了多少」。
+    # 与另外三块的区别：那三块是**资源/预警/任务混合**的通用看板；这一块是**按人**的任务管理视图。
+    PageDef("board.task", "任务看板", "dashboard", "/board/task", "board-task", "数据看板", "Tickets"),
     # ---- 运维日历 ----
     PageDef("ops.calendar", "日历总览", "ops", "/ops/calendar", "ops-calendar", "运维日历", "Calendar"),
     PageDef("ops.leave", "请假与审核", "ops", "/ops/leaves", "ops-leaves", "运维日历", "Document"),
@@ -128,7 +131,17 @@ PAGES: list[PageDef] = [
     PageDef("sys.category", "分类与标签", "system", "/system/categories", "sys-categories", "系统管理", "CollectionTag"),
     PageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统管理", "Message"),
     PageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统管理", "MagicStick"),
-    PageDef("sys.audit", "审计日志", "system", "/system/audit", "sys-audit", "系统管理", "Tickets"),
+    # 审计日志（docs/25 第 18 轮）：**页面保留、不进侧栏（hidden_in_menu=True）**。
+    # 三个日志页合并成一个「系统日志」页（`sys.log`，三个 tab）。`sys.audit` 这个**页面**必须留着：
+    # ① `GET /audit-logs` 仍挂 `require_action("sys.audit.read")`，该动作的 `pages=("sys.audit",)`
+    #    要靠它对角色做级联授权，删了动作就悬空；
+    # ② 合并页的「审计日志」tab 用它判可见性（`auth.hasPage('sys.audit')`）。
+    # `hidden_in_menu=True` = 「有页面码、但不再对应侧栏菜单项」，与详情页同一语义
+    # （`_nav_key_of` 据此不生成菜单 key）。前端 `/system/audit` 仍保留一条重定向到合并页。
+    PageDef("sys.audit", "审计日志", "system", "/system/audit", "sys-audit", "系统管理", "Tickets", hidden_in_menu=True),
+    # 运行日志（docs/25 P3）：按 trace_id 查后端运行日志/异常堆栈，**默认只 admin**
+    # （含内部堆栈与库表名，给组长等于把生产内部结构摊开）
+    PageDef("sys.log", "系统日志", "system", "/system/logs", "sys-logs", "系统管理", "Document"),
     PageDef("sys.pref", "系统偏好", "system", "/system/preferences", "sys-prefs", "系统管理", "Setting"),
     # ---- 权限配置（新增，docs: 权限重构方案 §4.4）----
     PageDef("sys.perm", "权限配置", "system", "/system/access", "sys-access", "权限配置", "Lock"),
@@ -316,6 +329,10 @@ ACTIONS: list[ActionDef] = [
     _a("board.mine.layout", "编辑布局/增删组件", "board:layout", ("board.mine", "board.project")),
     _a("board.mine.delete", "删除看板", "board:delete", ("board.mine", "board.project")),
     _a("board.global.edit", "编辑全体大板", "board:global_edit", "board.global"),
+    # 任务看板（docs/24）：`view` 是只读码、由页面派生（不另授）；`export` 单独可授——
+    # 组长要给上级汇报才导出，运维人员装了入口也不该顺带拿到全员明细导出。
+    _a("board.task.view", "查看任务看板（团队视角）", "task_board:view", "board.task", "按人统计组内任务，只读", readonly=True),
+    _a("board.task.export", "导出任务看板", "task_board:export", "board.task", "导出为 Excel/CSV，含全员明细", readonly=True),
     # ------------------------------------------------------------------ 运维日历
     _a("ops.calendar.holiday", "维护节假日/调休", "calendar:manage", "ops.calendar"),
     _a("ops.calendar.import", "导入节假日", "calendar:import", "ops.calendar"),
@@ -358,6 +375,9 @@ ACTIONS: list[ActionDef] = [
     _a("sys.ai.write", "修改 AI 配置", "system:config", "sys.ai"),
     _a("sys.audit.read", "查看审计日志", "audit:view", "sys.audit"),
     _a("sys.audit.export", "导出审计日志", "audit:export", "sys.audit"),
+    # 运行日志（docs/25 P3）：只读。页面码与操作码同名不同层——
+    # `menu:sys.log` 控"能不能进这个页面"，`sys.log.read` 控"接口放不放行"，两者都要授。
+    _a("sys.log.read", "查看系统日志", "log:view", "sys.log", "按 trace_id 查运行异常与堆栈"),
     _a("sys.pref.write", "系统偏好", "system:config", "sys.pref"),
     # ------------------------------------------------------------------ 权限配置
     _a("sys.perm.grant", "角色授权编辑", "role:manage", "sys.perm", "保存后立即生效"),
@@ -464,6 +484,7 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("board.mine", sort=51, group_key="menu.board"),
     _leaf("board.project", sort=52, group_key="menu.board"),
     _leaf("board.global", sort=53, group_key="menu.board"),
+    _leaf("board.task", sort=54, group_key="menu.board"),
     # 运维日历
     _group("menu.ops", "运维日历", "Calendar", 60),
     _leaf("ops.calendar", sort=61, group_key="menu.ops"),
@@ -484,12 +505,26 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("sys.category", sort=94, group_key="menu.system"),
     _leaf("sys.notify", sort=95, group_key="menu.system"),
     _leaf("sys.ai", sort=96, group_key="menu.system"),
-    _leaf("sys.audit", sort=97, group_key="menu.system"),
-    _leaf("sys.pref", sort=98, group_key="menu.system"),
-    # 周报模板（docs/25 §7.6）：正文模板 / AI 提示词 / 生成时间
-    _leaf("sys.report_template", sort=99, group_key="menu.system"),
-    # 权限配置（顶层单项，故意不放进"系统管理"分组：便于单独授给权限管理员）
-    MenuDef(key="menu.sys.perm", title="权限配置", icon="Lock", page_key="sys.perm", sort=100),
+    # ⚠️ **`_leaf("sys.audit")` 已删除**（docs/25 第 18 轮：日志三页合并）。
+    # 侧边栏不再有「审计日志」入口，它的内容变成「系统日志 → 审计日志」tab。
+    # 页面 `sys.audit` 本身仍保留（见 PAGES 里的说明），只是不再对应菜单项。
+    # sort 97 由此空出，保持 98 起不动，避免影响管理员已调整过的顺序。
+    # 系统日志（docs/25 P3）：「系统管理」下，紧跟 AI 配置。
+    _leaf("sys.log", sort=98, group_key="menu.system"),
+    _leaf("sys.pref", sort=99, group_key="menu.system"),
+    # 周报模板（报告中心 docs/25 §7.6）：正文模板 / AI 提示词 / 生成时间
+    _leaf("sys.report_template", sort=100, group_key="menu.system"),
+    # 权限配置（第 17 轮：**移入「系统管理」分组**）。
+    # 理由：它和「用户与角色」「组织架构」一样都属于**系统管理员职责**，放在系统管理下才符合操作习惯
+    # （历史上是顶层单项，注释写着"故意不放进系统管理分组：便于单独授给权限管理员"）。
+    # ⚠️ **移动的是菜单位置，不是授权口径**：
+    #   - 它的可见性仍由**叶子自己的** `menu:sys.perm` 决定（`build_nav` 对叶子要求
+    #     "自己有权限 **且** 指向页面有页面码"），所以「进得了系统管理、但看不到权限配置」**依然成立**；
+    #   - 分组 `menu:system` 只按"自己有权限 **或** 任一子菜单可见"显示（`build_nav`），
+    #     因此把 `menu:sys.perm` 单独授给权限管理员、不授 `menu:system` 也能看到这一项。
+    #   - 老库的 `sys_menu.parent_menu_key` 由 `access_service.sync_catalog()` 按 `DEFAULT_NAV` 修正
+    #     （`is_dirty=1` 即管理员手工改过的行不会被覆盖）。
+    _leaf("sys.perm", sort=101, group_key="menu.system"),
 ]
 
 # ---- 台账叶子菜单（docs/23a §13.2：由 SPECS 生成式展开）----
@@ -666,6 +701,7 @@ ALIASES: dict[str, tuple[str, ...]] = {
     menu_code("menu.sys.notify"): ("system:config",),
     menu_code("menu.sys.ai"): ("system:config", "ai:config"),
     menu_code("menu.sys.audit"): ("audit:view",),
+    menu_code("menu.sys.log"): ("log:view",),
     menu_code("menu.sys.pref"): ("system:config",),
     menu_code("menu.sys.perm"): ("role:manage",),
     menu_code("menu.sys.perm"): ("role:manage",),
@@ -694,6 +730,9 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "board:global_edit": ("board:global:edit",),
     "calendar:import": ("calendar:manage",),
     "audit:export": ("audit:view",),
+    # 系统日志（docs/25 P3）：**故意不给别名**。它默认只授 admin，
+    # 若给 `log:view` 挂别名，老库里持有某个宽泛老码的 leader 升级后会**凭空获得**看生产堆栈的权限。
+    "log:view": (),
     "applink:view": ("applink:manage",),  # 有维护权的必然能看
     "proj_list:view": ("project:write",),
     "project:create": ("project:write",),
@@ -807,12 +846,19 @@ _DANGEROUS_CODES = {
     "ai:view",
     "audit:view",
     "audit:export",
+    "log:view",
     "access:preview",
     "system:config",
     "datasource:read",
 }
 
-_SYS_PAGE_KEYS = {"sys.user", "sys.org", "sys.datasource", "sys.category", "sys.notify", "sys.ai", "sys.audit", "sys.pref", "sys.perm", "sys.report_template"}
+# 合并 feat-task-board（docs/25 系统日志）与报告中心（docs/25 周报模板）后的并集：
+# `sys.log` 来自日志改造，`sys.report_template` 来自报告中心，两者都要在集合里，
+# 否则「系统管理」下新增的页面不会被默认授权口径覆盖到。
+_SYS_PAGE_KEYS = {
+    "sys.user", "sys.org", "sys.datasource", "sys.category", "sys.notify",
+    "sys.ai", "sys.audit", "sys.log", "sys.pref", "sys.perm", "sys.report_template",
+}
 
 # 「系统管理 / 权限配置」相关权限码：**默认只给 admin**（Q7 确认）。
 # 从默认授权里剔除，避免"随版本新增一个系统页，内置角色自动拿到"的越权默认值。
@@ -825,6 +871,9 @@ SYS_ONLY_CODES: set[str] = {
     "ai:config",
     "audit:view",
     "audit:export",
+    # 系统日志（docs/25 P3）：**默认只给 admin**。堆栈里有表名、SQL、内部路径与三方地址，
+    # 给组长等于把生产内部结构摊开；确需可单独授权。
+    "log:view",
     "user:manage",
     "role:manage",
     "org:manage",
@@ -861,7 +910,10 @@ _SHARED_PAGE_KEYS = (
     + [_s.page_key for _s in _LEDGER_SPECS]
 )
 
-_LEADER_ONLY_PAGE_KEYS: list[str] = []
+# 任务看板（docs/24）是**管理视角**：只给组长与管理员，不进 `_SHARED_PAGE_KEYS`。
+# 运维人员进来只会看到自己那几行（scope=team 直接 403），没有信息量，反而多一个点进去报错的入口。
+# `task_board:view/export` 由本页面派生（view 只读恒授、export 随之一起，见 `_action_codes_for`）。
+_LEADER_ONLY_PAGE_KEYS: list[str] = ["board.task"]
 _OPERATOR_PAGE_KEYS: list[str] = [
     k
     for k in _SHARED_PAGE_KEYS

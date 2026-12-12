@@ -44,6 +44,8 @@ const routes: RouteRecordRaw[] = [
       { path: 'board/mine', name: 'board-mine', component: () => import('@/views/board/BoardView.vue'), meta: { title: '我的看板', page_key: 'board.mine' } },
       { path: 'board/projects', name: 'board-projects', component: () => import('@/views/board/ProjectBoardView.vue'), meta: { title: '专项看板', page_key: 'board.project' } },
       { path: 'board/global', name: 'board-global', component: () => import('@/views/board/GlobalBoardView.vue'), meta: { title: '全体大板', page_key: 'board.global' } },
+      // 任务看板（docs/24）：管理视角——组内谁在干什么 / 谁超期 / 完成多少。默认只授 leader + admin。
+      { path: 'board/task', name: 'board-task', component: () => import('@/views/board/TaskBoardView.vue'), meta: { title: '任务看板', page_key: 'board.task' } },
       // 任务分类（docs/22 §5.1：原「任务模板」页升级而来；页面码 task.category）
       // 旧路径 /task/templates 保留重定向，避免收藏/旧链接 404
       { path: 'task/categories', name: 'task-categories', component: () => import('@/views/task/CategoryView.vue'), meta: { title: '任务分类', parent: '/task/list', page_key: 'task.category' } },
@@ -73,7 +75,12 @@ const routes: RouteRecordRaw[] = [
       { path: 'system/categories', name: 'sys-categories', component: () => import('@/views/system/CategoryView.vue'), meta: { title: '分类与标签', page_key: 'sys.category' } },
       { path: 'system/notify', name: 'sys-notify', component: () => import('@/views/system/NotifyView.vue'), meta: { title: '通知配置', page_key: 'sys.notify' } },
       { path: 'system/ai', name: 'sys-ai', component: () => import('@/views/system/AiView.vue'), meta: { title: 'AI 配置', page_key: 'sys.ai' } },
-      { path: 'system/audit', name: 'sys-audit', component: () => import('@/views/system/AuditView.vue'), meta: { title: '审计日志', page_key: 'sys.audit' } },
+      // 系统日志（docs/25 合并页）：运行日志 / 审计日志 / AI 调用日志 三个 tab。
+      // ⚠️ `system/audit` 路由**已删除**（原「审计日志」独立页并入本页 tab）。
+      //    老书签 /system/audit 会落到 404——这里保留一条**重定向**，
+      //    指向合并页并带上 tab 参数，避免用户丢入口（见下）。
+      { path: 'system/logs', name: 'sys-logs', component: () => import('@/views/system/LogsView.vue'), meta: { title: '系统日志', page_key: 'sys.log' } },
+      { path: 'system/audit', redirect: { path: '/system/logs', query: { tab: 'audit' } } },
       { path: 'system/preferences', name: 'sys-prefs', component: () => import('@/views/system/PreferenceView.vue'), meta: { title: '系统偏好', page_key: 'sys.pref' } },
       // 周报模板（docs/25 §7.6）：正文模板 / AI 提示词 / 生成时间（星期几 + 几点）
       { path: 'system/report-template', name: 'sys-report-template', component: () => import('@/views/system/ReportTemplateView.vue'), meta: { title: '周报模板', page_key: 'sys.report_template' } },

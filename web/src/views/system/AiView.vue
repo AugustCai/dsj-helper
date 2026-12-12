@@ -1,20 +1,24 @@
 <template>
-  <PageContainer title="AI 配置" sub="用于「转任务」自动生成任务初稿、任务正文润色、图片识别建任务">
+  <PageContainer title="AI 配置" sub="模型服务、连通测试与各功能的提示词">
     <template #actions>
-      <el-button :icon="Refresh" :loading="loading" @click="load">重载</el-button>
-      <el-button type="primary" :loading="saving" :disabled="!canEdit" @click="save">保存配置</el-button>
+      <el-button v-if="tab === 'service'" :icon="Refresh" :loading="loading" @click="load">重载</el-button>
+      <el-button v-if="tab === 'service'" type="primary" :loading="saving" :disabled="!canEdit" @click="save">保存配置</el-button>
     </template>
 
-    <div class="layout">
-      <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">模型服务</h3>
-          <div class="flex gap-8">
-            <el-tag v-if="cfg.enabled" size="small" type="success" effect="plain">已启用</el-tag>
-            <el-switch v-model="cfg.enabled" :disabled="!canEdit" />
-          </div>
-        </div>
-        <el-form label-width="120px" class="form">
+    <!-- docs/26：提示词成为「AI 配置」的第二个 tab，管理员可直接编辑 -->
+    <div class="card tab-card">
+      <el-tabs v-model="tab">
+        <el-tab-pane label="模型服务" name="service">
+          <div class="layout">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">模型服务</h3>
+                <div class="flex gap-8">
+                  <el-tag v-if="cfg.enabled" size="small" type="success" effect="plain">已启用</el-tag>
+                  <el-switch v-model="cfg.enabled" :disabled="!canEdit" />
+                </div>
+              </div>
+              <el-form label-width="120px" class="form">
           <el-form-item label="Provider">
             <el-radio-group v-model="cfg.provider" :disabled="!canEdit">
               <el-radio-button v-for="opt in providerOptions" :key="opt.value" :value="opt.value">
@@ -122,126 +126,16 @@
         </div>
       </div>
 
-      <!-- 调用日志 -->
-      <div class="card log-card">
-        <div class="card-head">
-          <h3 class="card-title">调用日志</h3>
-          <div class="head-extra">
-            <el-select v-model="logQuery.scene" placeholder="场景" clearable size="small" style="width: 130px" @change="reloadLogs">
-              <el-option v-for="s in scenes" :key="s.value" :label="`${s.label}（${s.count}）`" :value="s.value" />
-            </el-select>
-            <el-select v-model="logQuery.status" placeholder="状态" clearable size="small" style="width: 100px" @change="reloadLogs">
-              <el-option label="成功" value="success" />
-              <el-option label="失败" value="failed" />
-              <el-option label="已降级" value="degraded" />
-              <el-option label="未调用" value="skipped" />
-            </el-select>
-            <el-button size="small" :icon="Refresh" :loading="logLoading" @click="reloadLogs" />
           </div>
-        </div>
-        <div class="log-stats text-12 text-3">
-          近 7 天：调用 {{ aiStats.calls ?? '-' }} 次
-          · 成功率 {{ pctText(aiStats.success_rate) }}
-          · 平均耗时 {{ aiStats.avg_latency_ms != null ? Math.round(aiStats.avg_latency_ms) + ' ms' : '-' }}
-          · tokens {{ aiStats.total_tokens != null ? fmtCompactNumber(aiStats.total_tokens) : '-' }}
-          <el-tag v-if="aiStats.skipped" size="small" type="info" effect="plain" class="ml-8">未调用 {{ aiStats.skipped }}</el-tag>
-          <el-tag v-if="aiStats.degraded" size="small" type="warning" effect="plain" class="ml-8">降级 {{ aiStats.degraded }}</el-tag>
-        </div>
-        <el-table v-loading="logLoading" :data="logs" size="small" empty-text="暂无调用记录" @row-click="(r: any) => openLog(r)">
-          <el-table-column label="时间" width="132">
-            <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
-          </el-table-column>
-          <el-table-column label="场景" width="104">
-            <template #default="{ row }">
-              <el-tag size="small" effect="plain">{{ row.scene_label || sceneLabel(row.scene || row.biz_type) }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="76">
-            <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.status)">{{ row.status_label || statusLabel(row.status) }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="耗时(ms)" width="86" align="right">
-            <template #default="{ row }">
-              <span class="num">{{ row.duration_ms != null && row.duration_ms > 0 ? row.duration_ms : '-' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="tokens" width="96" align="right">
-            <template #default="{ row }">
-              <span class="num">
-                {{ row.total_tokens ? (row.tokens_estimated ? '≈' : '') + row.total_tokens : '-' }}
-              </span>
-            </template>
-          </el-table-column>
-          <el-table-column label="模型" min-width="110" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.model || '-' }}</template>
-          </el-table-column>
-          <el-table-column label="用户" width="84" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.user_name || '-' }}</template>
-          </el-table-column>
-        </el-table>
-        <div class="pager">
-          <el-pagination
-            v-model:current-page="logQuery.page"
-            :page-size="10"
-            :total="logTotal"
-            layout="prev, pager, next, total"
-            small
-            background
-            @current-change="loadLogs"
-          />
-        </div>
-      </div>
+        </el-tab-pane>
+
+        <el-tab-pane label="提示词" name="prompts">
+          <AiPromptPanel v-if="tab === 'prompts'" />
+        </el-tab-pane>
+      </el-tabs>
     </div>
-
-    <!-- 日志详情 -->
-    <el-drawer v-model="logVisible" title="AI 调用详情" size="680px">
-      <div v-loading="logDetailLoading">
-        <template v-if="logDetail">
-          <el-descriptions :column="2" border size="small">
-            <el-descriptions-item label="时间">{{ fmtTimeSec(logDetail.created_at) }}</el-descriptions-item>
-            <el-descriptions-item label="场景">
-              {{ logDetail.scene_label || sceneLabel(logDetail.scene || logDetail.biz_type) }}
-              <span class="text-12 text-3">{{ logDetail.biz_id ? `#${logDetail.biz_id}` : '' }}</span>
-            </el-descriptions-item>
-            <el-descriptions-item label="模型">{{ logDetail.model || cfg.model || '-' }}</el-descriptions-item>
-            <el-descriptions-item label="Provider">{{ providerLabel(logDetail.provider) }}</el-descriptions-item>
-            <el-descriptions-item label="调用耗时">
-              {{ logDetail.duration_ms != null && logDetail.duration_ms > 0 ? `${logDetail.duration_ms} ms` : '-' }}
-            </el-descriptions-item>
-            <el-descriptions-item label="状态">
-              <el-tag size="small" :type="statusType(logDetail.status)">{{ logDetail.status_label || statusLabel(logDetail.status) }}</el-tag>
-            </el-descriptions-item>
-            <el-descriptions-item label="温度">
-              {{ logDetail.temperature != null ? logDetail.temperature : '未记录（本次改动前的历史记录）' }}
-            </el-descriptions-item>
-            <el-descriptions-item label="最大输出">
-              {{ logDetail.max_tokens != null ? logDetail.max_tokens.toLocaleString('en-US') + ' tokens' : '-' }}
-            </el-descriptions-item>
-            <el-descriptions-item label="tokens">
-              <span class="num">
-                {{ logDetail.total_tokens || '-' }}
-                （输入 {{ logDetail.prompt_tokens ?? '-' }} / 输出 {{ logDetail.completion_tokens ?? '-' }}）
-                <el-tag v-if="logDetail.tokens_estimated" size="small" type="info" effect="plain">估算</el-tag>
-              </span>
-            </el-descriptions-item>
-            <el-descriptions-item label="用户">{{ logDetail.user_name || '-' }}</el-descriptions-item>
-          </el-descriptions>
-
-          <div v-if="logDetail.error" class="err-box">
-            <el-icon><WarningFilled /></el-icon>
-            <span>{{ logDetail.error }}</span>
-          </div>
-
-          <h4 class="sub-title">提示词</h4>
-          <pre class="code-block">{{ logDetail.prompt || '（本次调用未记录提示词；该功能上线前的历史记录没有快照）' }}</pre>
-          <h4 class="sub-title">响应</h4>
-          <pre class="code-block">{{ logDetail.response || logDetail.error || '（本次调用未记录响应）' }}</pre>
-        </template>
-        <StateTag v-else-if="!logDetailLoading" state="unknown" text="记录不存在或已清理" />
-      </div>
-    </el-drawer>
   </PageContainer>
+
 </template>
 
 <script setup lang="ts">
@@ -249,14 +143,16 @@ import { CircleCheckFilled, CircleCloseFilled, Refresh, View, WarningFilled } fr
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 
-import { get, post, put, safeGet, safePage } from '@/api/http'
+import { post, put, safeGet } from '@/api/http'
+import AiPromptPanel from '@/components/system/AiPromptPanel.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
-import StateTag from '@/components/common/StateTag.vue'
 import { useAuthStore } from '@/stores/auth'
-import { fmtTime, fmtTimeSec } from '@/utils/format'
 
 const auth = useAuthStore()
 const canEdit = computed(() => auth.has('system:config') || auth.isAdmin)
+
+/** tab：模型服务 / 提示词（docs/26：提示词并入 AI 配置，管理员可改） */
+const tab = ref<'service' | 'prompts'>('service')
 
 /** 最大输出长度硬上限：256M tokens（后端 AiConfigIn.max_tokens le=268435456） */
 const MAX_TOKENS_LIMIT = 256 * 1024 * 1024
@@ -445,8 +341,9 @@ async function doTest() {
       total_tokens: (res?.prompt_tokens ?? 0) + (res?.completion_tokens ?? 0) || null,
       reply: res?.reply || res?.content || res?.output || res?.message || '（无返回内容）',
     }
-    loadLogs()
-    refreshStats()
+    // 调用日志已并入「系统日志」页（docs/25 合并页），这里不再刷新它——
+    // 需要看刚这次测试的结果，去「系统日志 → AI 调用日志」。
+    adminRefreshLogHint()
   } catch (e: any) {
     testResult.value = { ok: false, message: e?.response?.data?.message || e?.message || '调用失败' }
   } finally {
@@ -454,99 +351,12 @@ async function doTest() {
   }
 }
 
-// ---------- 日志 ----------
-const logs = ref<any[]>([])
-const logTotal = ref(0)
-const logLoading = ref(false)
-const logQuery = reactive<any>({ page: 1, page_size: 10, status: undefined, scene: undefined })
-const scenes = ref<Array<{ value: string; label: string; count: number }>>([])
-const aiStats = ref<any>({})
-const logVisible = ref(false)
-const logDetail = ref<any>(null)
-const logDetailLoading = ref(false)
-
-const SCENE_LABELS: Record<string, string> = {
-  task_generate: '任务生成',
-  task_polish: '任务润色',
-  task_summary: '任务摘要',
-  image_recognize: '图片识别',
-  image_task_generate: '图片建任务',
-  report: '报告叙述',
-  chat: '对话',
-  ai_test: '连通测试',
-  test: '连通测试',
-  generate: '生成',
-  polish: '润色',
+/** 测试成功后的引导（日志不在本页了，避免用户以为"日志没记录"） */
+function adminRefreshLogHint() {
+  ElMessage.info('本次调用已写入调用日志，可在「系统日志 → AI 调用日志」查看')
 }
 
-function sceneLabel(s?: string) {
-  return SCENE_LABELS[s || ''] || s || '-'
-}
-
-function statusLabel(s?: string) {
-  const map: Record<string, string> = { success: '成功', failed: '失败', degraded: '已降级', skipped: '未调用' }
-  return map[s || ''] || s || '-'
-}
-
-function statusType(s?: string) {
-  if (s === 'success') return 'success'
-  if (s === 'failed') return 'danger'
-  if (s === 'degraded') return 'warning'
-  return 'info'
-}
-
-function pctText(v: any) {
-  if (v == null) return '-'
-  const n = Number(v)
-  return `${(n <= 1 ? n * 100 : n).toFixed(1)}%`
-}
-
-async function loadLogs() {
-  logLoading.value = true
-  try {
-    const res = await safePage<any>('/system/ai-logs', { ...logQuery })
-    logs.value = res.items || []
-    logTotal.value = res.total || 0
-  } finally {
-    logLoading.value = false
-  }
-}
-
-async function loadScenes() {
-  const res = await safeGet<any[]>('/system/ai-logs/scenes', undefined, [])
-  if (Array.isArray(res) && res.length) scenes.value = res
-}
-
-async function refreshStats() {
-  aiStats.value = await safeGet<any>('/system/ai-logs/stats', { days: 7 }, {})
-}
-
-function reloadLogs() {
-  logQuery.page = 1
-  loadLogs()
-}
-
-/** 点行 → 拉详情（列表只有摘要，提示词/响应全文在详情接口） */
-async function openLog(row: any) {
-  logDetail.value = row
-  logVisible.value = true
-  if (!row?.id) return
-  logDetailLoading.value = true
-  try {
-    logDetail.value = await get<any>(`/system/ai-logs/${row.id}`, undefined, true)
-  } catch {
-    logDetail.value = row // 详情失败时至少展示列表摘要
-  } finally {
-    logDetailLoading.value = false
-  }
-}
-
-onMounted(async () => {
-  await load()
-  loadLogs()
-  loadScenes()
-  refreshStats()
-})
+onMounted(load)
 </script>
 
 <style scoped lang="scss">
@@ -564,18 +374,9 @@ onMounted(async () => {
   &.fail { background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; }
   .reply { margin-top: 4px; white-space: pre-wrap; line-height: 18px; max-height: 160px; overflow: auto; }
 }
-.log-card { position: sticky; top: 8px; }
-.log-stats { margin-bottom: 8px; }
-.sub-title { font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
 .temp-row { display: flex; align-items: center; gap: 12px; }
 .temp-input { width: 110px; }
 .tokens-row { display: flex; align-items: center; gap: 8px; }
 .tokens-input { width: 180px; }
-.err-box {
-  margin-top: 10px; display: flex; gap: 6px; align-items: flex-start;
-  padding: 8px 10px; border-radius: var(--dsj-radius-sm); font-size: 12px; line-height: 18px;
-  background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; word-break: break-all;
-}
-:deep(.el-table__row) { cursor: pointer; }
-@media (max-width: 1400px) { .layout { grid-template-columns: minmax(0, 1fr); } .log-card { position: static; } }
+@media (max-width: 1400px) { .layout { grid-template-columns: minmax(0, 1fr); }  }
 </style>

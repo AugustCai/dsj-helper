@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.core.storage import get_store
 from app.modules.ai import provider as ai_provider
+from app.modules.ai.prompt_registry import get_prompt
 from app.modules.ai import service as ai_service  # noqa: F401  （保持与其它 ai 子模块一致的默认提示词目录）
 
 logger = get_logger(__name__)
@@ -32,32 +33,7 @@ SUPPORTED_IMAGE_MIME = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_COUNT = 5
 
-SYSTEM_PROMPT_IMAGE = """你是资深大数据/数据平台运维工程师，负责把【图片里的问题反馈】整理成结构化运维任务信息。
-
-输入是一张或多张图片，通常是：
-- 聊天记录截图（群聊/私聊，有人反馈数据问题）；
-- 报错截图、监控告警截图、日志截图、数据核对表格截图。
-
-请严格按 JSON 输出（不要输出任何多余文字、不要加代码围栏），字段如下：
-{
-  "kind": "chat | error_screenshot | monitor | table | other",
-  "reporter": "反馈人的昵称/姓名（图片里能看到谁说的就填谁；看不到就填空字符串）",
-  "reported_at": "反馈时间，格式 YYYY-MM-DD HH:mm（图片里有就照抄，没有就空字符串）",
-  "problem": "一句话问题摘要",
-  "detail": "问题详细经过（尽量还原原文，可多行）",
-  "category": "data_missing | data_wrong | data_delay | job_failed | perf | permission | other",
-  "priority": "P1 | P2 | P3",
-  "related_tables": ["图片中出现的库名.表名 / 主题名 / 任务名，没有就空数组"],
-  "expected": "反馈人期望的结果（如：什么时候要恢复），没有就空字符串",
-  "confidence": 0.0
-}
-
-要求：
-1. **只依据图片中真实可见的内容**，不要编造人名、表名、时间；看不清的字段留空字符串；
-2. `priority` 判断：生产数据完全不可用/影响关键报表 = P1；部分数据异常/时效延迟 = P2；小问题/咨询 = P3；
-3. `detail` 要保留聊天的先后顺序（谁说了什么），便于复盘；
-4. `confidence` 用 0~1 表示你对识别结果的把握。
-"""
+# 提示词已迁到 prompt_registry.PROMPT_IMAGE_RECOGNIZE（docs/26）
 
 
 def _item_key(text: str, fallback: int) -> str:
@@ -87,8 +63,11 @@ def _load_image(db: Session, file_id: int) -> tuple[bytes, str]:
     return data, mime
 
 
-def _build_vision_messages(images: list[tuple[bytes, str, str]]) -> list[dict[str, Any]]:
-    """images: [(bytes, mime, label)]。"""
+def _build_vision_messages(db: Any, images: list[tuple[bytes, str, str]]) -> list[dict[str, Any]]:
+    """images: [(bytes, mime, label)]。
+
+    `db` 只用于取提示词（docs/26：管理员可在「AI 配置 → 提示词」改识别提示词）。
+    """
     parts: list[dict[str, Any]] = [
         {"type": "text", "text": "下面是问题反馈图片，请按要求输出 JSON。每张图片前有编号说明，输出 JSON 时可在对应字段用 [[ITEM_n]] 标注来源。"}
     ]
@@ -97,7 +76,7 @@ def _build_vision_messages(images: list[tuple[bytes, str, str]]) -> list[dict[st
         b64 = base64.b64encode(data).decode("ascii")
         parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}", "detail": "high"}})
     return [
-        {"role": "system", "content": SYSTEM_PROMPT_IMAGE},
+        {"role": "system", "content": get_prompt(db, BIZ_IMAGE_RECOGNIZE)},
         {"role": "user", "content": parts},
     ]
 
@@ -173,7 +152,7 @@ async def recognize(
         data, mime = _load_image(db, fid)
         images.append((data, mime, f"file_id={fid}"))
 
-    messages = _build_vision_messages(images)
+    messages = _build_vision_messages(db, images)
     if hint:
         # 用户补充的上下文（如"这是我们交易群的聊天记录"）
         messages.append({"role": "user", "content": f"补充说明：{hint}"})

@@ -1,5 +1,11 @@
+<!--
+  审计日志面板（从 AuditView.vue 抽出，docs/25 合并页用）。
+
+  **只拆外壳，逻辑零改动**：PageContainer 由合并页 LogsView 提供，
+  这里只负责筛选栏 + 表格 + 详情抽屉，避免"两个页面各写一套审计查询"。
+-->
 <template>
-  <PageContainer title="审计日志" sub="记录登录、配置变更、资源与任务的关键操作">
+  <div class="audit-log-panel">
     <div class="toolbar">
       <el-select v-model="q.actor_id" placeholder="操作人" clearable filterable style="width: 140px" @change="reload">
         <el-option v-for="u in users" :key="u.id" :label="u.display_name" :value="u.id" />
@@ -147,7 +153,7 @@
       </template>
       <EmptyState v-else description="加载中…" />
     </el-drawer>
-  </PageContainer>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -159,7 +165,6 @@ import { safeGet } from '@/api/http'
 import { fetchUserOptions } from '@/api/users'
 import CopyText from '@/components/common/CopyText.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import PageContainer from '@/components/common/PageContainer.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useListQuery } from '@/utils/composables'
 import { downloadText, queryToForm, toCsv } from '@/utils/common'

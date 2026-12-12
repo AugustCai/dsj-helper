@@ -22,7 +22,13 @@ from app.core.timeutil import as_iso, now_utc
 from app.db.session import get_db
 from app.modules.audit import service
 from app.modules.audit.models import AuditLog, SystemConfig
-from app.modules.audit.schemas import AuditLogOut, ConfigItemOut, PreferencesIn, PreferencesOut
+from app.modules.audit.schemas import (
+    AuditLogOut,
+    ConfigItemOut,
+    PreferencesIn,
+    PreferencesOut,
+    TraceTimelineOut,
+)
 
 router = APIRouter()
 
@@ -36,6 +42,7 @@ PREF_DEFAULT: dict[str, Any] = {
     "retain_job_days": 30,
     "retain_audit_days": 365,
     "retain_notify_days": 90,
+    "retain_log_days": 7,
     "default_page_size": 20,
     "resources_page_size": 50,
 }
@@ -47,6 +54,7 @@ PREF_DESCRIPTION = {
     "retain_job_days": "检查任务保留天数",
     "retain_audit_days": "审计日志保留天数",
     "retain_notify_days": "通知记录保留天数",
+    "retain_log_days": "系统日志保留天数",
     "default_page_size": "列表默认每页条数",
     "resources_page_size": "资源列表默认每页条数",
 }
@@ -94,6 +102,91 @@ def list_audit_logs(
 @router.get("/audit-logs/actions", response_model=list[str])
 def list_audit_actions(db: Session = Depends(get_db), _: CurrentUser = Depends(require_action("sys.audit.read"))):
     return service.list_actions(db)
+
+
+# ====================================================================== 运行日志（docs/25 P3）
+# ⚠️ 路由顺序（本项目硬约束）：**静态子路径必须全部排在 /audit-logs/{log_id} 之外**——
+# 这里用的是另一个前缀 `/system/logs`，不与 `{log_id}` 冲突；但 `/system/logs/{id}`
+# 必须排在 `/system/logs/recent` / `/system/logs/trace/{trace_id}` **之后**，否则
+# `recent` 会被当成 id 解析 → 422。
+@router.get("/system/logs", response_model=dict)
+def list_sys_logs(
+    trace_id: str | None = None,
+    level: str | None = None,
+    keyword: str | None = None,
+    path: str | None = None,
+    from_time: datetime | None = Query(default=None, alias="from"),
+    to_time: datetime | None = Query(default=None, alias="to"),
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "-created_at",
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("sys.log.read")),
+):
+    """查运行日志。`trace_id` 支持**直接粘贴整段错误文本**（自动抽取 16 位 hex）。"""
+    from app.core.timeutil import to_utc
+
+    params = parse_page(page, page_size, sort)
+    wanted = service.extract_trace_id(trace_id)
+    if trace_id and not wanted:
+        # 粘贴了内容但抽不出 ID：这是"查错了"而不是"没数据"，要明确告诉用户，
+        # 否则界面显示空列表，用户以为日志真的没有（实测最容易踩的坑）。
+        raise validation_error("没能从输入中识别出 trace_id（应为 16 位十六进制字符），请重新复制错误编号")
+    items, total = service.query_sys_log(
+        db,
+        trace_id=wanted,
+        level=level,
+        keyword=keyword,
+        path=path,
+        from_dt=to_utc(from_time) if from_time else None,
+        to_dt=to_utc(to_time) if to_time else None,
+        page=params.page,
+        page_size=params.page_size,
+        sort=params.sort,
+    )
+    # 审计：谁查了日志、查了哪条 trace（docs/25 §4.3.6）
+    service.record(
+        db,
+        user=current,
+        action="system.log.query",
+        target_type="sys_log",
+        target_id=wanted or "",
+        extra={"trace_id": wanted, "level": level, "keyword": keyword, "total": total},
+    )
+    db.commit()
+    return make_page(items, total, params)
+
+
+@router.get("/system/logs/trace/{trace_id}", response_model=TraceTimelineOut)
+def get_sys_log_trace(
+    trace_id: str,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("sys.log.read")),
+):
+    """某次请求的完整链路（按时间正序），用于"这次请求到底发生了什么"。"""
+    wanted = service.extract_trace_id(trace_id) or trace_id.strip()
+    payload = service.trace_timeline(db, wanted)
+    service.record(
+        db,
+        user=current,
+        action="system.log.query",
+        target_type="sys_log",
+        target_id=wanted,
+        extra={"trace_id": wanted, "mode": "timeline", "total": payload["total"]},
+    )
+    db.commit()
+    return payload
+
+
+@router.get("/system/logs/meta", response_model=dict)
+def get_sys_log_meta(_: CurrentUser = Depends(require_action("sys.log.read"))):
+    """日志页面的下拉项与后端自身状态（含"为什么写不进表"）。"""
+    from app.core.logging import db_handler_status
+
+    return {
+        "levels": list(service.LOG_LEVELS),
+        "db_handler_disabled_reason": db_handler_status(),
+    }
 
 
 @router.get("/audit-logs/{log_id}", response_model=AuditLogOut)

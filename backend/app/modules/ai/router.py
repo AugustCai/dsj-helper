@@ -109,6 +109,131 @@ async def test_ai_config(
     return result
 
 
+class AiPromptIn(BaseModel):
+    """编辑一段提示词。
+
+    `text` 为空/纯空白/与出厂默认完全一致 → **回到出厂默认**（删掉覆盖行），
+    因此"清空并保存"天然等价于"恢复默认"，不需要额外状态字段。
+    """
+
+    text: str | None = Field(default=None, description="新提示词；留空即恢复出厂默认")
+
+
+@router.get("/system/ai-prompts")
+def list_ai_prompts(
+    only_customized: bool = False,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_action("sys.ai.read")),
+) -> dict[str, Any]:
+    """全部提示词（出厂默认 + 当前值 + 是否已自定义）。静态路径，必须先于任何 `{key}` 规则声明。"""
+    from app.modules.ai import prompt_registry
+
+    items = prompt_registry.list_prompts(db, only_customized=only_customized)
+    return {"items": items, "total": len(items), "customized": sum(1 for i in items if i["customized"])}
+
+
+@router.get("/system/ai-prompts/{key}")
+def get_ai_prompt(
+    key: str,
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_action("sys.ai.read")),
+):
+    return _prompt_or_404(db, key)
+
+
+@router.put("/system/ai-prompts/{key}")
+def update_ai_prompt(
+    key: str,
+    payload: AiPromptIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_admin),
+) -> dict[str, Any]:
+    """保存一段提示词（仅管理员）。保存后**下一次 AI 调用即生效**（无缓存层）。"""
+    from app.modules.ai import prompt_registry
+
+    before = prompt_registry.get_prompt_detail(db, key)
+    if before is None:
+        from app.core.errors import not_found
+
+        raise not_found(f"提示词 {key}")
+
+    customized = prompt_registry.set_prompt(db, key, payload.text, user_id=current.id)
+    after = prompt_registry.get_prompt_detail(db, key)
+    try:
+        from app.modules.audit.service import record as audit_record
+
+        audit_record(
+            db,
+            user=current,
+            action="system.ai_prompt",
+            target_type="system_config",
+            target_id=prompt_registry.config_key(key),
+            # 提示词正文可能很长，审计里只留摘要 + 长度，全文在 system_config 里可查
+            before={"customized": before["customized"], "length": len(before["current"] or "")},
+            after={"customized": customized, "length": len(after["current"] or "")},
+        )
+    except Exception:  # noqa: BLE001 - 审计失败不影响保存
+        pass
+    db.commit()
+    return after
+
+
+@router.post("/system/ai-prompts/{key}/reset")
+def reset_ai_prompt(
+    key: str,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_admin),
+) -> dict[str, Any]:
+    """恢复某段的出厂默认。"""
+    from app.modules.ai import prompt_registry
+
+    if prompt_registry.get_prompt_detail(db, key) is None:
+        from app.core.errors import not_found
+
+        raise not_found(f"提示词 {key}")
+    prompt_registry.reset_prompt(db, key)
+    try:
+        from app.modules.audit.service import record as audit_record
+
+        audit_record(
+            db,
+            user=current,
+            action="system.ai_prompt.reset",
+            target_type="system_config",
+            target_id=prompt_registry.config_key(key),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    db.commit()
+    return prompt_registry.get_prompt_detail(db, key)
+
+
+@router.post("/system/ai-prompts/reset-all")
+def reset_all_ai_prompts(db: Session = Depends(get_db), current: CurrentUser = Depends(require_admin)) -> dict[str, Any]:
+    """恢复**全部**提示词为出厂默认（危险操作：清掉所有自定义）。"""
+    from app.modules.ai import prompt_registry
+
+    n = prompt_registry.reset_all_prompts(db)
+    try:
+        from app.modules.audit.service import record as audit_record
+
+        audit_record(db, user=current, action="system.ai_prompt.reset_all", target_type="system_config", target_id="prompt.*", after={"removed": n})
+    except Exception:  # noqa: BLE001
+        pass
+    db.commit()
+    return {"removed": n, "items": prompt_registry.list_prompts(db)}
+
+
+def _prompt_or_404(db: Session, key: str) -> dict[str, Any]:
+    from app.core.errors import not_found
+    from app.modules.ai import prompt_registry
+
+    detail = prompt_registry.get_prompt_detail(db, key)
+    if detail is None:
+        raise not_found(f"提示词 {key}")
+    return detail
+
+
 @router.get("/system/ai-logs/stats")
 def ai_log_stats(
     days: int = 7,

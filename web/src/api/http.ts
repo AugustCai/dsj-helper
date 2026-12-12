@@ -57,6 +57,69 @@ export const isSilent = (error: unknown) =>
   !!(error as { config?: AxiosRequestConfig & { silent?: boolean } })?.config?.silent
 
 /**
+ * 从错误响应里取 trace_id（docs/25 P1/P4）。
+ *
+ * 优先 body，其次 `X-Trace-Id` 响应头——P1 之后两者一定一致，
+ * 但老版本后端可能只有头或只有 body，这里都兼容。
+ */
+export function traceIdOf(error: unknown): string | null {
+  const e = error as AxiosError<ApiError>
+  const body = e?.response?.data?.trace_id
+  if (body) return String(body)
+  const header = (e?.response?.headers?.['x-trace-id'] as string | undefined) ?? null
+  return header || null
+}
+
+/** 把 trace_id 复制到剪贴板（失败静默：不是所有浏览器/内网环境都允许） */
+async function copyTrace(trace: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(trace)
+      return true
+    }
+  } catch {
+    // 降级：某些内网 HTTP 环境没有 clipboard API 或不被允许
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = trace
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 展示「系统错误」提示（docs/25 P4）。
+ *
+ * 与普通 4xx 提示的关键差别：
+ * - **完整 trace_id**（不再截断到 8 位）——运维要拿它去查日志，截断就搜不到了；
+ * - **自动复制到剪贴板**并明确告知——用户不需要理解什么是 trace_id，
+ *   只管把剪贴板内容发给管理员；
+ * - **不自动消失**（`duration: 0`）——4 秒的 toast 来不及看也来不及复制。
+ */
+async function showSystemError(msg: string, trace: string | null): Promise<void> {
+  if (!trace) {
+    ElMessage({ type: 'error', message: msg, duration: 0, showClose: true })
+    return
+  }
+  const copied = await copyTrace(trace)
+  ElMessage({
+    type: 'error',
+    duration: 0,
+    showClose: true,
+    dangerouslyUseHTMLString: false,
+    message: `${msg}\n错误编号：${trace}${copied ? '（已复制，请发给管理员）' : '（请截图发给管理员）'}`,
+  })
+}
+
+/**
  * 该 401 是否属于"会话过期"。
  *
  * 登录接口用户名/密码错误同样返回 401，若一律按会话过期处理：既清 token、又跳登录页，
@@ -87,14 +150,22 @@ http.interceptors.response.use(
       return Promise.reject(error)
     }
     if (!(error.config as (AxiosRequestConfig & { silent?: boolean }) | undefined)?.silent) {
-      // 失败提示停留 5s，带 trace_id 便于排查（docs/11 §4）
-      const trace = error.response?.data?.trace_id
-      ElMessage({
-        type: 'error',
-        message: trace ? `${msg}（trace: ${trace.slice(0, 8)}）` : msg,
-        duration: 5000,
-        showClose: true,
-      })
+      const trace = traceIdOf(error)
+      // 5xx / 网络错误：**系统错误**，用户帮不上忙，重点是把 trace_id 交给管理员（docs/25 P4）。
+      // - 不自动消失、完整 ID、自动复制（showSystemError）
+      // - 无响应（网络断了/后端全挂）时 status 为 undefined，也归入此类
+      const isSystemError = !status || status >= 500
+      if (isSystemError) {
+        await showSystemError(status ? '系统繁忙，请稍后重试' : '无法连接服务器，请检查网络', trace)
+      } else {
+        // 4xx：业务错误，用户能自己处理（改参数/找权限），提示照旧但带上 ID 便于排查
+        ElMessage({
+          type: 'error',
+          message: trace ? `${msg}（错误编号：${trace}）` : msg,
+          duration: 5000,
+          showClose: true,
+        })
+      }
     }
     return Promise.reject(error)
   },

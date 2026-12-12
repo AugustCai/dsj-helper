@@ -39,6 +39,10 @@ services:
         uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
     env_file:
       - .env
+    # docs/25 P2：api 日志落 /app/logs/app.log（与 worker 分开，见 worker 服务注释）
+    environment:
+      LOG_DIR: /app/logs
+      LOG_TO_FILE: "true"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -59,11 +63,18 @@ services:
     command: ["python", "-m", "app.worker"]
     env_file:
       - .env
+    # docs/25 P2：worker 日志**独立目录**（与 api 的 /app/logs 完全隔离）。
+    # 为什么必须分开：两容器若共用同一 app.log，api 侧轮转时 worker 的句柄仍指向被改名的旧 inode
+    # → worker 日志写进旧文件或直接丢失，表现为"按 trace_id 只能查到一半"。
+    environment:
+      LOG_DIR: /app/worker/logs
+      LOG_TO_FILE: "true"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data/files:/app/data/files
       - ./logs:/app/logs
+      - ./app/worker/logs:/app/worker/logs
     depends_on:
       api:
         condition: service_healthy

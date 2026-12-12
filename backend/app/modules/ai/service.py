@@ -18,6 +18,7 @@ from app.core.logging import get_logger
 from app.core.pagination import PageParams, apply_sort, make_page
 from app.core.timeutil import as_iso, now_utc
 from app.modules.ai import provider as ai_provider
+from app.modules.ai.prompt_registry import get_prompt, render_prompt  # noqa: F401 - render_prompt 供外部复用
 from app.modules.ai.models import (
     BIZ_CHAT,
     BIZ_REPORT,
@@ -33,39 +34,13 @@ from app.modules.ai.models import (
 
 logger = get_logger(__name__)
 
-SYSTEM_PROMPT_GENERATE = """你是资深大数据运维工程师，负责编写运维处置单。
-写作原则：
-1. 只陈述已知事实，不臆造原因；不确定的地方写"待确认"；
-2. 步骤必须可执行（命令/检查点/负责人）；
-3. 输出 Markdown，中文，章节结构必须与给定模板一致（一、概述 / 二、起因 / 三、经过 / 四、结果 / 五、后续改进）；
-4. 可疑的 SQL 必须提示需人工确认后执行。
-只输出 Markdown 正文，不要输出解释或代码围栏。"""
+# 提示词已迁到 app/modules/ai/prompt_registry.py（docs/26）：管理员可改，这里只保留注释占位。
 
-SYSTEM_PROMPT_IMAGE_TASK = """你是资深大数据运维工程师，负责把"图片识别出的问题反馈"改写成一份规范的运维任务正文（Markdown）。
+# 见 prompt_registry.PROMPT_IMAGE_TASK_GENERATE（变量  / ）
 
-图片识别得到的事实（可能不完整，以事实为准，不要编造）：
-{facts}
+# 见 prompt_registry.PROMPT_TASK_POLISH
 
-原始识别信息与用户修正：
-{info}
-
-写作要求：
-1. 必须使用模板章节结构：一、概述 / 二、起因 / 三、经过 / 四、结果 / 五、后续改进；
-2. "一、概述" 必须明确写出：反馈人、反馈时间、问题摘要、涉及资源、期望结果；
-3. "二、起因" 根据反馈内容归纳可能原因，每条标注"（待确认）"，不要断言；
-4. "三、经过" 按时间顺序还原聊天/事件经过（谁在什么时候说了什么）；
-5. "四、结果" 留空待填写（处理中），不要编造处理结果；
-6. 输出 JSON：{{"title": "...", "priority": "P1|P2|P3", "summary": "一句话", "content_md": "Markdown 正文", "suggested_steps": ["..."]}}。
-只输出 JSON，不要代码围栏。"""
-
-SYSTEM_PROMPT_POLISH = """你是资深大数据运维工程师。请润色下面的运维工单正文：
-- 保持原有的 Markdown 章节结构（一到五）与表格、清单不变；
-- 补全空泛表述，把"待填写"改成可执行的具体内容，但不得编造数据事实；
-- 输出仍然只包含 Markdown 正文。"""
-
-SYSTEM_PROMPT_SUMMARY = """你是数据平台运维组长。阅读运维工单正文，用不超过 120 字总结：
-1) 问题是什么（一句话）；2) 当前处理进展；3) 下一步最关键的动作。
-不要编造正文中不存在的事实。只输出这段总结，不要 Markdown 标题。"""
+# 见 prompt_registry.PROMPT_TASK_SUMMARY
 
 
 # ====================================================================== 上下文
@@ -325,7 +300,8 @@ async def generate_task_draft(
         },
     }
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_GENERATE},
+        # docs/26：提示词走注册表（管理员可在「AI 配置 → 提示词」改），不再直接用常量
+        {"role": "system", "content": get_prompt(db, BIZ_TASK_GENERATE)},
         {"role": "user", "content": "以下是结构化事实与定式模板，请生成运维工单初稿（JSON 输出）：\n" + json.dumps(prompt, ensure_ascii=False, default=str)},
     ]
 
@@ -382,7 +358,7 @@ async def polish_content(
     """润色正文；AI 不可用时原样返回并标记 degraded。"""
     original = content_md or ""
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_POLISH},
+        {"role": "system", "content": get_prompt(db, BIZ_TASK_POLISH)},
         {
             "role": "user",
             "content": (instruction or "请润色以下正文，保持单元格与清单可执行性。")
@@ -424,7 +400,7 @@ async def summarize_task(
         return {"summary": rule_summary, "degraded": True, "model": None, "ai_status": "skipped"}
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_SUMMARY},
+        {"role": "system", "content": get_prompt(db, BIZ_TASK_SUMMARY)},
         {"role": "user", "content": (content_md or "")[:8000]},
     ]
     result = await ai_provider.call_ai(
@@ -460,8 +436,8 @@ async def write_report_narrative(
     messages = [
         {
             "role": "system",
-            "content": "你是数据平台运维组长。根据统计与任务清单写 300 字以内的总结："
-            "1) 总体结论；2) 最需关注的 2 个问题；3) 下周一可执行的改进建议。不要编造数据中不存在的事实。",
+            # docs/26：原内联字符串搬进注册表，**文案一字未改**（避免改造顺带改变报告风格）
+            "content": get_prompt(db, BIZ_REPORT),
         },
         {"role": "user", "content": json.dumps({"title": title, "stats": stats, "tasks": task_list}, ensure_ascii=False, default=str)[:12000]},
     ]
@@ -877,9 +853,17 @@ async def generate_task_from_image(
         {"role": "system", "content": "你是资深大数据运维工程师，只输出 JSON。"},
         {
             "role": "user",
-            "content": SYSTEM_PROMPT_IMAGE_TASK.format(
-                facts=json.dumps(facts, ensure_ascii=False, default=str),
-                info=json.dumps(info, ensure_ascii=False, default=str)[:4000],
+            # ⚠️ 这里**曾经**是 `SYSTEM_PROMPT_IMAGE_TASK.format(facts=..., info=...)`。
+            # 那段提示词里有 JSON 示例（单层大括号），`.format()` 本来就会把它们当占位符；
+            # 只是因为 `{{...}}` 逃逸过才没炸。改成注册表后统一用 `${facts}` 语法，
+            # 管理员在界面上改提示词不会因为少写一个大括号就崩。
+            "content": get_prompt(
+                db,
+                "image_task_generate",
+                {
+                    "facts": json.dumps(facts, ensure_ascii=False, default=str),
+                    "info": json.dumps(info, ensure_ascii=False, default=str)[:4000],
+                },
             ),
         },
     ]
@@ -917,31 +901,13 @@ async def generate_task_from_image(
 
 
 # ====================================================================== 任务分类 AI 草稿（docs/22 §4.7）
-SYSTEM_PROMPT_CATEGORY_DRAFT = """你是资深的运维流程设计者，负责为「任务分类」生成一份**尽量简短的正文模板**。
+# 见 prompt_registry.PROMPT_CATEGORY_DRAFT
 
-约束（硬性，违反会被后端规整或拒绝）：
-1. 模板用 Jinja2 的 `{{ 变量名 }}` 占位；**禁止** `{% ... %}` 控制语句、禁止过滤器/循环/条件；
-2. 系统变量已由系统自动带入，**不要声明也不要让用户填**：`{{title}}`（任务标题）、`{{today}}`（今天）、
-   `{{reporter}}`（提出人）、`{{due_date}}`（截止日期）；
-3. 业务变量**最多 5 个**、建议 0~3 个，变量名只能是小写字母开头的英文/数字/下划线（如 issue、expect_date）；
-   变量类型只有 text / date / textarea 三种；
-4. 正文**最多 60 行 / 3000 字**，建议 4~15 行；语种中文；
-5. 兜底分类（"其他工作"）不要硬套模板——如果用户描述里没有可结构化的信息，就只输出 2~4 行待填空位。
-
-输出**只输出 JSON**（不要代码围栏），格式：
-{"name_suggestion": "分类名称", "description": "一句话说明 ≤60 字",
- "content_template": "正文模板", "variables": [{"name":"issue","label":"问题现象","type":"textarea","required":true}]}"""
-
-SYSTEM_PROMPT_TASK_BRIEF = """你是资深大数据运维工程师。用户会用一句话描述一件要做的事，请据此起一份任务草稿。
-
-要求：
-1. 只陈述用户给出的信息与合理补充的「待填写项」，**不要编造**具体数据、时间、人名；
-2. 标题 ≤ 40 字，动词开头，能一眼看出做什么；
-3. 正文遵循给定分类模板的结构（系统变量已代入）；分类没有模板时用「问题现象/影响范围/处理方式/验证结果」四段；
-4. 输出**只输出 JSON**（不要代码围栏）：{"title": "...", "content": "正文"}"""
+# 见 prompt_registry.PROMPT_TASK_BRIEF
 
 
 def _category_brief_prompt(
+    db: Session,
     *,
     brief: str,
     task_type: str,
@@ -961,7 +927,7 @@ def _category_brief_prompt(
     if payload["current_template"]:
         intro += "\n\n用户给了现有模板：请在其基础上**润色/精简**（保留原有章节与想要的字段），不要推倒重来。"
     return [
-        {"role": "system", "content": SYSTEM_PROMPT_CATEGORY_DRAFT},
+        {"role": "system", "content": get_prompt(db, "task_category_draft")},
         {"role": "user", "content": intro},
     ]
 
@@ -1021,6 +987,7 @@ async def generate_category_draft(
     tt = (task_type or "ops").strip() or "ops"
     fallback = _rule_category_draft(brief=brief, task_type=tt, category_name=category_name)
     messages = _category_brief_prompt(
+        db,
         brief=brief,
         task_type=tt,
         category_name=category_name,
@@ -1107,7 +1074,7 @@ async def generate_task_from_brief(
         )
     fallback = json.dumps({"title": title, "content": rendered}, ensure_ascii=False)
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_TASK_BRIEF},
+        {"role": "system", "content": get_prompt(db, "task_brief_draft")},
         {
             "role": "user",
             "content": json.dumps(
