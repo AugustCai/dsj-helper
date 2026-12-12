@@ -1,6 +1,6 @@
-"""报告 ORM（docs/04 §8、docs/07 §8、docs/25 报告中心改版）。
+"""报告 ORM（docs/04 §8、docs/07 §8、docs/27 报告中心改版）。
 
-## v2（docs/25）与 v1 的区别
+## v2（docs/27）与 v1 的区别
 
 | v1 | v2（现行） |
 |----|-----------|
@@ -144,7 +144,7 @@ class Report(PkMixin, Base):
     report_type: Mapped[str] = mapped_column(String(16), nullable=False, comment="weekly（月报已下线）")
     period_start: Mapped[date] = mapped_column(Date, nullable=False, comment="统计周期开始（自然日，Asia/Shanghai）")
     period_end: Mapped[date] = mapped_column(Date, nullable=False, comment="统计周期结束（含）")
-    period_label: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="「十二月第二周」快照（docs/25 §4.5.3）")
+    period_label: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="「十二月第二周」快照（docs/27 §4.5.3）")
     scope_type: Mapped[str] = mapped_column(String(16), nullable=False, comment="user（老数据可能有 team/project/all）")
     scope_id: Mapped[int | None] = mapped_column(BigInteger, nullable=False, default=0, comment="= user_id（老数据：org/project id 或 0）")
     user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="报告归属人（v2 核心列；archived 副本为 NULL）")
@@ -260,7 +260,7 @@ class ReportJob(PkMixin, Base):
 
 # ====================================================================== report_template
 class ReportTemplate(PkMixin, Base):
-    """周报正文模板 + AI 提示词（系统管理员维护，docs/25 §4.3 / §7.6）。"""
+    """周报正文模板 + AI 提示词（系统管理员维护，docs/27 §4.3 / §7.6）。"""
 
     __tablename__ = "report_template"
     __table_args__ = (UniqueConstraint("code", name="uk_report_template_code"),)

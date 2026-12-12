@@ -1,4 +1,4 @@
-"""周报模板：解析 / 校验 / 渲染 / 版本（docs/25 §4.5 / §5.7 / §6.5）。"""
+"""周报模板：解析 / 校验 / 渲染 / 版本（docs/27 §4.5 / §5.7 / §6.5）。"""
 from __future__ import annotations
 
 from datetime import date

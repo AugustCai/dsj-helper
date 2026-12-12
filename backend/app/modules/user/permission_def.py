@@ -83,7 +83,7 @@ PAGES: list[PageDef] = [
     # 任务导图（docs/21）：任务全景只读视图。图标用 Connection（导图/网络结构）；
     # **不要用 Share**——本项目 Share 的语义是"任务分享/免登录分享链接"，会误导。
     PageDef("task.map", "任务导图", "task", "/task/map", "task-map", "工作任务", "Connection"),
-    # 报告中心（docs/25 §6.8）：**只有周报**，每人一周一份；月报已下线。
+    # 报告中心（docs/27 §6.8）：**只有周报**，每人一周一份；月报已下线。
     # `sys.report_template` = 「系统管理 → 周报模板」页（正文模板 / AI 提示词 / 生成时间）。
     PageDef("report", "报告中心", "report", "/report", "report", "工作任务", "Document"),
     PageDef("sys.report_template", "周报模板", "system", "/system/report-template", "sys-report-template", "系统管理", "Tickets"),
@@ -289,7 +289,7 @@ ACTIONS: list[ActionDef] = [
     #    否则"菜单能看见、进去是空图"。两者都不产生数据变更，默认授予风险低。
     _a("task.map.view", "查看任务导图", "task_map:view", "task.map", "任务全景（只读）", readonly=True),
     _a("task.map.export", "导出导图 / 复制大纲", "task_map:export", "task.map", "PNG + Markdown 大纲（只读输出）", readonly=True),
-    # ------------------------------------------------------------------ 报告（docs/25 周报改版）
+    # ------------------------------------------------------------------ 报告（docs/27 周报改版）
     # 语义变化：报告中心只剩「个人周报」，每人一周一份。
     # - 查看/生成/编辑/重新生成 都**只在本人范围内生效**（业务层判定，双栅门不可放宽）；
     # - `report:view:all` / `report:manage` 是"看/管别人"的越权码，默认只给管理员。
@@ -299,7 +299,7 @@ ACTIONS: list[ActionDef] = [
     _a("report.edit", "编辑周报正文", "report:edit", "report", "本人补「下周工作计划」/ 改 AI 总结"),
     _a("report.manage", "管理他人周报与批次", "report:manage", "report", "对任意人重新生成 / 补跑批次（默认仅管理员）"),
     _a("report.delete", "删除报告", "report:delete", "report", "既有码"),
-    # 系统管理 → 周报模板（docs/25 §6.8）：格式 / AI 提示词 / 生成时间
+    # 系统管理 → 周报模板（docs/27 §6.8）：格式 / AI 提示词 / 生成时间
     _a("report_template.read", "查看周报模板与生成设置", "report_template:read", "sys.report_template", "只读", readonly=True),
     _a("report_template.write", "维护周报模板与生成设置", "report_template:write", "sys.report_template", "正文 / 提示词 / 生成时间 / 补跑窗口"),
     # ------------------------------------------------------------------ 数据资源
@@ -505,14 +505,14 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("sys.category", sort=94, group_key="menu.system"),
     _leaf("sys.notify", sort=95, group_key="menu.system"),
     _leaf("sys.ai", sort=96, group_key="menu.system"),
-    # ⚠️ **`_leaf("sys.audit")` 已删除**（docs/25 第 18 轮：日志三页合并）。
+    # ⚠️ **`_leaf("sys.audit")` 已删除**（docs/27 第 18 轮：日志三页合并）。
     # 侧边栏不再有「审计日志」入口，它的内容变成「系统日志 → 审计日志」tab。
     # 页面 `sys.audit` 本身仍保留（见 PAGES 里的说明），只是不再对应菜单项。
     # sort 97 由此空出，保持 98 起不动，避免影响管理员已调整过的顺序。
     # 系统日志（docs/25 P3）：「系统管理」下，紧跟 AI 配置。
     _leaf("sys.log", sort=98, group_key="menu.system"),
     _leaf("sys.pref", sort=99, group_key="menu.system"),
-    # 周报模板（报告中心 docs/25 §7.6）：正文模板 / AI 提示词 / 生成时间
+    # 周报模板（报告中心 docs/27 §7.6）：正文模板 / AI 提示词 / 生成时间
     _leaf("sys.report_template", sort=100, group_key="menu.system"),
     # 权限配置（第 17 轮：**移入「系统管理」分组**）。
     # 理由：它和「用户与角色」「组织架构」一样都属于**系统管理员职责**，放在系统管理下才符合操作习惯
@@ -852,7 +852,7 @@ _DANGEROUS_CODES = {
     "datasource:read",
 }
 
-# 合并 feat-task-board（docs/25 系统日志）与报告中心（docs/25 周报模板）后的并集：
+# 合并 feat-task-board（docs/27 系统日志）与报告中心（docs/27 周报模板）后的并集：
 # `sys.log` 来自日志改造，`sys.report_template` 来自报告中心，两者都要在集合里，
 # 否则「系统管理」下新增的页面不会被默认授权口径覆盖到。
 _SYS_PAGE_KEYS = {
@@ -880,7 +880,7 @@ SYS_ONLY_CODES: set[str] = {
     "access:menu_manage",
     "access:catalog_manage",
     "access:preview",
-    # 周报模板 / 生成设置（docs/25 §6.8）：默认只给管理员，页面也在 sys.* 下
+    # 周报模板 / 生成设置（docs/27 §6.8）：默认只给管理员，页面也在 sys.* 下
     "report_template:read",
     "report_template:write",
 }
@@ -979,7 +979,7 @@ _CATEGORY_NO_DEFAULT_ACTION_CODES: frozenset[str] = frozenset(
 )
 
 
-# docs/25 §6.8：周报的**写类**操作码默认只声明不授权（与专项/任务分类同一套路）。
+# docs/27 §6.8：周报的**写类**操作码默认只声明不授权（与专项/任务分类同一套路）。
 # 为什么必须显式列：宿主页面 `report` 在 leader/operator 的默认页面集里（进页面看自己的周报），
 # `_action_codes_for()` 会顺带把该页面的写操作一起授给内置角色。但本需求明确「每个人都可以再生成或编辑」，
 # 这两个码**本来就该给内置角色**——所以这里**不排除**它们，只排除真正危险的：
@@ -1041,7 +1041,7 @@ def _is_sys_menu_code(code: str) -> bool:
 
 
 def _role_default_codes() -> dict[str, list[str]]:
-    # docs/25 §6.8：`report:manage`（对任意人重新生成 / 补跑批次）**风险等同于"代他人出报告"**，
+    # docs/27 §6.8：`report:manage`（对任意人重新生成 / 补跑批次）**风险等同于"代他人出报告"**，
     # 内置 leader / operator 都**不该默认拿到**——它是 `_DANGEROUS_CODES` 口径，但那张表目前只作文档，
     # 真正生效的是 `_action_codes_for(skip=...)`，因此这里**显式**加进两个角色的 skip。
     report_skip = {"report:manage"}
@@ -1051,7 +1051,7 @@ def _role_default_codes() -> dict[str, list[str]]:
     operator_skip = {
         "resource:delete",
         "resource:owner",
-        # docs/25：周报「管理他人」默认不给 operator
+        # docs/27：周报「管理他人」默认不给 operator
         "report:manage",
         # 台账（docs/23 §4.2）：operator **不给删除**（leader 仍给）；
         # `import` 已由 `_LEDGER_NO_DEFAULT_ACTION_CODES` 统一排除（不给任何内置角色），此处不重复。
@@ -1072,7 +1072,7 @@ def _role_default_codes() -> dict[str, list[str]]:
         "board:global_edit",
         "report:view:all",
         "report:delete",
-        # docs/25：「管理他人周报/批次」默认只给管理员
+        # docs/27：「管理他人周报/批次」默认只给管理员
         "report:manage",
         "applink:manage",
         "alert:silence",

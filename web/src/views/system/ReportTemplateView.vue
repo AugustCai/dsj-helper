@@ -222,7 +222,7 @@ import { REPORT_SECTION_SOURCE } from '@/utils/constants'
 import { fmtTime } from '@/utils/format'
 
 /**
- * 周报模板维护（docs/25 §7.6）
+ * 周报模板维护（docs/27 §7.6）
  *
  * 两块**分开保存**（两个 PUT）：
  * - 正文 / 提示词 → `PUT /system/report-template`（version +1）

@@ -1,4 +1,4 @@
-"""周报自动派发（docs/25 §5.1）——`scheduler.tick()` 调用。
+"""周报自动派发（docs/27 §5.1）——`scheduler.tick()` 调用。
 
 ## 判定流程
 

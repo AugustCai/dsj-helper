@@ -358,7 +358,7 @@ import { REPORT_SECTION_SOURCE, REPORT_STAGES, REPORT_STATUS, labelOf, typeOf } 
 import { fmtTime } from '@/utils/format'
 
 /**
- * 报告中心（docs/25 报告中心改版 · 个人周报）
+ * 报告中心（docs/27 报告中心改版 · 个人周报）
  *
  * 关键约定：
  * - 生成一律**入队**（202），进度靠轮询 `GET /reports/jobs?status=active`；

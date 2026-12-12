@@ -126,7 +126,7 @@ def client(db):
     app.dependency_overrides.clear()
 
 
-# ------------------------------------------------------------------ 报告中心夹具（docs/25）
+# ------------------------------------------------------------------ 报告中心夹具（docs/27）
 # pytest 只会自动发现 conftest 与 test_*.py 里的 fixture；`tests/report_fixtures.py` 不是 test_ 前缀，
 # 必须在这里显式**导入名字**注册，否则用例里写 `def test_x(rp)` 会报 "fixture 'rp' not found"。
 # `rp` 依赖 `b3`，而 `b3` 定义在 `test_b3_sample.py` 里 → 这里把 `b3` 也一并导入（同一对象的 module 级导入即可）。

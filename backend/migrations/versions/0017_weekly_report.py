@@ -1,4 +1,4 @@
-"""0017：报告中心改版 —— 个人周报（docs/25）
+"""0017：报告中心改版 —— 个人周报（docs/27）
 
 Revision ID: 0017_weekly_report
 Revises: 0016_task_stop_suspend
@@ -10,7 +10,7 @@ Create Date: 2026-12-12
 
 ## 背景
 
-docs/25 把「报告中心」从「周报 + 月报 / 个人·团队·专项·全体 / 同步生成」改造为
+docs/27 把「报告中心」从「周报 + 月报 / 个人·团队·专项·全体 / 同步生成」改造为
 **「每个运维人员 × 每周一份」的异步排队周报**，正文由管理员可维护的模板渲染，
 AI 只写「本周工作总结」一段。
 
@@ -240,7 +240,7 @@ def upgrade() -> None:
             except Exception:  # pragma: no cover - 方言不支持时忽略
                 pass
 
-        # ---- 存量数据（docs/25 §4.4）----
+        # ---- 存量数据（docs/27 §4.4）----
         op.execute(
             "UPDATE report SET status='archived', user_id=NULL, queue_status=NULL "
             "WHERE report_type <> 'weekly' OR scope_type <> 'user' OR period_start IS NULL"

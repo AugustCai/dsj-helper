@@ -82,7 +82,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'system/logs', name: 'sys-logs', component: () => import('@/views/system/LogsView.vue'), meta: { title: '系统日志', page_key: 'sys.log' } },
       { path: 'system/audit', redirect: { path: '/system/logs', query: { tab: 'audit' } } },
       { path: 'system/preferences', name: 'sys-prefs', component: () => import('@/views/system/PreferenceView.vue'), meta: { title: '系统偏好', page_key: 'sys.pref' } },
-      // 周报模板（docs/25 §7.6）：正文模板 / AI 提示词 / 生成时间（星期几 + 几点）
+      // 周报模板（docs/27 §7.6）：正文模板 / AI 提示词 / 生成时间（星期几 + 几点）
       { path: 'system/report-template', name: 'sys-report-template', component: () => import('@/views/system/ReportTemplateView.vue'), meta: { title: '周报模板', page_key: 'sys.report_template' } },
       // 权限配置（三层权限：菜单树维护 + 页面/操作×角色授权 + 角色预览）
       { path: 'system/access', name: 'sys-access', component: () => import('@/views/system/AccessView.vue'), meta: { title: '权限配置', page_key: 'sys.perm' } },

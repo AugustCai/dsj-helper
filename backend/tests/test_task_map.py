@@ -367,7 +367,7 @@ def test_range_month_includes_cross_period_closed(m3):
 def test_range_period_matches_report(m3):
     """13. 时间窗口径同源：任务导图与**个人周报**都必须走 `task.service.task_in_period_clause()`。
 
-    docs/25 起报告中心只有个人周报，团队口径的 `report.service._stats_tasks()` 已下线；
+    docs/27 起报告中心只有个人周报，团队口径的 `report.service._stats_tasks()` 已下线；
     但"不能各写一份 OR 条件"这条约束不变——改为断言：
     ① `task_in_period_clause` 仍存在且可调用（导图与周报共用的**唯一实现**）；
     ② 周报的个人口径函数 `collect_my_week_tasks` 在时间窗上不自己拼 OR（源码里不出现 `closed_at >=`）。

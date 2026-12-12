@@ -1,4 +1,4 @@
-"""报告业务层（docs/25 报告中心改版 v1.4）。
+"""报告业务层（docs/27 报告中心改版 v1.4）。
 
 ## 结构
 
@@ -299,7 +299,7 @@ async def generate_one(db: Session, report: Report, *, schedule: Any | None = No
         except Exception as exc:  # noqa: BLE001 - 明细写失败不能让整份周报失败（正文仍可生成）
             logger.warning("周报明细写入失败（已跳过，report=%s）：%s", row.id, exc)
 
-        # 2) 周期标签 + 三段叙述（docs/25 §4.5：规则生成，"讲人话"，不出明细表格）
+        # 2) 周期标签 + 三段叙述（docs/27 §4.5：规则生成，"讲人话"，不出明细表格）
         label = _period_label(period_start, period_end)
         rng = _period_range(period_start, period_end)
         counts = counts_of(items)

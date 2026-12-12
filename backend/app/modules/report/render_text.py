@@ -1,4 +1,4 @@
-"""Markdown → 纯文本（docs/25 §6.4.1）——「整篇复制」的服务端唯一实现。
+"""Markdown → 纯文本（docs/27 §6.4.1）——「整篇复制」的服务端唯一实现。
 
 **为什么不在前端转**：
 1. 前端 `ReportView.vue` 里那份 `simpleMarkdown()` 是**渲染 HTML** 用的，

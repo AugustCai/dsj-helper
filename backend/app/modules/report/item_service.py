@@ -1,4 +1,4 @@
-"""个人周报取数口径（docs/25 §3.2 / §3.3 / §4.5.4）。
+"""个人周报取数口径（docs/27 §3.2 / §3.3 / §4.5.4）。
 
 ## 「这周做的任务」= 本人本周**真的留下过动作**的任务
 
@@ -171,7 +171,7 @@ def collect_my_week_tasks(db: Session, user_id: int, period_start: date, period_
                 "category_path": cat.get("category_path") or cat.get("category_name") or DEFAULT_CATEGORY_PATH,
                 "status": getattr(t, "status", None),
                 "status_label": _status_label(getattr(t, "status", None)),
-                # 供「本周完成工作 / 下周计划 / 工作总结」三段叙述用（docs/25 §4.5）
+                # 供「本周完成工作 / 下周计划 / 工作总结」三段叙述用（docs/27 §4.5）
                 "task_type": getattr(t, "task_type", None) or "ops",
                 "project_id": int(project_id) if project_id else None,
                 "project_name": project_names.get(int(project_id)) if project_id else None,

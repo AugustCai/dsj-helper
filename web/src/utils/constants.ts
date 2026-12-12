@@ -326,7 +326,7 @@ export const SAVE_TYPES = [
 ]
 
 /**
- * 周报状态（docs/25 §7.7）
+ * 周报状态（docs/27 §7.7）
  *
  * **F1（AGENTS.md §4.0）：每个代号都要有中文名 + 一句说明**，不能只显示 queued/running。
  * `incomplete` = 模板里带 `*` 的必填章节还没填（默认是「难题与痛点」未填时才出现，
@@ -405,7 +405,7 @@ export const REPORT_OUTCOMES: { value: string; label: string; type: string }[] =
   { value: 'pending_confirm', label: '已提交待确认', type: 'warning' },
 ]
 
-/** 报告类型：**只剩周报**（月报已下线，docs/25 §2.2） */
+/** 报告类型：**只剩周报**（月报已下线，docs/27 §2.2） */
 export const REPORT_TYPES = [{ value: 'weekly', label: '周报' }]
 
 /** 报告范围：**只剩个人**（一份周报 = 一个人 × 一个自然周） */

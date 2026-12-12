@@ -1,5 +1,5 @@
 /**
- * 周报（docs/25 报告中心改版）——类型化 API 封装。
+ * 周报（docs/27 报告中心改版）——类型化 API 封装。
  *
  * 约定（与后端 `app/modules/report/router.py` 一一对应）：
  * - `POST /reports` 返回 **202**（只入队，由 worker 生成），不是 201 同步生成；

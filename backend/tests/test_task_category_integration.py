@@ -404,7 +404,7 @@ def test_category_stats_counts_after_create(b3):
 
 
 # ====================================================================== 4b) 按分类统计结构
-# ⚠️ docs/25 起报告中心改为「个人周报」，团队口径的 `report.service._stats_tasks()` 与其
+# ⚠️ docs/27 起报告中心改为「个人周报」，团队口径的 `report.service._stats_tasks()` 与其
 # `by_category` 章节随之下线；**任务分类统计的落点仍然存在**（`GET /task-categories/stats`），
 # 本组用例改为直接校验该接口的结构与排序——被测主体变了，字段/比例/排序/同口径这些约束不变。
 def _report_tasks(ctx, who: str = "admin") -> dict:
@@ -699,7 +699,7 @@ def test_end_to_end_category_consistent_across_list_stats_report_board(b3):
     )
     assert (stat_row["total"], stat_row["active"], stat_row["closed"]) == (2, 1, 1)
 
-    # 3) 报告口径（docs/25 起报告中心为个人周报；团队统计口径函数仍由 `task_in_period_clause` 提供）
+    # 3) 报告口径（docs/27 起报告中心为个人周报；团队统计口径函数仍由 `task_in_period_clause` 提供）
     from sqlalchemy import select
 
     from app.modules.task.models import Task as _Task

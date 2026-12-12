@@ -1,4 +1,4 @@
-"""报告中心路由（docs/25 §6）：`/api/v1/reports*` 与 `/api/v1/system/report-template*`。
+"""报告中心路由（docs/27 §6）：`/api/v1/reports*` 与 `/api/v1/system/report-template*`。
 
 ⚠️ **路由顺序硬约束**（AGENTS.md 路由约定）：
 所有静态子路径（`/reports/jobs`、`/reports/schedule`、`/reports/preview/stats`、`/reports/plain`）

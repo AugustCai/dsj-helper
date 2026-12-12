@@ -195,7 +195,7 @@ def cmd_fix_subtask_files(args: argparse.Namespace) -> int:
 
 
 def cmd_report_enqueue(args: argparse.Namespace) -> int:
-    """补派某一周的周报（docs/25 §6.7）。
+    """补派某一周的周报（docs/27 §6.7）。
 
     典型场景：① 该周日 worker 整天没起来；② 刚改完模板想立刻看效果；
     ③ 改了生成时间后想核对"下次到底什么时候跑"。
@@ -245,7 +245,7 @@ def cmd_report_enqueue(args: argparse.Namespace) -> int:
 
 
 def cmd_report_schedule(args: argparse.Namespace) -> int:
-    """打印当前生成设置 + 下次触发时刻与目标周次（docs/25 §6.7）。"""
+    """打印当前生成设置 + 下次触发时刻与目标周次（docs/27 §6.7）。"""
     from app.db.session import SessionLocal
     from app.modules.report import config_service
     from app.modules.report.schedule_view import schedule_payload

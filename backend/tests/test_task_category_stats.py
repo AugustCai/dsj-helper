@@ -311,7 +311,7 @@ def test_scope_isolation_with_team_role(b3):
 
 # ====================================================================== 报告口径一致
 def _report_stats(b3, who="admin"):
-    """**口径函数直测**（docs/25 起报告中心改为个人周报，团队口径 `_stats_tasks` 已下线）。
+    """**口径函数直测**（docs/27 起报告中心改为个人周报，团队口径 `_stats_tasks` 已下线）。
 
     本组用例真正要守的是「任务分类统计与报告**同源**」：
     两边都用 `task.service.task_in_period_clause()`（本期新建 ∪ 本期关闭 ∪ 本期有处理动作）。
