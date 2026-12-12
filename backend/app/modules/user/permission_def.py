@@ -68,6 +68,59 @@ class PageDef:
         """
         return menu_code(self.key) if self.group else ""
 
+    @property
+    def is_tab(self) -> bool:
+        """是否"已并入宿主页面"的 Tab 页（`TabHiddenPageDef`）。
+
+        ⚠️ 与 `page_code == ""`（无码页面）**必须分开**：两者在 `page_code` 上都返回空串，
+        但语义完全相反——无码页面是"人人可进"（工作台/个人中心），Tab 页是
+        "跟着宿主页面走"（系统设置的三个 Tab，宿主页面有码）。混为一谈会让
+        `web/src/stores/auth.ts` 的 `NO_CODE_PAGES` 把通知配置/AI 配置/系统偏好看成
+        "人人可进"，权限配置页与前端守卫口径立刻打架。
+        """
+        return False
+
+
+class TabHiddenPageDef(PageDef):
+    """**系统设置的 Tab 页**：页面已并入宿主页面（`tab_of`），不再单独出现在侧栏与权限矩阵里。
+
+    为什么不是直接删掉这三个页面：
+    - `ACTIONS` 里 `sys.notify.write` / `sys.ai.read|write` / `sys.pref.write` 的**宿主页面**还是它们，
+      `require_action()` 与权限配置页都按宿主页面找菜单链；删页面 = 这三个操作码悬空。
+    - 接口（`/system/notify-config`、`/system/ai-config`、`/system/preferences`）的闸门是操作码，
+      不是页面码，所以保留页面定义不影响后端鉴权。
+
+    为什么 `group=""`（无页面码）：
+    - 合并后「能不能进系统设置」是宿主页面码 `menu:sys.settings` 一件事；再给 Tab 发页面码
+      等于同一个页面有四个码，取消其中一个就会出现"侧栏有入口、Tab 里全是 403"。
+    - `group=""` 的页面在 `page_code` 上返回空串 —— 前端 `NO_CODE_PAGES` 只需登记宿主页面，
+      Tab 页不会进 `PAGE_CODES`，也不会被 `_grant_codes` 展开。
+    - 级联：`access_service._expand_with_parents` 里勾 Tab 内操作 → 自动带宿主的页面码与菜单码
+      （`PAGE_TAB_OF`），保证"配了 AI 配置操作但进不去系统设置"不会发生。
+    """
+
+    tab_of: str = ""
+
+    def __init__(self, key: str, name: str, module: str, route_path: str, route_name: str,
+                 icon: str = "", description: str = "", *, tab_of: str) -> None:
+        super().__init__(
+            key=key,
+            name=name,
+            module=module,
+            route_path=route_path,
+            route_name=route_name,
+            # ⚠️ 无码页面的判据就是 `group == ""`（见 PageDef.page_code），这里**故意**传空串
+            group="",
+            icon=icon,
+            hidden_in_menu=True,
+            description=description,
+        )
+        object.__setattr__(self, "tab_of", tab_of)
+
+    @property
+    def is_tab(self) -> bool:
+        return True
+
 
 PAGES: list[PageDef] = [
     # ---- 工作台 / 个人中心（无权限码：所有登录用户可见）----
@@ -92,6 +145,13 @@ PAGES: list[PageDef] = [
     PageDef("res.detail", "资源详情", "resource", "/resource/:id", "resource-detail", "数据资源", "", True),
     PageDef("res.plan", "巡检计划", "resource", "/resource/plans", "resource-plans", "数据资源", "Timer"),
     PageDef("res.job", "采集记录", "resource", "/resource/jobs", "resource-jobs", "数据资源", "List"),
+    # 第 17 轮菜单重组：数据源 / 分类与标签从「系统管理」移到「数据资源」（它们是资源台账的上游基础数据，
+    # 管理员配完就按这套口径管资源，混在系统管理里反而难找）。**page_key / 权限码 / 路由路径都不变**，
+    # `group` 决定权限配置页的分组展示；存量 `sys_menu` 行的 `parent_menu_key` 由迁移 0019 改。
+    # ⚠️ 只在这里定义一次：再在别处写第二份会让 `PAGES` 出现同 key 的两个条目，
+    #    seed 时 `sys_page.page_key` 唯一键直接冲突（本轮真实踩到）。
+    PageDef("sys.datasource", "数据源", "system", "/system/datasources", "sys-datasources", "数据资源", "Coin"),
+    PageDef("sys.category", "分类与标签", "system", "/system/categories", "sys-categories", "数据资源", "CollectionTag"),
     # ---- 预警中心 ----
     PageDef("alert.list", "预警列表", "alert", "/alert/list", "alert-list", "预警中心", "Bell"),
     PageDef("alert.rule", "规则模板", "alert", "/alert/rules", "alert-rules", "预警中心", "SetUp"),
@@ -127,10 +187,23 @@ PAGES: list[PageDef] = [
     # ---- 系统管理 ----
     PageDef("sys.user", "用户与角色", "system", "/system/users", "sys-users", "系统管理", "User"),
     PageDef("sys.org", "组织架构", "system", "/system/orgs", "sys-orgs", "系统管理", "OfficeBuilding"),
-    PageDef("sys.datasource", "数据源", "system", "/system/datasources", "sys-datasources", "系统管理", "Coin"),
-    PageDef("sys.category", "分类与标签", "system", "/system/categories", "sys-categories", "系统管理", "CollectionTag"),
-    PageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统管理", "Message"),
-    PageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统管理", "MagicStick"),
+    # （数据源 / 分类与标签 的 PageDef 见上方「数据资源」段 —— 第 17 轮起菜单归到数据资源，
+    #   但 `module` 仍是 `system`，页面定义仍然唯一，**不要在这里再写一份**。）
+    # 系统设置（第 17 轮）：一个页面用多个 Tab 装下「通知配置 / AI 配置 / 系统偏好」——
+    # **页面码只有一个 `menu:sys.settings`**，不再给每个 Tab 单独发页面码/菜单。
+    # 取舍：Tab 内的操作码（`notify:config` / `system:config`）保持细粒度不变，
+    # 所以"能进系统设置但只能改偏好"仍然配得出来；见 `_expand_with_parents` 里对
+    # `TabHiddenPageDef` 的级联处理（勾 Tab 内操作 → 自动带上系统设置的页面码与菜单码）。
+    PageDef(
+        "sys.settings",
+        "系统设置",
+        "system",
+        "/system/settings",
+        "sys-settings",
+        "系统管理",
+        "Tools",
+        description="通知配置 / AI 配置 / 系统偏好",
+    ),
     # 审计日志（docs/25 第 18 轮）：**页面保留、不进侧栏（hidden_in_menu=True）**。
     # 三个日志页合并成一个「系统日志」页（`sys.log`，三个 tab）。`sys.audit` 这个**页面**必须留着：
     # ① `GET /audit-logs` 仍挂 `require_action("sys.audit.read")`，该动作的 `pages=("sys.audit",)`
@@ -142,9 +215,22 @@ PAGES: list[PageDef] = [
     # 运行日志（docs/25 P3）：按 trace_id 查后端运行日志/异常堆栈，**默认只 admin**
     # （含内部堆栈与库表名，给组长等于把生产内部结构摊开）
     PageDef("sys.log", "系统日志", "system", "/system/logs", "sys-logs", "系统管理", "Document"),
-    PageDef("sys.pref", "系统偏好", "system", "/system/preferences", "sys-prefs", "系统管理", "Setting"),
-    # ---- 权限配置（新增，docs: 权限重构方案 §4.4）----
+    # ---- 权限配置（docs: 权限重构方案 §4.4）----
+    # 第 17 轮：**菜单**位置移入「系统管理」分组（见 DEFAULT_NAV 的 `_leaf("sys.perm", ...)`），
+    # 但**页面分组 `group` 保持 main 上的「权限配置」不变** —— 它是权限矩阵里的展示分组，
+    # 与菜单归属是两件事；改它会凭空多出一个"分组搬家"，扩大本次改动面且没有收益。
+    # ⚠️ 可见性只看叶子自己的 `menu:sys.perm`（分组码只是导航入口，不是硬门槛）。
     PageDef("sys.perm", "权限配置", "system", "/system/access", "sys-access", "权限配置", "Lock"),
+    # ---- 系统设置的 Tab 页（第 17 轮，hidden_in_menu=True 且 **无独立页面码**）----
+    # 这三个页面已并入 `sys.settings`，但保留 PageDef 是**必须的**：
+    #   ① `ACTIONS` 里 `sys.notify.write` / `sys.ai.read/write` / `sys.pref.write` 的宿主页面还是它们，
+    #      `test_action_host_pages_exist` 要求宿主页面存在，`require_action` 也按宿主页面派页面链；
+    #   ② 它们的 `page_code` 必须是空串（`group=""`）——否则等于又发了一个页面码，
+    #      "进入系统设置"与"能不能改 AI 配置"会被混成两件事，且旧路由的 `meta.page_key` 会判 403。
+    # 详情见 `TabHiddenPageDef` 与 `PAGE_TAB_OF`。
+    TabHiddenPageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统设置", "Message", tab_of="sys.settings"),
+    TabHiddenPageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统设置", "MagicStick", tab_of="sys.settings"),
+    TabHiddenPageDef("sys.pref", "系统偏好", "system", "/system/preferences", "sys-prefs", "系统设置", "Setting", tab_of="sys.settings"),
 ]
 
 # ---- 台账（docs/23a §13.2：**由 SPECS 生成式展开，禁止逐台账手写**）----
@@ -192,9 +278,17 @@ PAGE_GROUP_ORDER: list[str] = [
     "应用导航",
     "报告",
     "系统管理",
+    # 第 17 轮：`sys.perm` 的页面 `group` 仍是「权限配置」（不随菜单搬家），
+    # 必须在这里登记，否则 `PERMISSIONS` 的 `PERMISSION_GROUP_ORDER.index()` 取不到 →
+    # 排序落到 99，权限配置页里这一组会被挤到最后且顺序不稳定。
     "权限配置",
     "其他",
 ]
+
+# 页面 key → 它作为 Tab 并入的宿主页面 key（第 17 轮：系统设置的三个 Tab）。
+# 只有 `TabHiddenPageDef` 会进这张表；`access_service._expand_with_parents` 与
+# `_is_sys_menu_code` 用它把"Tab 内的操作"当成"宿主页面下的操作"处理。
+PAGE_TAB_OF: dict[str, str] = {p.key: p.tab_of for p in PAGES if isinstance(p, TabHiddenPageDef)}
 
 
 # ====================================================================== 操作定义
@@ -475,6 +569,11 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("res.list", sort=31, group_key="menu.resource"),
     _leaf("res.plan", sort=32, group_key="menu.resource"),
     _leaf("res.job", sort=33, group_key="menu.resource"),
+    # 第 17 轮菜单重组：数据源 / 分类与标签从「系统管理」移到这里（资源台账的上游基础数据）。
+    # 只是换了归属分组，**菜单 key / 页面 key / 权限码都不变**，历史授权继续有效；
+    # 用户要求"数据源排在前面"（配置数据源 → 配分类 → 再看台账）。
+    _leaf("sys.datasource", sort=34, group_key="menu.resource"),
+    _leaf("sys.category", sort=35, group_key="menu.resource"),
     # 预警中心
     _group("menu.alert", "预警中心", "Bell", 40),
     _leaf("alert.list", sort=41, group_key="menu.alert"),
@@ -501,29 +600,28 @@ DEFAULT_NAV: list[MenuDef] = [
     _group("menu.system", "系统管理", "Setting", 90),
     _leaf("sys.user", sort=91, group_key="menu.system"),
     _leaf("sys.org", sort=92, group_key="menu.system"),
-    _leaf("sys.datasource", sort=93, group_key="menu.system"),
-    _leaf("sys.category", sort=94, group_key="menu.system"),
-    _leaf("sys.notify", sort=95, group_key="menu.system"),
-    _leaf("sys.ai", sort=96, group_key="menu.system"),
+    # 第 17 轮菜单重组：数据源 / 分类与标签 已移到「数据资源」分组（见上方 menu.resource），
+    # 这里不再有这两项。
+    # 系统设置（第 17 轮）：通知配置 / AI 配置 / 系统偏好 三个页**合并成一个菜单项**，
+    # 页内用多个 Tab 装下三块内容（前端 `views/system/SystemSettingsView.vue`）。
+    _leaf("sys.settings", sort=93, group_key="menu.system"),
     # ⚠️ **`_leaf("sys.audit")` 已删除**（docs/27 第 18 轮：日志三页合并）。
     # 侧边栏不再有「审计日志」入口，它的内容变成「系统日志 → 审计日志」tab。
     # 页面 `sys.audit` 本身仍保留（见 PAGES 里的说明），只是不再对应菜单项。
     # sort 97 由此空出，保持 98 起不动，避免影响管理员已调整过的顺序。
     # 系统日志（docs/25 P3）：「系统管理」下，紧跟 AI 配置。
     _leaf("sys.log", sort=98, group_key="menu.system"),
-    _leaf("sys.pref", sort=99, group_key="menu.system"),
+    # 「系统偏好」不再有独立菜单项（第 17 轮：已并入「系统设置」的第三个 Tag）。
+    # 页面 `sys.pref` 仍是 `TabHiddenPageDef`（无页面码、跟随 `sys.settings`），
+    # 它的操作码 `system:config`（`sys.pref.write`）继续有效。
     # 周报模板（报告中心 docs/27 §7.6）：正文模板 / AI 提示词 / 生成时间
     _leaf("sys.report_template", sort=100, group_key="menu.system"),
-    # 权限配置（第 17 轮：**移入「系统管理」分组**）。
-    # 理由：它和「用户与角色」「组织架构」一样都属于**系统管理员职责**，放在系统管理下才符合操作习惯
-    # （历史上是顶层单项，注释写着"故意不放进系统管理分组：便于单独授给权限管理员"）。
+    # 权限配置（第 17 轮：**移入「系统管理」分组**，与 main 上的第 18 轮改动一致）。
     # ⚠️ **移动的是菜单位置，不是授权口径**：
     #   - 它的可见性仍由**叶子自己的** `menu:sys.perm` 决定（`build_nav` 对叶子要求
     #     "自己有权限 **且** 指向页面有页面码"），所以「进得了系统管理、但看不到权限配置」**依然成立**；
     #   - 分组 `menu:system` 只按"自己有权限 **或** 任一子菜单可见"显示（`build_nav`），
     #     因此把 `menu:sys.perm` 单独授给权限管理员、不授 `menu:system` 也能看到这一项。
-    #   - 老库的 `sys_menu.parent_menu_key` 由 `access_service.sync_catalog()` 按 `DEFAULT_NAV` 修正
-    #     （`is_dirty=1` 即管理员手工改过的行不会被覆盖）。
     _leaf("sys.perm", sort=101, group_key="menu.system"),
 ]
 
@@ -598,6 +696,10 @@ def _build_permission_codes() -> list[PermissionCodeDef]:
         )
     # 2) 页面码（详情页 / 不能单独授权的页面码也列出，覆盖同一 code）
     for page in PAGES:
+        # 第 17 轮：系统设置的 Tab 页没有页面码（`group=""`）→ 不进页面码清单；
+        # 它的操作码在上方统一归到宿主页面的分组（系统管理）。
+        if isinstance(page, TabHiddenPageDef):
+            continue
         if not page.page_code or menu_code(page.key) in {c.code for c in out}:
             continue
         sort += 1
@@ -624,13 +726,26 @@ def _build_permission_codes() -> list[PermissionCodeDef]:
         seen.add(action.code)
         sort += 1
         page = PAGE_BY_KEY.get(action.page_key)
+        # 宿主页面是系统设置的 Tab 时，操作码归到**宿主页面所在分组**（系统管理），
+        # 而不是平板页自己的 `group=""` —— 否则权限配置页会多出一个"其他"分组（第 17 轮）。
+        # ⚠️ `system:config` 是**多个操作共用的码**（分类与标签 / AI 配置 / 系统偏好），
+        #    按"第一个定义它的操作"取宿主，所以它归「数据资源」（分类与标签是它的主宿主，
+        #    历史上就是如此）。**不要**因为 AI/偏好也用它就把分组挪到系统管理——
+        #    那会让分类与标签的权限码显示在一个它已经不归属的分组里，越改越乱；
+        #    进系统设置靠的是别名 `system:config → menu:sys.settings`（见 ALIASES）与
+        #    `_expand_with_parents` 里按**动作 key** 补宿主页面的级联，都不依赖这里的分组。
+        host = PAGE_TAB_OF.get(action.page_key)
+        if host and host in PAGE_BY_KEY:
+            page_group = PAGE_BY_KEY[host].group
+        else:
+            page_group = page.group if page else "其他"
         out.append(
             PermissionCodeDef(
                 code=action.code,
                 name=action.name,
                 perm_type=PERM_TYPE_ACTION,
                 module=(page.module if page else "system"),
-                group=(page.group if page else "其他") or "其他",
+                group=page_group or "其他",
                 description=action.description,
                 sort=sort,
             )
@@ -698,13 +813,24 @@ ALIASES: dict[str, tuple[str, ...]] = {
     menu_code("menu.sys.user"): ("user:manage", "role:manage"),
     menu_code("menu.sys.datasource"): ("datasource:read", "datasource:write"),
     menu_code("menu.sys.category"): ("system:config",),
-    menu_code("menu.sys.notify"): ("system:config",),
-    menu_code("menu.sys.ai"): ("system:config", "ai:config"),
     menu_code("menu.sys.audit"): ("audit:view",),
     menu_code("menu.sys.log"): ("log:view",),
+    menu_code("menu.sys.perm"): ("role:manage",),
+    # 第 17 轮：通知配置 / AI 配置 / 系统偏好 三个菜单 + 三个页面码**合并为「系统设置」**（页内多 Tab）。
+    # 下面是"谁还能看见这三个老菜单码"的兼容口径（**不删条目**）：
+    #   · 没跑迁移 0019 的老库里 `sys_menu` 仍是这三行，`has("menu:menu.sys.notify")` 不能突然 false；
+    #   · 未迁移角色（只持有老动作码）也可能仍配着这些老菜单码。
+    # ⚠️ `menu:sys.notify` / `menu:sys.ai` / `menu:sys.pref` 的**页面码已作废**（`page_code` 为空串），
+    #    `CurrentUser.has()` 只查**一跳**别名，所以链路必须是：
+    #        老菜单码 `menu:menu.sys.notify` ──► 老动作码 `system:config`
+    #                                          ──► `menu:sys.settings`（见下方"老码 → 新码"段）
+    #    这里不要把 `menu:sys.notify` 写进别名值，那是个永远没人持有的死码。
+    menu_code("menu.sys.notify"): ("system:config",),
+    menu_code("menu.sys.ai"): ("system:config", "ai:view"),
     menu_code("menu.sys.pref"): ("system:config",),
-    menu_code("menu.sys.perm"): ("role:manage",),
-    menu_code("menu.sys.perm"): ("role:manage",),
+    # 「系统设置」菜单本身：只授了 `system:config` / `ai:view` 的老角色也要能看见入口
+    # （`ai:config` 只是历史别名值，不在 `PERMISSION_CODE_SET` 里，写在这里也只是死路，故不写）
+    menu_code("menu.sys.settings"): ("system:config", "ai:view"),
     # 操作码 ⇄ 老码（拆分前"一个码管多动作"的情况）
     "resource:edit": ("resource:write",),
     "resource:export": ("resource:import", "resource:read"),
@@ -779,8 +905,14 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "user:manage": ("menu:sys.user", "menu:sys.org"),
     "role:manage": ("menu:sys.user", "menu:sys.perm"),
     "datasource:read": ("menu:sys.datasource",),
-    "system:config": ("menu:sys.category", "menu:sys.notify", "menu:sys.ai", "menu:sys.pref"),
-    "ai:config": ("menu:sys.ai",),
+    # 第 17 轮：`system:config` 指向的页面码从三个老 Tab 页改为**系统设置**（唯一仍存活的页面码）。
+    # ⚠️ 这里**不要**再写一次 `"system:config"`（曾是重复键，后者会静默覆盖前者）；
+    #    老 Tab 页面码（`menu:sys.notify` 等）已作废，写进来只是死路。
+    "system:config": ("menu:sys.settings",),
+    # 默认"无别名"里已撤掉这两条：它们必须能定位到系统设置菜单，
+    # 否则"只授了 notify:config / ai:view 的角色"进去 403 而侧栏没入口（默认授权仍由 SYS_ONLY_CODES 控）。
+    "notify:config": ("menu:sys.settings",),
+    "ai:view": ("menu:sys.settings",),
     "audit:view": ("menu:sys.audit",),
     "applink:manage": ("menu:app.home",),
     # ---- 显式"无别名"：防止升级后自动获得危险权限 ----
@@ -790,7 +922,6 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "access:catalog_manage": (),
     "access:preview": (),
     "org:manage": (),
-    "notify:config": (),
 }
 
 
@@ -852,16 +983,32 @@ _DANGEROUS_CODES = {
     "datasource:read",
 }
 
-# 合并 feat-task-board（docs/27 系统日志）与报告中心（docs/27 周报模板）后的并集：
-# `sys.log` 来自日志改造，`sys.report_template` 来自报告中心，两者都要在集合里，
-# 否则「系统管理」下新增的页面不会被默认授权口径覆盖到。
+# 「系统管理」下**所有**页面（含第 17 轮并入系统设置的三个 Tab 页，以及日志改造 / 报告中心的
+# `sys.log` / `sys.report_template`）。用途与 `SYS_ONLY_CODES` 不同：这里是"哪些页面属于系统管理、
+# 默认不给内置角色"，而 `SYS_ONLY_CODES` 是"哪些**权限码**默认只给 admin"。
+# ⚠️ 数据源 / 分类与标签虽然**菜单**挂在「数据资源」下（第 17 轮），它们的 `module` 仍是 `system`
+#    （权限码 `datasource:*` / `system:config` 默认只给 admin），所以**留在这张表里**。
 _SYS_PAGE_KEYS = {
-    "sys.user", "sys.org", "sys.datasource", "sys.category", "sys.notify",
-    "sys.ai", "sys.audit", "sys.log", "sys.pref", "sys.perm", "sys.report_template",
+    "sys.user",
+    "sys.org",
+    "sys.datasource",
+    "sys.category",
+    "sys.notify",
+    "sys.ai",
+    "sys.audit",
+    "sys.log",
+    "sys.pref",
+    "sys.perm",
+    "sys.report_template",
+    "sys.settings",
 }
 
 # 「系统管理 / 权限配置」相关权限码：**默认只给 admin**（Q7 确认）。
 # 从默认授权里剔除，避免"随版本新增一个系统页，内置角色自动拿到"的越权默认值。
+# ⚠️ 本集合按**权限码**过滤，`_action_codes_for` 用它剔除操作码；
+#    菜单码/页面码（`menu:` 前缀）另由 `_menu_codes_for_pages_safe` → `_is_sys_menu_code` 动态剔除。
+#    所以 `menu:sys.settings`（系统设置的页面码）**不需要**、也**不应该**写进这里——
+#    写了不会生效（对 `menu:` 码没有过滤作用），只会让下一个人以为它被硬编码保护着。
 SYS_ONLY_CODES: set[str] = {
     "datasource:read",
     "datasource:write",
@@ -1031,13 +1178,22 @@ def _is_sys_menu_code(code: str) -> bool:
     if menu is None:
         return False
     if menu.is_group:
-        # 分组码：其下有任何系统页面 → 视为系统分组
-        return any(
-            PAGE_BY_KEY[m.page_key].module == "system"
+        # 分组码：其下**全部**叶子都是系统页面 → 视为系统分组。
+        # ⚠️ 必须是 all 而不是 any（第 17 轮改）：数据源 / 分类与标签移进「数据资源」后，
+        #    该分组下既有资源页面（leader/operator 本来就要看）又有系统页面；
+        #    若仍按 any 判，整个「数据资源」分组码会被判成系统码而从 leader/operator 的默认授权里剔除，
+        #    表现为「数据资源分组码没了」——分组码虽非硬门槛（build_nav 里叶子可见即可），
+        #    但权限配置页会显示成未勾选，误导管理员。空分组仍按 any（无叶子可判）→ False 分支处理。
+        child_modules = [
+            PAGE_BY_KEY[m.page_key].module
             for m in DEFAULT_NAV
             if m.group_key == menu_key and m.page_key in PAGE_BY_KEY
-        )
-    return bool(menu.page_key and PAGE_BY_KEY[menu.page_key].module == "system")
+        ]
+        return bool(child_modules) and all(mod == "system" for mod in child_modules)
+    if not menu.page_key or menu.page_key not in PAGE_BY_KEY:
+        return False
+    # 叶子指向的页面是系统设置的 Tab（无页面码、模块 system）还是系统页
+    return PAGE_BY_KEY[menu.page_key].module == "system"
 
 
 def _role_default_codes() -> dict[str, list[str]]:

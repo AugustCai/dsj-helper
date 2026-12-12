@@ -1,5 +1,5 @@
 <template>
-  <PageContainer title="通知配置" sub="预警发生时通过企业微信 / 钉钉 / 邮件推送给相关人员">
+  <PageContainer title="通知配置" sub="预警发生时通过企业微信 / 钉钉 / 邮件推送给相关人员" :embedded="embedded">
     <template #actions>
       <el-button :icon="Refresh" :loading="loading" @click="load">重载</el-button>
       <el-button type="primary" :loading="saving" :disabled="!canEdit" @click="saveAll">保存配置</el-button>
@@ -203,7 +203,12 @@ import { computed, onMounted, reactive, ref } from 'vue'
 
 import { post, put, safeGet } from '@/api/http'
 import PageContainer from '@/components/common/PageContainer.vue'
+
+
 import { useAuthStore } from '@/stores/auth'
+
+// 第 17 轮：并入「系统设置」后由父页面渲染页头，子页面只渲染内容（见 PageContainer 的 embedded）
+withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
 
 const auth = useAuthStore()
 const canEdit = computed(() => auth.has('system:config') || auth.isAdmin)

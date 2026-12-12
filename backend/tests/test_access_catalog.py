@@ -857,12 +857,18 @@ class TestNoCodePages:
     """
 
     def test_no_code_pages_have_empty_page_code(self):
-        """`group=""` 的页面（人人可进）页面码必须是空串，不能生成 `menu:<key>`。"""
-        no_code = {p.key for p in pd.PAGES if not p.page_code}
+        """`group=""` 的页面（人人可进）页面码必须是空串，不能生成 `menu:<key>`。
+
+        第 17 轮补充：系统设置的三个 Tab 页（通知配置 / AI 配置 / 系统偏好）也是 `group=""`
+        （页面码为空），但它们是 **TabHiddenPageDef**——"跟随宿主页面"，**不是**人人可进。
+        判据要排除它们，否则前端 `NO_CODE_PAGES` 会把系统配置页对所有人放开。
+        """
+        no_code = {p.key for p in pd.PAGES if not p.page_code and not p.is_tab}
         assert no_code == {"wb.home", "me.profile"}, (
             f"无码页面集变了：{sorted(no_code)}；新增/删除人人可进的页面必须同步 "
             "web/src/stores/auth.ts 的 NO_CODE_PAGES，否则前端守卫会判 403"
         )
+        assert {p.key for p in pd.PAGES if p.is_tab} == {"sys.notify", "sys.ai", "sys.pref"}
 
     def test_coded_pages_still_have_page_code(self):
         """其余页面照常生成页面码（不能因为修 bug 把权限闸门整体放开）。"""
@@ -894,7 +900,9 @@ class TestNoCodePages:
         m = re.search(r"NO_CODE_PAGES[^=]*=\s*new Set\(\[(.*?)\]\)", src, re.S)
         assert m, "stores/auth.ts 里找不到 NO_CODE_PAGES 定义"
         fe = set(re.findall(r"['\"]([\w.]+)['\"]", m.group(1)))
-        be = {p.key for p in pd.PAGES if not p.page_code}
+        # 第 17 轮：排除系统设置的 Tab 页（`TabHiddenPageDef`）——它们 page_code 也是空串，
+        # 但语义是"跟随宿主页面 sys.settings"，不能被当成人人可进的无码页面。
+        be = {p.key for p in pd.PAGES if not p.page_code and not p.is_tab}
         assert fe == be, f"前后端无码页面不一致：前端={sorted(fe)} 后端={sorted(be)}"
 
     def test_frontend_guard_terminates_on_profile_and_403(self):

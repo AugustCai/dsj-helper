@@ -1,5 +1,5 @@
 <template>
-  <PageContainer title="系统偏好" sub="全局配置项，保存后立即生效">
+  <PageContainer title="系统偏好" sub="全局配置项，保存后立即生效" :embedded="embedded">
     <div class="card" style="max-width: 760px">
       <el-form :model="form" label-width="140px" v-loading="loading">
         <el-form-item label="系统名称">
@@ -51,6 +51,11 @@ import { onMounted, reactive, ref } from 'vue'
 
 import { get, put } from '@/api/http'
 import PageContainer from '@/components/common/PageContainer.vue'
+
+// 第 17 轮：并入「系统设置」后由父页面渲染页头，子页面只渲染内容（见 PageContainer 的 embedded）
+withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
+
+
 
 const loading = ref(false)
 const saving = ref(false)
