@@ -1,7 +1,13 @@
 <template>
   <div class="page">
-    <!-- `embedded`：被父页面（如系统设置的 Tags）包进自己的页头时，不再渲染第二层标题与操作按钮，
-         只把子页面自己的 `#actions` 通过插槽抛给父级，避免"两层标题 + 两套保存按钮"的错位。 -->
+    <!--
+      `embedded`（第 17 轮）：被父页面（系统设置的 Tags）嵌进自己的页头时使用。
+
+      ⚠️ 嵌入模式**只隐藏页头（标题 + 页头那组操作按钮）**，`<slot />` 与子页面自己写在表单里的
+      底部按钮照常渲染。历史踩坑：早期这里在底部**又**渲染了一次 `#actions`，而 Notify/Ai/Preference
+      三个页面本来就在表单末尾各有一组「重置 + 保存」，于是屏幕上出现**两套保存按钮**（用户实测反馈）。
+      结论：嵌入模式**绝不复制** `#actions`。
+    -->
     <template v-if="!embedded">
       <div class="page-header">
         <div class="title-wrap">
@@ -16,7 +22,6 @@
       </div>
     </template>
     <slot />
-    <div v-if="embedded" class="embedded-actions"><slot name="actions" /></div>
   </div>
 </template>
 
@@ -38,7 +43,4 @@ function goBack() {
 .title-wrap { min-width: 0; }
 .title-row { display: flex; align-items: center; gap: 8px; }
 .back { margin-left: -8px; }
-/* 嵌入模式：页面自己的操作按钮沉到底部，不抢父页面页头 */
-.embedded-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
-.embedded-actions:empty { display: none; }
 </style>

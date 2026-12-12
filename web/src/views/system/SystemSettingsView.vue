@@ -1,9 +1,6 @@
 <template>
   <div class="settings-page">
     <PageContainer title="系统设置" sub="通知配置 / AI 配置 / 系统偏好 三块全局配置集中在这里">
-      <template #actions>
-        <el-button v-if="activeComp" :icon="Refresh" @click="reloadKey++">重载</el-button>
-      </template>
 
       <!-- ============ Tags（用户说的"用多个 Tags 装下这几个页面"） ============ -->
       <div class="tag-bar" role="tablist">
@@ -37,7 +34,7 @@
 
       <!-- ============ 内容区：子页面以 embedded 模式渲染（不重复渲染页头） ============ -->
       <div v-if="canOpen" class="settings-body">
-        <component :is="activeComp" v-if="activeComp" :key="`${current}-${reloadKey}`" embedded />
+        <component :is="activeComp" v-if="activeComp" :key="current" embedded />
       </div>
       <el-empty v-else class="mt-8" description="没有可查看的系统设置项（缺少权限）" />
     </PageContainer>
@@ -46,7 +43,7 @@
 
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { MagicStick, Message, Refresh, Setting } from '@element-plus/icons-vue'
+import { MagicStick, Message, Setting } from '@element-plus/icons-vue'
 import { computed, defineAsyncComponent, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -83,8 +80,6 @@ interface SettingsTab {
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
-
-const reloadKey = ref(0)
 
 const TABS: SettingsTab[] = [
   {
