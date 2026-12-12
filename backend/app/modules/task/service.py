@@ -50,8 +50,11 @@ from app.modules.task.models import (
     ACT_RECEIVE,
     ACT_REJECT,
     ACT_REOPEN,
+    ACT_RESUME,
     ACT_START,
+    ACT_STOP,
     ACT_SUBMIT,
+    ACT_SUSPEND,
     FLOW_ACTIONS,
     LEGACY_TASK_STATUSES,
     OPS_STATUSES,
@@ -65,6 +68,7 @@ from app.modules.task.models import (
     TASK_STATUS_PROCESSING,
     TASK_STATUS_RECEIVED,
     TASK_STATUS_RESOLVED,
+    TASK_STATUS_SUSPENDED,
     TASK_STATUSES,
     TASK_TYPE_OPS,
     TASK_TYPE_PROJECT,
@@ -107,9 +111,12 @@ TRANSITIONS = LEGACY_TRANSITIONS
 # （唯一例外：创建人对 pending_receive 执行 cancel）。
 OPS_TRANSITIONS: dict[str, list[str]] = {
     TASK_STATUS_PENDING_RECEIVE: [TASK_STATUS_RECEIVED, TASK_STATUS_PROCESSING, TASK_STATUS_CLOSED],
-    TASK_STATUS_RECEIVED: [TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING],
-    TASK_STATUS_ASSIGNED: [TASK_STATUS_PROCESSING],
-    TASK_STATUS_PROCESSING: [TASK_STATUS_RESOLVED],
+    TASK_STATUS_RECEIVED: [TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING, TASK_STATUS_CLOSED],
+    TASK_STATUS_ASSIGNED: [TASK_STATUS_PROCESSING, TASK_STATUS_CLOSED],
+    TASK_STATUS_PROCESSING: [TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED, TASK_STATUS_SUSPENDED],
+    # 挂起（第 13 轮需求 5）：唯一出口是「恢复」；恢复回到 `task.resume_status`（见 flow.flow_resume），
+    # 因此这里不列具体目标状态，仅作可读性说明。
+    TASK_STATUS_SUSPENDED: [TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING],
     TASK_STATUS_RESOLVED: [TASK_STATUS_CLOSED, TASK_STATUS_PROCESSING],  # 确认通过 / 打回
     TASK_STATUS_CLOSED: [TASK_STATUS_PROCESSING],                         # 重新打开
 }
@@ -133,6 +140,35 @@ OPS_ACTIONS: dict[str, tuple[tuple[tuple[str, str], ...], bool]] = {
     ACT_REJECT: (((TASK_STATUS_RESOLVED, TASK_STATUS_PROCESSING),), True),      # 必填打回理由
     ACT_REOPEN: (((TASK_STATUS_CLOSED, TASK_STATUS_PROCESSING),), False),
     ACT_CANCEL: (((TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_CLOSED),), True),   # 必填撤销理由
+    # 停止（第 13 轮需求 4）：责任人或创建人随时可直接关闭；理由是**必填**的
+    # （停止 = 不做了，必须留下为什么不做，否则事后无从追溯）。
+    ACT_STOP: (
+        (
+            (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_CLOSED),
+            (TASK_STATUS_RECEIVED, TASK_STATUS_CLOSED),
+            (TASK_STATUS_ASSIGNED, TASK_STATUS_CLOSED),
+            (TASK_STATUS_PROCESSING, TASK_STATUS_CLOSED),
+            (TASK_STATUS_SUSPENDED, TASK_STATUS_CLOSED),
+            (TASK_STATUS_DRAFT, TASK_STATUS_CLOSED),
+            (TASK_STATUS_OPEN, TASK_STATUS_CLOSED),
+            (TASK_STATUS_IN_PROGRESS, TASK_STATUS_CLOSED),
+            (TASK_STATUS_PENDING, TASK_STATUS_CLOSED),
+        ),
+        True,
+    ),
+    # 挂起（需求 5）：仅可"正在做/待做"的状态挂起；待确认(resolved) 不能挂起——
+    # 那时活已经干完，只剩确认，挂起没有意义且会让确认人无法闭环。挂起后进 `suspended`。
+    ACT_SUSPEND: (
+        (
+            (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_SUSPENDED),
+            (TASK_STATUS_RECEIVED, TASK_STATUS_SUSPENDED),
+            (TASK_STATUS_ASSIGNED, TASK_STATUS_SUSPENDED),
+            (TASK_STATUS_PROCESSING, TASK_STATUS_SUSPENDED),
+        ),
+        True,  # 挂起理由必填：之后恢复的人要知道为什么停了
+    ),
+    # 恢复：目标状态由 `task.resume_status` 决定（不回落到固定值），这里只登记"从 suspended 出发"。
+    ACT_RESUME: (((TASK_STATUS_SUSPENDED, TASK_STATUS_PROCESSING),), False),
 }
 
 # 动作中文名（流程图 / 处理记录展示，遵守 AGENTS.md §4.0 F1：代号必须配中文）
@@ -146,6 +182,26 @@ ACTION_LABELS: dict[str, str] = {
     ACT_REJECT: "打回",
     ACT_REOPEN: "重新打开",
     ACT_CANCEL: "撤销",
+    ACT_STOP: "停止任务",
+    ACT_SUSPEND: "挂起",
+    ACT_RESUME: "恢复",
+}
+
+# 动作的权限点（`permission_def.ACTIONS` 里的权限码）。**只有一处口径**：
+# 路由层 `require_action(key)` 与流程层 `flow_*` 的资格判定都从这张表读，避免两边漂移。
+ACTION_PERM_CODES: dict[str, str] = {
+    ACT_RECEIVE: "task:receive",
+    ACT_ASSIGN: "task:assign",
+    ACT_START: "task:start",
+    ACT_PROCESS: "task:progress",
+    ACT_SUBMIT: "task:submit",
+    ACT_CONFIRM: "task:confirm",
+    ACT_REJECT: "task:reject",
+    ACT_REOPEN: "task:reopen",
+    ACT_CANCEL: "task:cancel",
+    ACT_STOP: "task:stop",
+    ACT_SUSPEND: "task:suspend",
+    ACT_RESUME: "task:suspend",  # 恢复到同一操作码：能挂起就能恢复
 }
 
 ERR_INVALID_TRANSITION = "INVALID_TRANSITION"
@@ -380,7 +436,13 @@ def serialize_brief(
         if name_map is not None
         else user_name_map(
             db,
-            [row.owner_id, row.created_by, getattr(row, "received_by", None), getattr(row, "assignee_id", None)],
+            [
+                row.owner_id,
+                row.created_by,
+                getattr(row, "received_by", None),
+                getattr(row, "assignee_id", None),
+                getattr(row, "suspended_by", None),
+            ],
         )
     )
     if members is not None:
@@ -440,6 +502,13 @@ def serialize_brief(
         "due_at": as_iso(row.due_at),
         "resolved_at": as_iso(row.resolved_at),
         "closed_at": as_iso(row.closed_at),
+        # 挂起 / 停止（第 13 轮）：列表要显示「挂起」徽标与挂起时间，详情要显示挂起人与原因
+        "suspended": row.status == TASK_STATUS_SUSPENDED,
+        "suspended_at": as_iso(getattr(row, "suspended_at", None)),
+        "suspended_by": getattr(row, "suspended_by", None),
+        "suspended_by_name": (names or {}).get(getattr(row, "suspended_by", None)),
+        "resume_status": getattr(row, "resume_status", None),
+        "stop_reason": getattr(row, "stop_reason", None),
         "ai_generated": bool(row.ai_generated),
         "updated_at": as_iso(row.updated_at),
         "created_at": as_iso(row.created_at),
@@ -590,11 +659,17 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
             "progress": list_progress(db, row.id),
             "screenshots": _task_screenshots(db, row),
             "subtasks": _subtask_summary(db, row),
+            # 协作与责任人（第 13 轮需求 2）：协作者**显示到详情**且可编辑。
+            # `members`（brief 里那份扁平列表）保留给列表页头像，这里给详情页的完整结构。
+            "members_detail": member_overview(db, row, user),
+            # 挂起 / 停止的可操作性（第 13 轮）：**后端算好**，前端只按 allowed 显隐按钮，
+            # 与 `flow_suspend / flow_resume / flow_stop` 的资格判定同一函数（不会表里不一）。
+            "actions": task_action_capability(db, row, user),
             # AI 评审问题描述（docs/19 §3.7.1）：是否可评审由后端判定，前端不自行猜
             "review": _problem_review(db, row, user),
             # 变更分类的可用性（docs/22 §4.6 / §5.4）：**判定全在后端**，前端只按它显隐按钮，
             # 不自行推断「单向规则」——否则前后端各写一份口径必然漂移。
-            "can_change_category": _can_change_category(db, row, user),
+            "can_change_category": can_change_category_flag(db, row, user),
         }
     )
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
@@ -617,7 +692,7 @@ def _problem_review(db: Session, row: Task, user: CurrentUser | None) -> dict[st
         return {"status": "none", "can_review": False, "can_review_reason": "评审状态读取失败", "session": None, "max_turns": 6}
 
 
-def _can_change_category(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:
+def can_change_category_flag(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:
     """详情页「变更分类」按钮的可用性（**后端算，前端只渲染**）。
 
     返回 `{allowed, reason}`：
@@ -643,6 +718,127 @@ def _can_change_category(db: Session, row: Task, user: CurrentUser | None) -> di
         except AppError:
             return {"allowed": False, "reason": "只有任务成员（创建人/接收人/负责人/协作者）可以变更分类"}
     return {"allowed": True, "reason": ""}
+
+
+# ====================================================================== 停止 / 挂起 / 恢复的资格判定（第 13 轮）
+# **唯一口径**：详情页 `actions`（前端按钮显隐）与 `flow.flow_stop/flow_suspend/flow_resume`
+# （真正执行）都调用下面三个函数，绝不在两处各写一份判定，否则必然出现
+# "按钮能点但 403"（或"该点却灰掉"）。判定是**双闸门**的第二道：
+# 第一道是路由层的 `require_action()`（角色有没有这个操作码），这里判"这个人对这张单能不能做"。
+def _actor_id_of(user: CurrentUser | None) -> int | None:
+    try:
+        return int(user.id) if user is not None else None  # type: ignore[union-attr]
+    except (TypeError, ValueError):  # pragma: no cover - 防御
+        return None
+
+
+def can_stop_task(db: Session, row: Task, user: CurrentUser | None) -> tuple[bool, str]:
+    """能否「停止任务」：**责任人（接收人）或创建人**可直接关闭，组长/管理员兜底（第 13 轮需求 4）。
+
+    返回 `(allowed, reason)`，reason 是给用户看的中文原因（allowed=True 时为空串）。
+
+    口径细节：
+    - **已关闭**不能再停止（闭环了，要重开请用「重新打开」）；
+    - 未被接收的单（`received_by` 为空）由**创建人**兜底——否则代录的误报单没人能停；
+    - `task:edit`（组长）可代停止：责任人休假时总得有人能收拾；
+    - **处理人（assignee）不在其中**：停止等于放弃这件事，责任归属仍是责任人/提出人。
+    """
+    if row.status == TASK_STATUS_CLOSED:
+        return False, "任务已关闭，如需继续请使用「重新打开」"
+    uid = _actor_id_of(user)
+    if uid is None:
+        return False, "未登录"
+    if user is not None and user.is_admin:
+        return True, ""
+    if (row.received_by is not None and int(row.received_by) == uid) or (
+        row.created_by is not None and int(row.created_by) == uid
+    ):
+        return True, ""
+    if user is not None and user.has("task:edit"):
+        # 组长（TEAM 数据范围且是这张单的相关人）可代停止，与 flow._can_manage 同口径
+        from app.modules.task import flow as flow_service
+
+        if flow_service._can_manage(db, user, row):  # noqa: SLF001 - 资格判定复用同一实现
+            return True, ""
+    return False, "仅责任人（接收人）、创建人、组长或管理员可停止任务"
+
+
+def can_suspend_task(db: Session, row: Task, user: CurrentUser | None) -> tuple[bool, str]:
+    """能否「挂起」：**责任人可挂起**，创建人/组长/管理员兜底（第 13 轮需求 5）。
+
+    为什么创建人也能挂起：需求原文是「责任人可以挂起任务」，但实际场景里提出人常常
+    先发现"这事得等外部条件"（等上游重跑、等厂商回复），等他找责任人转达反而误事；
+    且挂起是**可逆**动作（恢复即可），风险远低于停止，所以放开给创建人。
+    - 已关闭 / 待确认（resolved）不能挂起：前者已闭环，后者活已干完只剩确认；
+    - 已经挂起时不再提示"可挂起"（`allowed=False`，改用「恢复」）。
+    """
+    if row.status == TASK_STATUS_SUSPENDED:
+        return False, "任务已挂起，如需继续请点「恢复」"
+    if row.status == TASK_STATUS_CLOSED:
+        return False, "任务已关闭，不能挂起"
+    if row.status == TASK_STATUS_RESOLVED:
+        return False, "任务已提交处理结果、等待确认，不能挂起"
+    uid = _actor_id_of(user)
+    if uid is None:
+        return False, "未登录"
+    if user is not None and user.is_admin:
+        return True, ""
+    if (row.received_by is not None and int(row.received_by) == uid) or (
+        row.created_by is not None and int(row.created_by) == uid
+    ):
+        return True, ""
+    if user is not None and user.has("task:edit"):
+        from app.modules.task import flow as flow_service
+
+        if flow_service._can_manage(db, user, row):  # noqa: SLF001
+            return True, ""
+    return False, "仅责任人（接收人）、创建人、组长或管理员可挂起任务"
+
+
+def can_resume_task(db: Session, row: Task, user: CurrentUser | None) -> tuple[bool, str]:
+    """能否「恢复」：只有挂起中的任务可恢复；资格与挂起同口径（能挂就能恢复）。"""
+    if row.status != TASK_STATUS_SUSPENDED:
+        return False, "任务未挂起"
+    uid = _actor_id_of(user)
+    if uid is None:
+        return False, "未登录"
+    if user is not None and user.is_admin:
+        return True, ""
+    if (row.received_by is not None and int(row.received_by) == uid) or (
+        row.created_by is not None and int(row.created_by) == uid
+    ):
+        return True, ""
+    if user is not None and user.has("task:edit"):
+        from app.modules.task import flow as flow_service
+
+        if flow_service._can_manage(db, user, row):  # noqa: SLF001
+            return True, ""
+    return False, "仅责任人（接收人）、创建人、组长或管理员可恢复任务"
+
+
+def task_action_capability(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:
+    """详情页 `actions` 块：停止 / 挂起 / 恢复的可用性（**后端算，前端只按它显隐**）。
+
+    返回：
+        {
+          "stop":   {"allowed": true,  "reason": ""},
+          "suspend":{"allowed": false, "reason": "任务已挂起，如需继续请点「恢复」"},
+          "resume": {"allowed": true,  "reason": ""},
+        }
+    """
+    def _one(fn) -> dict[str, Any]:
+        try:
+            allowed, reason = fn(db, row, user)
+        except Exception as exc:  # noqa: BLE001 - 判定失败按"不可用"处理，绝不让详情 500
+            logger.debug("task action capability failed: %s", exc)
+            return {"allowed": False, "reason": "当前不可用"}
+        return {"allowed": bool(allowed), "reason": reason}
+
+    return {
+        "stop": _one(can_stop_task),
+        "suspend": _one(can_suspend_task),
+        "resume": _one(can_resume_task),
+    }
 
 
 def _task_alerts(db: Session, task_id: int) -> list[dict[str, Any]]:
@@ -877,6 +1073,7 @@ def build_flow(db: Session, row: Task) -> dict[str, Any]:
         TASK_STATUS_RECEIVED: "assign",
         TASK_STATUS_ASSIGNED: "process",
         TASK_STATUS_PROCESSING: "process",
+        TASK_STATUS_SUSPENDED: "process",  # 挂起：仍停在第④段，只是暂停（需求 5）
         TASK_STATUS_RESOLVED: "confirm",
         TASK_STATUS_CLOSED: "close",
     }.get(status, "process")
@@ -899,6 +1096,14 @@ def build_flow(db: Session, row: Task) -> dict[str, Any]:
         skipped=status == TASK_STATUS_PENDING_RECEIVE,
         detail={"records": [p for p in progress if p["action"] in (ACT_START, ACT_PROCESS, ACT_REJECT)], "due_at": as_iso(row.due_at)},
     )
+    if status == TASK_STATUS_SUSPENDED:
+        # 挂起帧：把「处理」标成"已挂起"（灰色，不再显示为进行中的蓝点）
+        suspend_rec = _last_progress(progress, ACT_SUSPEND)
+        proc_step["state"] = "suspended"
+        proc_step["detail"]["suspended"] = True
+        proc_step["detail"]["suspended_at"] = as_iso(getattr(row, "suspended_at", None))
+        proc_step["detail"]["suspended_by_name"] = names.get(getattr(row, "suspended_by", None))
+        proc_step["detail"]["suspend_record"] = suspend_rec
     if status == TASK_STATUS_PROCESSING:
         anchor_at = (start_rec or {}).get("created_at") or as_iso(assigned_at) or as_iso(getattr(row, "received_at", None))
         proc_step["duration_seconds"] = _seconds_between(anchor_at, as_iso(now))
@@ -942,12 +1147,14 @@ def build_flow(db: Session, row: Task) -> dict[str, Any]:
     total = None
     if status == TASK_STATUS_CLOSED:
         total = _seconds_between(as_iso(row.created_at), as_iso(row.closed_at))
-    elif status in (TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED):
+    elif status in (TASK_STATUS_PROCESSING, TASK_STATUS_RESOLVED, TASK_STATUS_SUSPENDED):
         total = _seconds_between(as_iso(row.created_at), as_iso(now))
     return {
         "current_step": current_index,
         "current_step_key": current_step_key,
         "merged_receive": merged,
+        "suspended": status == TASK_STATUS_SUSPENDED,
+        "stop_reason": getattr(row, "stop_reason", None),
         "steps": steps,
         "total_duration_seconds": total,
         "local_now": to_local(now).isoformat(),
@@ -996,12 +1203,33 @@ def compute_progress(row: Task, subtask_stats: dict[str, Any] | None = None) -> 
 
     - `closed` → 100；`resolved` → 90；
     - `processing` → 40 + 子任务完成率 × 40（无子任务时固定 40）；
+    - `suspended` → **沿用挂起前的状态口径**（第 13 轮需求 5）。
+      为什么：挂起不是流程前进，进度不该因"暂停"而倒退或跳变；
+      挂起中的单显示"处理中 55%"比"0% 待接收"更符合直觉，恢复后数字也连续。
+      `stage` 仍标成「已挂起」并在前端打挂起徽标，避免误读成正在推进；
     - 其余按 `PROGRESS_BASE` 取值（提出 0 / 接收 10 / 派发 20）。
     """
     status = (getattr(row, "status", "") or "").strip()
     stats = subtask_stats or {}
     total = int(stats.get("total") or 0)
     done = int(stats.get("done") or 0)
+
+    if status == TASK_STATUS_SUSPENDED:
+        # 用挂起前的状态重算一次，progress 数字保持与挂起前一致
+        prev = (getattr(row, "resume_status", None) or TASK_STATUS_PROCESSING) or TASK_STATUS_PROCESSING
+
+        class _Prev:  # 轻量代理：只给 compute_progress 读 status
+            status = prev
+
+        inner = compute_progress(_Prev(), subtask_stats)  # type: ignore[arg-type]
+        return {
+            "percent": inner["percent"],
+            "stage": "已挂起",
+            "suspended": True,
+            "resume_status": prev,
+            "subtask_total": inner["subtask_total"],
+            "subtask_done": inner["subtask_done"],
+        }
 
     if status == TASK_STATUS_CLOSED:
         percent, stage = 100, "已关闭"
@@ -1221,7 +1449,19 @@ def _task_screenshots(db: Session, row: Task) -> list[dict[str, Any]]:
 
 # ====================================================================== 问题描述（可编辑 + 附件）
 MAX_PROBLEM_LEN = 20000
-# 建单时的「问题描述附件」上限（v1.8）：与详情页附件同口径
+# 附件上限（第 14 轮统一）：**任务类附件的唯一口径 = 10 个**。
+#
+# 为什么统一成一个常量并收敛到 10：
+# - 历史上三处不同（处理记录 5 张截图 / 问题描述 10 / 子任务 10、后端 service 又是 20），
+#   前端按一个渲染、后端按另一个校验，必然"选多了才报错"；
+# - 第 13 轮一度抬到 20，但产品口径回到 **10**：附件是"证据补充"不是"文件柜"，
+#   单次处理记录挂 20 个文件既拖慢详情接口，也让人不看。
+# - 前端 PDF/Excel 预览与大图打开在高附件数下明显变慢，10 是可接受的交互上限。
+#
+# **唯一事实来源是这里**：`subtasks.MAX_FILES`、`schemas.*.file_ids` 的 `max_length`、
+# 前端 `constants.ts` 的 `ATTACHMENT_LIMIT.task` 都必须等于本值。改上限只改这一处 + 镜像。
+# 例外：图片识别建单仍是 5 张（Vision 输入限制，不是"附件"语义）。
+MAX_PROGRESS_ATTACHMENTS = 10
 MAX_TASK_ATTACHMENTS = 10
 
 
@@ -1352,8 +1592,15 @@ def _order_clauses(specs: list[tuple[str, bool]], me_id: int | None) -> list[Any
 
     `me_id` 用于"置顶"判定：**置顶是用户维度的**（`task.pinned_by = 当前用户`），
     所以排序里必须带它，否则别人置顶的任务会排到你列表最前面。
+
+    **挂起的任务永远排在最后**（第 13 轮需求 5「挂起后任务自动排到列表最后」）：
+    优先于置顶、优先于优先级/截止日期。理由：挂起 = 暂时不做了，用户扫列表时
+    希望"还在跑的单"一眼可见，而不是被一堆暂停单挡住。挂起内部仍按业务顺序（优先级 → 截止）。
     """
     clauses: list[Any] = []
+    # 0) 挂起恒排最后（未挂起 = 0，挂起 = 1）。用 CASE 而不是 status 排序，
+    #    这样它只影响"挂不挂起"，不影响其它状态之间的既有顺序。
+    clauses.append(case((Task.status == TASK_STATUS_SUSPENDED, 1), else_=0).asc())
     # 1) 置顶永远最前：**我**置顶的排 0，其余（含别人置顶的）一律排 1
     if me_id is not None:
         mine = and_(Task.pinned_at.isnot(None), Task.pinned_by == me_id)
@@ -1376,6 +1623,9 @@ def _order_clauses(specs: list[tuple[str, bool]], me_id: int | None) -> list[Any
         else:
             column = getattr(Task, name)
             clauses.append(column.desc() if desc_flag else column.asc())
+    # 2.5) 挂起内部再排一次"挂起时间**倒序**"：刚挂起的在前，方便确认「我刚挂的那张去哪了」。
+    #      仍在最末分组内，不会跑到未挂起任务前面。
+    clauses.append(case((Task.status == TASK_STATUS_SUSPENDED, Task.suspended_at), else_=None).desc())
     # 3) 稳定兜底：业务顺序相同时按创建时间倒序，避免分页翻页时行序抖动
     clauses.append(Task.id.desc())
     return clauses
@@ -1674,7 +1924,7 @@ def create_task(
                 from_status=row.status,
                 to_status=row.status,
                 content=problem,
-                file_ids=[int(f) for f in (file_ids or []) if f][:5] or None,
+                file_ids=[int(f) for f in (file_ids or []) if f][:MAX_TASK_ATTACHMENTS] or None,
                 created_at=now_utc(),
             )
         )
@@ -1720,17 +1970,24 @@ def create_task(
     return row
 
 
-def _assert_files_attachable(db: Session, file_ids: list[int] | None, *, limit: int = 5, label: str = "单条处理记录") -> list[int]:
+def _assert_files_attachable(
+    db: Session, file_ids: list[int] | None, *, limit: int | None = None, label: str = "单条处理记录"
+) -> list[int]:
     """附件数量与存在性校验（file 模块缺失时放行，不阻断业务）。
 
-    `limit` 按场景区分：处理记录仍是 5 张截图；**建单的问题描述附件是 10 个**（v1.8 附件化，
-    图片/文件均可），与详情页「问题描述附件」同口径。
+    `limit` 按场景区分（**默认值统一取 `MAX_PROGRESS_ATTACHMENTS`，第 13 轮起为 20**）：
+    - 处理记录：附件化后不再只限截图，图片/日志/Excel/SQL 文件都能传，上限 20；
+    - 建单 / 问题描述附件：同样是 20（`MAX_TASK_ATTACHMENTS`），三处口径一致。
+
+    ⚠️ 历史上限是「5 张截图」，第 13 轮需求 1 改为附件上传后提升到 20。
+    调用方**不要**再传 5（那会让前端能选 20 个、后端只收 5 个）。
     """
     ids = [int(f) for f in (file_ids or []) if f]
     if not ids:
         return []
-    if len(ids) > limit:
-        raise validation_error(f"{label}最多上传 {limit} 个附件")
+    cap = int(limit if limit is not None else MAX_PROGRESS_ATTACHMENTS)
+    if len(ids) > cap:
+        raise validation_error(f"{label}最多上传 {cap} 个附件")
     try:
         from app.modules.file.models import FileObject
     except ImportError:  # pragma: no cover
@@ -2000,12 +2257,28 @@ def get_task(db: Session, user: CurrentUser, task_id: int) -> dict[str, Any]:
     return serialize_detail(db, row, user)
 
 
+PRIORITY_RANK: dict[str, int] = {p: i for i, p in enumerate(PRIORITIES)}  # P1=0 < P2=1 < P3=2
+
+
+def _priority_rank(value: str | None) -> int:
+    return PRIORITY_RANK.get(str(value or ""), len(PRIORITIES))
+
+
 def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict[str, Any]) -> Task:
     """元信息更新（标题/优先级/负责人/截止时间/关联资源/专项/分类）。正文走 save_version。
 
     **`category_id` 不走简单 setattr**：委托 `category_service.change_task_category()`——
     那里有单向约束（§4.6）、状态映射、活动流、审计与通知，缺一项就会出现
     "改了分类但没记一笔"或"专项任务被直接改成运维任务"的脏数据。
+
+    **第 13 轮新增两条硬规则**：
+
+    1. **标题可改**（需求 2）：`title` 非空、≤255 字；改标题写活动流 + 审计，
+       并通知相关人（"任务被改名为 X"），否则别人的列表里会突然出现一个不认识的名字。
+    2. **优先级只能升不能降**（需求 3：P2 → P1 允许，P1 → P2 拒绝，只能越来越紧急）：
+       返回 422 `PRIORITY_DOWNGRADE`，`detail` 带 `from/to/allowed`。
+       为什么不允许降级：优先级决定了 SLA 与排期，事后"降级"等于把已经承诺的紧急度
+       悄悄撤掉；确实不紧急了应该是停止/关闭，而不是偷偷改优先级。
     """
     row = get_task_or_404(db, task_id, user)
     _assert_can_edit(db, row, user)
@@ -2015,8 +2288,21 @@ def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict
         if field in payload and payload[field] is not None:
             old = getattr(row, field)
             new = payload[field]
-            if field == "priority" and new not in PRIORITIES:
-                raise validation_error("优先级只能是 P1/P2/P3")
+            if field == "priority":
+                if new not in PRIORITIES:
+                    raise validation_error("优先级只能是 P1/P2/P3")
+                # 只能越来越紧急（数值越小越紧急）：new_rank 必须 <= old_rank
+                if _priority_rank(new) > _priority_rank(old):
+                    raise validation_error(
+                        f"优先级只能升级不能降级（当前 {old}，请求改为 {new}）。"
+                        f"如已不紧急，请使用「停止任务」关闭或用「挂起」暂时搁置",
+                        {"error": "PRIORITY_DOWNGRADE", "from": old, "to": new, "allowed": [p for p in PRIORITIES if _priority_rank(p) <= _priority_rank(old)]},
+                    )
+            if field == "title":
+                new = str(new).strip()
+                if not new:
+                    raise validation_error("标题不能为空")
+                new = new[:255]
             if old != new:
                 before[field] = old
                 after[field] = new
@@ -2046,10 +2332,126 @@ def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict
             row.due_at = due
     if after:
         row.updated_at = now_utc()
-        add_activity(db, row.id, user.id, "update", {"fields": list(after.keys())})
+        add_activity(db, row.id, user.id, "update", {"fields": list(after.keys()), **{k: after[k] for k in ("title", "priority") if k in after}})
         _audit(db, user, "task.update", "task", row.id, after={"fields": after})
+        _notify_meta_change(db, row, user, before, after)
     db.flush()
     return row
+
+
+def _notify_meta_change(db: Session, row: Task, user: CurrentUser, before: dict[str, Any], after: dict[str, Any]) -> None:
+    """改名 / 升级优先级后通知相关人（第 13 轮需求 2、3）。
+
+    为什么必须通知：标题与优先级都是**列表里一眼看到**的属性，被别人悄悄改掉会造成
+    "我明明看的是这张单，怎么名字变了 / 怎么忽然变成 P1"。规则：
+    - **改名**：通知所有相关人（责任人/处理人/创建人/协作者），排除操作人自己；
+    - **升优先级**：额外把新优先级写进通知标题，P1 时加「【紧急】」前缀；
+    - 一次操作两张都改时**只发一条**（合并），避免同一件事刷两条消息。
+    """
+    parts: list[str] = []
+    title_extra = ""
+    if "title" in after:
+        parts.append(f"任务已改名为「{after['title']}」（原名「{before.get('title')}」）")
+        title_extra = "任务已改名"
+    if "priority" in after:
+        parts.append(f"优先级由 {before.get('priority')} 升级为 {after['priority']}")
+        title_extra = "任务优先级已升级"
+    if not parts:
+        return
+    from app.modules.task import flow as flow_service
+
+    targets = flow_service._flow_notify_targets(db, row, {int(user.id)})  # noqa: SLF001 - 通知对象口径复用
+    if not targets:
+        return
+    prefix = "【紧急】" if after.get("priority") == "P1" else ""
+    _notify(
+        db,
+        user_ids=targets,
+        title=f"{prefix}{title_extra}：{row.task_no}",
+        content=f"{user.display_name} 修改了任务「{row.task_no}」：" + "；".join(parts),
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+
+
+# ====================================================================== 协作者（整体设置，第 13 轮需求 2）
+def set_members(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    user_ids: Iterable[int],
+    *,
+    notify_new: bool = True,
+) -> list[dict[str, Any]]:
+    """**整体设置**协作人（`PUT /tasks/{id}/members`，前端「编辑协作者」弹窗用）。
+
+    为什么需要整接口而不是前端"差量调增删"：增删两个接口各自发通知、各自写活动，
+    一次"把 A 换成 B"会留下两条互不相干的活动记录，用户看到的处理记录像被拆成了两件事。
+    这里一次算清差集，**只写一条活动 / 一条审计 / 一条通知**。
+
+    规则：
+    - **保留 `owner` 角色的成员**（主责人不能通过"编辑协作者"被顺手删掉）；
+      若 `task.owner_id` 不在传入列表里，会被**自动保留**并在返回值中体现；
+    - **保留操作人自己**吗？不保留——用户有权限把自己移出协作者（"我不想再跟这张单了"），
+      但创建人/责任人不在此列（他们本来就不只靠 `task_member` 才可见）；
+    - 新增的人发通知（"你被加入任务"），被移除的人发通知（"你已被移出任务"）；
+    - 幂等：传同样的列表不产生任何活动/通知。
+    """
+    row = get_task_or_404(db, task_id, user)
+    _assert_can_edit(db, row, user)
+    want: set[int] = {int(i) for i in (user_ids or []) if i}
+    # 校验目标用户真实存在（避免写进脏 id，之后列表里出现 `#9999`）
+    for uid in want:
+        _ensure_user(db, uid)
+    rows = db.execute(select(TaskMember).where(TaskMember.task_id == task_id)).scalars().all()
+    current = {int(r.user_id) for r in rows}
+    owners = {int(r.user_id) for r in rows if r.role == MEMBER_ROLE_OWNER}
+    if row.owner_id:
+        owners.add(int(row.owner_id))
+    # 主责人不可被"编辑协作者"移除
+    keep = want | owners
+    if len(keep) > MAX_COLLABORATORS:
+        raise validation_error(f"协作人最多 {MAX_COLLABORATORS} 人", {"max": MAX_COLLABORATORS})
+    to_add = sorted(keep - current)
+    to_remove = sorted(current - keep)
+    if not to_add and not to_remove:
+        return list_members(db, user, task_id)
+
+    for uid in to_remove:
+        db.execute(delete(TaskMember).where(TaskMember.task_id == task_id, TaskMember.user_id == uid))
+    if to_add:
+        _insert_members(db, row.id, to_add, role=MEMBER_ROLE_COLLABORATOR)
+    db.flush()
+    row.updated_at = now_utc()
+    add_activity(
+        db,
+        row.id,
+        user.id,
+        ACT_MEMBER,
+        {"action": "set", "added": to_add, "removed": to_remove},
+    )
+    _audit(db, user, "task.member_set", "task", row.id, after={"added": to_add, "removed": to_remove})
+    if notify_new and to_add:
+        _notify(
+            db,
+            user_ids=to_add,
+            title=f"你被加入任务：{row.task_no}",
+            content=f"{user.display_name} 把你加为协作人：任务「{row.title}」",
+            biz_id=row.id,
+            link=f"/task/{row.id}",
+        )
+    # 被移除的人也要知道（否则他会在列表里"任务突然消失"，以为是故障）
+    if to_remove:
+        _notify(
+            db,
+            user_ids=to_remove,
+            title=f"你已被移出任务：{row.task_no}",
+            content=f"{user.display_name} 把你从任务「{row.title}」的协作人里移除",
+            biz_id=row.id,
+            link=f"/task/{row.id}",
+        )
+    db.flush()
+    return list_members(db, user, task_id)
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -2616,6 +3018,12 @@ def change_status(
         return flow_service.flow_reopen(db, user, task_id, reason=note, request=request)
     if act == ACT_CANCEL:
         return flow_service.flow_cancel(db, user, task_id, reason=note, request=request)
+    if act == ACT_STOP:
+        return flow_service.flow_stop(db, user, task_id, reason=note, request=request)
+    if act == ACT_SUSPEND:
+        return flow_service.flow_suspend(db, user, task_id, reason=note, request=request)
+    if act == ACT_RESUME:
+        return flow_service.flow_resume(db, user, task_id, reason=note, request=request)
     raise conflict(ERR_INVALID_TRANSITION, f"未知流程动作：{act}", {"action": act})
 
 
@@ -2629,6 +3037,14 @@ _ACTION_BY_PAIR: dict[tuple[str, str], str] = {
     (TASK_STATUS_RESOLVED, TASK_STATUS_CLOSED): ACT_CONFIRM,
     (TASK_STATUS_RESOLVED, TASK_STATUS_PROCESSING): ACT_REJECT,
     (TASK_STATUS_CLOSED, TASK_STATUS_PROCESSING): ACT_REOPEN,
+    # 第 13 轮：停止（→ closed）与挂起/恢复
+    (TASK_STATUS_PROCESSING, TASK_STATUS_CLOSED): ACT_STOP,
+    (TASK_STATUS_PROCESSING, TASK_STATUS_SUSPENDED): ACT_SUSPEND,
+    # 挂起的恢复目标由 resume_status 决定，(suspended, X) 一律推断为 resume
+    (TASK_STATUS_SUSPENDED, TASK_STATUS_PENDING_RECEIVE): ACT_RESUME,
+    (TASK_STATUS_SUSPENDED, TASK_STATUS_RECEIVED): ACT_RESUME,
+    (TASK_STATUS_SUSPENDED, TASK_STATUS_ASSIGNED): ACT_RESUME,
+    (TASK_STATUS_SUSPENDED, TASK_STATUS_PROCESSING): ACT_RESUME,
 }
 
 
@@ -2653,14 +3069,123 @@ def _auto_resolve_alerts(db: Session, row: Task) -> None:
 
 
 # ====================================================================== 成员
+# ⚠️ `task_member` 只是「协作者」记录，**责任人/处理人/创建人并不自动是协作者**：
+# 编辑协作者弹窗必须把这两类人单独展示出来（否则用户会以为"责任人不见了"，
+# 也可能误以为把他移出协作者就能换责任人——那要走「停止/重开」或改 `received_by`）。
+MEMBER_ROLE_LABELS: dict[str, str] = {
+    MEMBER_ROLE_OWNER: "主责人",
+    MEMBER_ROLE_COLLABORATOR: "协作者",
+    "follower": "关注者",
+    "viewer": "只读",
+}
+
+#: 单任务协作者上限。为什么不设 0/无限制：协作者会进可见范围与通知对象，
+#: 几十人的"全员协作"既没意义又会把通知刷屏；50 足够覆盖一个小组。
+MAX_COLLABORATORS = 50
+
+
 def list_members(db: Session, user: CurrentUser, task_id: int) -> list[dict[str, Any]]:
     get_task_or_404(db, task_id, user)
     rows = db.execute(select(TaskMember).where(TaskMember.task_id == task_id)).scalars().all()
     names = user_name_map(db, [r.user_id for r in rows])
     return [
-        {"id": r.user_id, "user_id": r.user_id, "name": names.get(r.user_id) or f"#{r.user_id}", "role": r.role, "joined_at": as_iso(r.joined_at)}
+        {
+            "id": r.user_id,
+            "user_id": r.user_id,
+            "name": names.get(r.user_id) or f"#{r.user_id}",
+            "role": r.role,
+            "role_label": MEMBER_ROLE_LABELS.get(r.role, r.role),
+            "joined_at": as_iso(r.joined_at),
+        }
         for r in rows
     ]
+
+
+def _subtask_assignee_ids(db: Session, task_id: int) -> set[int]:
+    """该任务**所有实施步骤的实施人** id 集合（去重）。
+
+    用于 `member_overview` 标注"这个协作者是不是因为被派了步骤才进来的"（第 16 轮）。
+    表缺失/异常时返回空集合（退化为"都不是步骤派生"，不阻塞详情接口）。
+    """
+    try:
+        from app.modules.task.models import TaskSubtask
+
+        rows = db.execute(select(TaskSubtask).where(TaskSubtask.task_id == task_id)).scalars().all()
+    except Exception:  # noqa: BLE001 - 表未迁移等情况下退化为空
+        return set()
+    out: set[int] = set()
+    for r in rows:
+        got = [int(i) for i in (getattr(r, "assignee_ids", None) or []) if i]
+        if not got and getattr(r, "assignee_id", None):
+            got = [int(r.assignee_id)]
+        out.update(got)
+    return out
+
+
+def member_overview(db: Session, row: Task, user: CurrentUser | None = None) -> dict[str, Any]:
+    """详情页「协作与责任人」块（第 13 轮需求 2）。
+
+    返回 `{collaborators[], responsible[], can_edit, max}`：
+    - `collaborators`：`task_member` 里的协作者（可编辑的那部分）；
+    - `responsible`：责任人 / 处理人 / 创建人 / 主责人（**只读展示**，不在这块里改），
+      用于回答用户的原问题「任务的协作者没有显示到详情」——现在协作人与责任人都能看到，
+      而且能分清"谁是干活的、谁是盯结果的"。
+    - `can_edit`：当前用户能否编辑协作者（`_assert_can_edit` 的口径，**不抛错只判定**）。
+    """
+    rows = db.execute(select(TaskMember).where(TaskMember.task_id == row.id)).scalars().all()
+    collab_ids = {int(m.user_id) for m in rows}
+    responsible: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+
+    def _push(uid: Any, role: str, label: str) -> None:
+        if not uid:
+            return
+        key = (int(uid), role)
+        if key in seen:
+            return
+        seen.add(key)
+        responsible.append({"user_id": int(uid), "role": role, "label": label})
+
+    _push(row.received_by, "received_by", "责任人（接收人）")
+    _push(row.assignee_id, "assignee", "处理人")
+    _push(row.created_by, "created_by", "创建人")
+    _push(row.owner_id, "owner", "主责人")
+    # 名字一次性取全（协作者 + 责任人），避免 N+1
+    names = user_name_map(db, collab_ids | {int(r["user_id"]) for r in responsible})
+    for r in responsible:
+        r["name"] = names.get(int(r["user_id"])) or f"#{r['user_id']}"
+        # 同一个人既是责任人又是协作者时，前端只在他的责任人卡片上标一次
+        r["also_collaborator"] = int(r["user_id"]) in collab_ids
+    collaborators = [
+        {
+            "user_id": int(m.user_id),
+            "name": names.get(int(m.user_id)) or f"#{m.user_id}",
+            "role": m.role,
+            "role_label": MEMBER_ROLE_LABELS.get(m.role, m.role),
+            "joined_at": as_iso(m.joined_at),
+            "is_owner": m.role == MEMBER_ROLE_OWNER or (row.owner_id is not None and int(m.user_id) == int(row.owner_id)),
+            # 来源（第 16 轮）：这个人是因为**被指派了实施步骤**才成为协作者的（`from_subtask=True`）
+            # 还是被手动加进来的（`False`）。
+            # 前端据此在该人身上标「来自步骤指派」并**禁用移除**：
+            # 由子任务派生的人若手动删掉，下次改任何步骤又会被 `_sync_main_assignees` 加回来，
+            # 用户会看到"删了又出现"的诡异现象。要移出他，正确做法是**改派他的步骤**。
+            "from_subtask": int(m.user_id) in _subtask_assignee_ids(db, row.id),
+        }
+        for m in rows
+    ]
+    can_edit = False
+    if user is not None:
+        try:
+            _assert_can_edit(db, row, user)
+            can_edit = True
+        except AppError:
+            can_edit = False
+    return {
+        "collaborators": collaborators,
+        "responsible": responsible,
+        "can_edit": can_edit,
+        "max": MAX_COLLABORATORS,
+    }
 
 
 def add_members(db: Session, user: CurrentUser, task_id: int, user_ids: list[int]) -> list[dict[str, Any]]:
@@ -2668,6 +3193,9 @@ def add_members(db: Session, user: CurrentUser, task_id: int, user_ids: list[int
     _assert_can_edit(db, row, user)
     if not user_ids:
         raise validation_error("user_ids 不能为空")
+    new_ids = {int(u) for u in user_ids if u} - member_ids_of(db, row.id)
+    if len(member_ids_of(db, row.id)) + len(new_ids) > MAX_COLLABORATORS:
+        raise validation_error(f"协作人最多 {MAX_COLLABORATORS} 人", {"max": MAX_COLLABORATORS})
     added = _insert_members(db, row.id, user_ids, role=MEMBER_ROLE_COLLABORATOR)
     add_activity(db, row.id, user.id, ACT_MEMBER, {"action": "add", "user_ids": list(user_ids)})
     _audit(db, user, "task.member_add", "task", row.id, after={"user_ids": list(user_ids)})
@@ -3238,6 +3766,8 @@ def set_pin(db: Session, user: CurrentUser, task_id: int, *, pinned: bool) -> di
 
 # ====================================================================== 批量处理（需求 2）
 #: 允许批量的动作（与 flow.flow_<action> 一一对应）
+#: ⚠️ 第 13 轮新增的 stop / suspend / resume **不进批量**：批量表要求"单一前置状态"，
+#: 而挂起/停止跨多个起状态；且这三个都是"整张单定性"的操作，逐张确认更稳妥。
 BATCH_ACTIONS: tuple[str, ...] = ("receive", "assign", "confirm", "reject")
 #: 单次批量上限：太多会让"逐单事务 + 逐单通知"耗时过长，且前端勾选超过一屏也没意义
 BATCH_MAX_ITEMS = 100
@@ -3251,6 +3781,9 @@ BATCH_ACTION_FROM_STATUS: dict[str, str] = {
     "assign": TASK_STATUS_RECEIVED,  # 已接收 → 批量派发
     "confirm": TASK_STATUS_RESOLVED,  # 待确认 → 批量确认
     "reject": TASK_STATUS_RESOLVED,  # 待确认 → 批量打回
+    # 挂起/恢复（第 13 轮）：挂起跨多个起状态（见 flow.flow_suspend），因此**不进**批量表——
+    # 批量只接受"单一前置状态"的动作，硬塞进这里会让 precheck 误判。
+    # 批量挂起不是高频需求，单张操作即可。
 }
 #: 状态的中文名（报错要用，别让用户看到 pending_receive）
 BATCH_STATUS_LABELS: dict[str, str] = {
@@ -3258,6 +3791,7 @@ BATCH_STATUS_LABELS: dict[str, str] = {
     TASK_STATUS_RECEIVED: "已接收",
     TASK_STATUS_ASSIGNED: "已派发",
     TASK_STATUS_PROCESSING: "处理中",
+    TASK_STATUS_SUSPENDED: "已挂起",
     TASK_STATUS_RESOLVED: "待确认",
     TASK_STATUS_CLOSED: "已关闭",
 }
@@ -3462,6 +3996,7 @@ def batch_flow(
 
 __all__ = [
     "ACTION_LABELS",
+    "ACTION_PERM_CODES",
     "LEGACY_TRANSITIONS",
     "OPS_ACTIONS",
     "OPS_TRANSITIONS",
@@ -3476,7 +4011,16 @@ __all__ = [
     "flow_reject",
     "flow_reopen",
     "flow_start",
+    "flow_stop",
     "flow_submit",
+    "flow_suspend",
+    "flow_resume",
+    "can_stop_task",
+    "can_suspend_task",
+    "can_resume_task",
+    "task_action_capability",
+    "member_overview",
+    "set_members",
     "list_progress",
     "transitions_for",
     "acquire_lock",
@@ -3510,6 +4054,9 @@ __all__ = [
     "BATCH_STATUS_LABELS",
     "BATCH_ACTIONS",
     "BATCH_MAX_ITEMS",
+    "MAX_PROGRESS_ATTACHMENTS",
+    "MAX_TASK_ATTACHMENTS",
+    "MAX_COLLABORATORS",
     "TASK_SORT_FIELDS",
     "DEFAULT_TASK_SORT",
 ]

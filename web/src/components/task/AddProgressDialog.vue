@@ -1,7 +1,15 @@
 <template>
-  <el-dialog :model-value="modelValue" :title="title" width="560px" append-to-body @update:model-value="close">
+  <!--
+    处理记录 / 流转动作的「说明 + 附件」弹窗（docs/18 §13.3 / 第 13 轮需求 1）。
+
+    ⚠️ 第 13 轮改动：**「截图」→「附件」**。原来只允许 `accept="image/*"`、上限 5 张，
+    实际运维场景里要传的是日志、SQL、Excel 导出、压测报告……只能截图既传不了也看不清。
+    现在：任意文件、上限 `ATTACHMENT_LIMIT`（20 个）、图片仍可点开大图、其它文件走
+    `AttachmentList` 的类型徽标 + 预览/下载（与问题描述 / 子任务附件同一套渲染）。
+  -->
+  <el-dialog :model-value="modelValue" :title="title" width="620px" append-to-body @update:model-value="close">
     <el-form ref="formRef" :model="form" :rules="rules" label-width="92px">
-      <el-form-item label="处理说明" prop="content">
+      <el-form-item :label="fieldLabel" prop="content">
         <el-input
           v-model="form.content"
           type="textarea"
@@ -12,44 +20,35 @@
         />
       </el-form-item>
 
-      <el-form-item label="截图">
-        <div class="uploader">
-          <el-upload
-            :show-file-list="false"
-            :auto-upload="false"
-            accept="image/*"
-            multiple
-            :on-change="onPick"
-          >
-            <el-button size="small" :loading="uploading">
-              <el-icon style="margin-right: 4px"><Picture /></el-icon>
-              选择图片（最多 5 张）
-            </el-button>
-          </el-upload>
-          <div v-if="images.length" class="thumbs">
-            <div v-for="(f, i) in images" :key="f.id" class="thumb-wrap">
-              <el-image :src="f.url" fit="cover" class="thumb" />
-              <el-icon class="remove" @click="images.splice(i, 1)"><Close /></el-icon>
-            </div>
-          </div>
-        </div>
-        <div class="hint">截图可选；上传后可点击放大查看。</div>
+      <!-- 附件：统一走 `AttachmentUploader`（点选 + **拖拽** + 上限 + 预览/删除，第 14 轮） -->
+      <el-form-item label="附件">
+        <AttachmentUploader
+          v-model="fileIds"
+          :files="files"
+          :limit="ATTACHMENT_LIMIT.task"
+          variant="thumb"
+          @update:files="(v) => (files = v)"
+        />
       </el-form-item>
+      <!-- 动作的补充说明（如"接收后你将成为责任人"），放在按钮前让用户提交前就知道后果 -->
+      <el-alert v-if="hint" :title="hint" type="info" :closable="false" show-icon class="action-hint" />
     </el-form>
 
     <template #footer>
       <el-button @click="close">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">提交</el-button>
+      <el-button type="primary" :loading="saving" @click="submit">{{ confirmText || '提交' }}</el-button>
     </template>
   </el-dialog>
 </template>
 
 <script setup lang="ts">
-import { Close, Picture } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import type { FormInstance, FormRules, UploadFile } from 'element-plus'
-import { reactive, ref, watch } from 'vue'
-import { post, upload } from '@/api/http'
+import type { FormInstance, FormRules } from 'element-plus'
+import { computed, reactive, ref, watch } from 'vue'
+import { post } from '@/api/http'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
+import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
+import { ATTACHMENT_LIMIT } from '@/utils/constants'
 
 const props = withDefaults(
   defineProps<{
@@ -61,6 +60,18 @@ const props = withDefaults(
     /** 字段名：progress 用 content，submit 用 summary，reject 用 reason */
     field?: 'content' | 'summary' | 'reason'
     required?: boolean
+    /** 说明字段的中文名（打回理由 / 停止原因…）；不传按 `field` 推断 */
+    label?: string
+    /** 提交按钮文案（默认为「提交」；如「接收」「确认完成」） */
+    confirmText?: string
+    /**
+     * 额外随请求发送的字段（第 13 轮）：
+     * 例如 `receive` 需要 `{receive_and_start: true}` —— 附件/说明与动作参数**一次**提交，
+     * 而不是"先传附件再单独发动作"（那样网络上会有两步、第二步失败时附件已上传成孤儿）。
+     */
+    extra?: Record<string, unknown>
+    /** 按钮下方的补充提示（可选，例如"接收后你将成为责任人"） */
+    hint?: string
   }>(),
   {
     url: '',
@@ -68,6 +79,10 @@ const props = withDefaults(
     placeholder: '例如：已联系 DBA，等待授权…',
     field: 'content',
     required: true,
+    label: '',
+    confirmText: '',
+    extra: () => ({}),
+    hint: '',
   },
 )
 
@@ -75,49 +90,44 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'done
 
 const formRef = ref<FormInstance>()
 const form = reactive({ content: '' })
-const images = ref<Array<{ id: number; url: string }>>([])
+/** 已选附件（由 `AttachmentUploader` 维护并回写；提交时直接取这里） */
+const files = ref<AttachmentFile[]>([])
+const fileIds = ref<number[]>([])
 const saving = ref(false)
-const uploading = ref(false)
+
+/** 说明字段的中文标签（F1：别让界面出现 `summary` / `reason` 这种代号） */
+const fieldLabel = computed(() => {
+  if (props.label) return props.label
+  return { content: '处理说明', summary: '处理说明', reason: '理由' }[props.field] || '说明'
+})
 
 const rules: FormRules = {
-  content: [{ required: props.required, message: '请填写说明', trigger: 'blur' }],
+  content: [{ required: props.required, message: `请填写${fieldLabel.value}`, trigger: 'blur' }],
 }
 
+// 每次打开都清空（附件与说明不跨次带入）
 watch(
   () => props.modelValue,
   (v) => {
     if (v) {
       form.content = ''
-      images.value = []
+      files.value = []
+      fileIds.value = []
     }
   },
 )
-
-async function onPick(file: UploadFile) {
-  if (!file.raw) return
-  if (images.value.length >= 5) {
-    ElMessage.warning('最多 5 张截图')
-    return
-  }
-  uploading.value = true
-  try {
-    const res = await upload<{ id: number }>('/files', file.raw)
-    images.value.push({ id: res.id, url: `/api/v1/files/${res.id}` })
-  } catch {
-    // http.ts 已 toast
-  } finally {
-    uploading.value = false
-  }
-}
 
 async function submit() {
   const ok = await formRef.value?.validate().catch(() => false)
   if (!ok) return
   saving.value = true
   try {
+    // ⚠️ 顺序：先铺 extra（动作参数，如 receive_and_start），再写说明与附件 ——
+    // 后写的字段优先，避免 extra 里意外带的 content/file_ids 覆盖用户在弹窗里填的内容。
     const payload: Record<string, unknown> = {
+      ...props.extra,
       [props.field]: form.content.trim(),
-      file_ids: images.value.map((i) => i.id),
+      file_ids: fileIds.value,
     }
     const res = await post(props.url, payload)
     emit('done', res)
@@ -135,44 +145,15 @@ function close() {
 </script>
 
 <style scoped>
-.uploader {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+/* 附件区的样式全部由 `AttachmentUploader` 自带，这里不再维护 .uploader / .hint */
+
+/* 动作后果提示：位于提交按钮上方，与附件说明区分开 */
+.action-hint {
+  margin-top: 4px;
 }
 
-.thumbs {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.thumb-wrap {
-  position: relative;
-}
-
-.thumb {
-  width: 64px;
-  height: 64px;
-  border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-}
-
-.remove {
-  position: absolute;
-  top: -6px;
-  right: -6px;
-  background: var(--el-color-danger, #f56c6c);
-  color: #fff;
-  border-radius: 50%;
-  padding: 2px;
-  cursor: pointer;
+.action-hint :deep(.el-alert__title) {
   font-size: 12px;
-}
-
-.hint {
-  font-size: 12px;
-  color: var(--el-text-color-secondary, #909399);
   line-height: 1.6;
 }
 </style>

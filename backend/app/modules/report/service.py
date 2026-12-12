@@ -101,6 +101,8 @@ STATUS_LABELS = {
     "received": "已接收",
     "assigned": "已派发",
     "processing": "处理中",
+    # 挂起（第 13 轮需求 5）：未闭环，报表统计里必须能认出来
+    "suspended": "已挂起",
     "resolved": "待确认",
     "closed": "已关闭",
 }

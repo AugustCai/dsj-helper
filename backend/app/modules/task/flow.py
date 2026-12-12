@@ -29,15 +29,19 @@ from app.modules.task.models import (
     ACT_RECEIVE,
     ACT_REJECT,
     ACT_REOPEN,
+    ACT_RESUME,
     ACT_START,
     ACT_STATUS,
+    ACT_STOP,
     ACT_SUBMIT,
+    ACT_SUSPEND,
     TASK_STATUS_ASSIGNED,
     TASK_STATUS_CLOSED,
     TASK_STATUS_PENDING_RECEIVE,
     TASK_STATUS_PROCESSING,
     TASK_STATUS_RECEIVED,
     TASK_STATUS_RESOLVED,
+    TASK_STATUS_SUSPENDED,
     TASK_TYPE_OPS,
     Task,
     TaskProgress,
@@ -245,7 +249,7 @@ def _write_progress(
         from_status=from_status,
         to_status=to_status,
         content=(content or "").strip() or None,
-        file_ids=[int(f) for f in (file_ids or []) if f][:5] or None,
+        file_ids=[int(f) for f in (file_ids or []) if f][: _svc.MAX_PROGRESS_ATTACHMENTS] or None,
         rejected_from=rejected_from,
         created_at=now_utc(),
     )
@@ -411,6 +415,13 @@ def _apply_status(
         row.confirmed_by = user.id
         row.confirmed_at = now
         row.closed_at = now
+        row.stop_reason = "confirm"  # closed 的来源（报告里「确认完成」才算做完的事）
+    elif action == ACT_STOP:
+        # 停止（第 13 轮需求 4）：责任人/创建人直接关闭。**不清 confirmed_by**
+        # （没人"确认"过），但同样写 closed_at 并按 closed 口径闭环。
+        row.closed_at = now
+        row.stop_reason = "stop"
+        row.reminder_sent_at = None  # 已闭环，不必再提醒组长
     elif action == ACT_REJECT:
         row.rejected_count = int(row.rejected_count or 0) + 1
         row.resolved_at = None
@@ -420,12 +431,23 @@ def _apply_status(
         # 否则「负责人确认打回 → 又退给负责人 → 负责人重新派发」多绕一圈。
         row.assignee_id = _reject_target_id(db, row, user)
         row.assigned_at = now
+    elif action == ACT_SUSPEND:
+        # 挂起（第 13 轮需求 5）：记住挂起前的状态，恢复时回到它（而不是固定回 assigned）。
+        # 若从 `pending_receive` 挂起，恢复后仍应回 `pending_receive`——责任尚未落，不能凭空派发。
+        row.suspended_at = now
+        row.suspended_by = user.id
+        row.resume_status = from_status
+    elif action == ACT_RESUME:
+        row.suspended_at = None
+        row.suspended_by = None
+        row.resume_status = None
     elif action in (ACT_REOPEN, ACT_CANCEL):
         row.closed_at = None
         row.resolved_at = None
         row.submitted_at = None
         row.confirmed_by = None
         row.confirmed_at = None
+        row.stop_reason = None
     _add_activity(db, row.id, user.id, ACT_STATUS, {"from": from_status, "to": to_status, "action": action})
     _audit(db, user, f"task.{action}", "task", row.id, after={"from": from_status, "to": to_status}, ip=_client_ip_ipinfo(request))
 
@@ -582,6 +604,13 @@ def flow_add_progress(
     _assert_flow_task(row)
     if row.status in (TASK_STATUS_CLOSED, TASK_STATUS_PENDING_RECEIVE):
         raise conflict(ERR_INVALID_TRANSITION, f"当前状态「{ACTION_LABELS.get(row.status, row.status)}」不能添加处理记录", {"from": row.status, "action": ACT_PROCESS})
+    if row.status == TASK_STATUS_SUSPENDED:
+        # 挂起中的单只能「恢复」后再补记：挂起的语义就是"静止"，允许写记录会让它看起来还在推进
+        raise conflict(
+            ERR_INVALID_TRANSITION,
+            "任务已挂起，请先「恢复」后再添加处理记录",
+            {"from": row.status, "action": ACT_PROCESS, "hint": ACT_RESUME},
+        )
     if not (user.id in {row.received_by, row.assignee_id} or _can_manage(db, user, row)):
         raise forbidden("仅接收人、处理人、组长或管理员可添加处理记录")
     text = _require_text(content, "处理说明")
@@ -796,9 +825,14 @@ def flow_cancel(
     task_id: int,
     *,
     reason: str | None = None,
+    file_ids: list[int] | None = None,
     request: Any | None = None,
 ) -> dict[str, Any]:
-    """撤销（`pending_receive → closed`）：**仅创建人**，仅待接收（docs/18 §4.4），用于误报。"""
+    """撤销（`pending_receive → closed`）：**仅创建人**，仅待接收（docs/18 §4.4），用于误报。
+
+    `file_ids`：撤销同样可以带附件（第 13 轮补充）——例如"误报"的证明材料（重复单截图、
+    另一张单的链接截图），没有附件的撤销记录事后无法自证为什么撤。
+    """
     row = get_task_or_404(db, task_id, user)
     _assert_flow_task(row)
     if row.status != TASK_STATUS_PENDING_RECEIVE:
@@ -806,11 +840,157 @@ def flow_cancel(
     if row.created_by is None or int(row.created_by) != int(user.id):
         raise forbidden("仅创建人可撤销待接收任务")
     text = _require_text(reason, "撤销理由")
+    files = _assert_files_attachable(db, file_ids)
     now = now_utc()
     _apply_status(db, row, user, action=ACT_CANCEL, to_status=TASK_STATUS_CLOSED, now=now, request=request)
-    _write_progress(db, row, user, ACT_CANCEL, from_status=TASK_STATUS_PENDING_RECEIVE, to_status=TASK_STATUS_CLOSED, content=text)
+    _write_progress(
+        db,
+        row,
+        user,
+        ACT_CANCEL,
+        from_status=TASK_STATUS_PENDING_RECEIVE,
+        to_status=TASK_STATUS_CLOSED,
+        content=text,
+        file_ids=files,
+    )
     db.flush()
     _project_phase_hook(db, row.id)  # 撤销也是"closed"，期内计数要重算（docs/20 §7.1）
+    return flow_snapshot(db, row, user)
+
+
+# ------------------------------------------------------------------ 停止 / 挂起 / 恢复（第 13 轮需求 4、5）
+def flow_stop(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    reason: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """**停止任务**（`任何未闭环状态 → closed`）：责任人 / 创建人可直接关闭（需求 4）。
+
+    与「确认完成」（confirm）的区别：
+    - confirm：处理人提交结果 → 负责人**确认通过** → 关闭（闭环的正经路径，算"做完了"）；
+    - stop：不需要走确认，责任人/创建人**直接叫停**（误报、重复单、外部条件变化…），
+      落库 `stop_reason="stop"`，报告里不会算成"确认完成"。
+
+    资格判定**复用 `service.can_stop_task`**（详情页 `actions.stop` 用的是同一个函数），
+    避免"按钮能点但 403"。理由必填（停止 = 不做了，必须留下为什么不做）。
+    """
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    tex = _require_text(reason, "停止原因")
+    can, why = _svc.can_stop_task(db, row, user)
+    if not can:
+        # 状态不对 → 409 INVALID_TRANSITION（与其它动作一致）；纯资格不足 → 403
+        if row.status == TASK_STATUS_CLOSED:
+            raise _invalid_transition(row, ACT_STOP)
+        raise forbidden(why or "无权停止该任务")
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    from_status = row.status
+    _apply_status(db, row, user, action=ACT_STOP, to_status=TASK_STATUS_CLOSED, now=now, request=request)
+    _write_progress(db, row, user, ACT_STOP, from_status=from_status, to_status=TASK_STATUS_CLOSED, content=tex, file_ids=files)
+    _notify(
+        db,
+        user_ids=[u for u in [row.assignee_id, *_flow_notify_targets(db, row, {user.id})] if u],
+        title=f"任务已停止：{row.task_no}",
+        content=f"{_actor_name(db, user)} 停止了任务「{row.title}」：{tex[:120]}",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    # 停止也是"closed"：专项期内计数要重算（docs/20 §7.1），与 confirm 同口径
+    _project_phase_hook(db, row.id)
+    return flow_snapshot(db, row, user)
+
+
+def flow_suspend(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    reason: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """**挂起任务**（`pending_receive/received/assigned/processing → suspended`，需求 5）。
+
+    - 资格：`service.can_suspend_task`（责任人 / 创建人 / 组长 / 管理员）；
+    - 理由**必填**：之后要恢复的人得知道当初为什么停；
+    - 挂起后列表里**自动排到最后**（`service._order_clauses` 的 CASE 0/1），
+      但仍是"未闭环"（`TASK_STATUS_ACTIVE` 含 suspended），待办/漏斗都还看得见。
+    - 挂起前状态记进 `task.resume_status`，恢复时回到它。
+    """
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status not in (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING):
+        raise _invalid_transition(row, ACT_SUSPEND)
+    can, why = _svc.can_suspend_task(db, row, user)
+    if not can:
+        raise forbidden(why or "无权挂起该任务")
+    tex = _require_text(reason, "挂起原因")
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    from_status = row.status
+    _apply_status(db, row, user, action=ACT_SUSPEND, to_status=TASK_STATUS_SUSPENDED, now=now, request=request)
+    _write_progress(
+        db, row, user, ACT_SUSPEND, from_status=from_status, to_status=TASK_STATUS_SUSPENDED, content=tex, file_ids=files
+    )
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id}),
+        title=f"任务已挂起：{row.task_no}",
+        content=f"{_actor_name(db, user)} 挂起了任务「{row.title}」：{tex[:120]}",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
+    return flow_snapshot(db, row, user)
+
+
+def flow_resume(
+    db: Session,
+    user: CurrentUser,
+    task_id: int,
+    *,
+    reason: str | None = None,
+    file_ids: list[int] | None = None,
+    request: Any | None = None,
+) -> dict[str, Any]:
+    """**恢复任务**（`suspended → 挂起前的状态`，需求 5）。
+
+    目标状态读 `task.resume_status`（挂起时记录），兜底 `processing`：
+    - 从 `pending_receive` 挂起的，恢复后仍是 `pending_receive`（不该凭空变成"有人认领"）；
+    - 从 `received/assigned` 挂起的回到原状态，处理人指派关系**全程保留**
+      （挂起不清 `assignee_id`，恢复后谁处理还是谁）。
+    """
+    row = get_task_or_404(db, task_id, user)
+    _assert_flow_task(row)
+    if row.status != TASK_STATUS_SUSPENDED:
+        raise _invalid_transition(row, ACT_RESUME)
+    can, why = _svc.can_resume_task(db, row, user)
+    if not can:
+        raise forbidden(why or "无权恢复该任务")
+    target = (getattr(row, "resume_status", None) or TASK_STATUS_PROCESSING)
+    # 白名单：只允许回到挂起前可能出现的 4 个状态（防止脏数据把任务恢复成 resolved/closed）
+    if target not in (TASK_STATUS_PENDING_RECEIVE, TASK_STATUS_RECEIVED, TASK_STATUS_ASSIGNED, TASK_STATUS_PROCESSING):
+        target = TASK_STATUS_PROCESSING
+    tex = (reason or "").strip() or None
+    files = _assert_files_attachable(db, file_ids)
+    now = now_utc()
+    _apply_status(db, row, user, action=ACT_RESUME, to_status=target, now=now, request=request)
+    _write_progress(db, row, user, ACT_RESUME, from_status=TASK_STATUS_SUSPENDED, to_status=target, content=tex, file_ids=files)
+    _notify(
+        db,
+        user_ids=_flow_notify_targets(db, row, {user.id}),
+        title=f"任务已恢复：{row.task_no}",
+        content=f"{_actor_name(db, user)} 恢复了任务「{row.title}」，当前状态「{_svc.BATCH_STATUS_LABELS.get(target, target)}」",
+        biz_id=row.id,
+        link=f"/task/{row.id}",
+    )
+    db.flush()
     return flow_snapshot(db, row, user)
 
 

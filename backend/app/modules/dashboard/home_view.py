@@ -80,13 +80,17 @@ from app.modules.dashboard.datasets import has_table
 logger = get_logger(__name__)
 
 # 漏斗阶段顺序（与 task/service.py 的 OPS_TRANSITIONS 一致；前端只按这个顺序渲染）
+# 挂起（第 13 轮需求 5）排在「处理中」之后、「待确认」之前：它仍是未闭环的活，只是暂停了。
+# 为什么必须放进漏斗：否则挂起的单从漏斗里"消失"，而 KPI 待办里还算着它 → 数字对不上，
+# 用户会以为挂起把任务弄丢了。
 FUNNEL_STAGES: list[tuple[str, str, str]] = [
     ("pending_receive", "待接收", "已反馈，等运维接单"),
     ("received", "已接收", "有人认领，待决定谁处理"),
     ("assigned", "已派发", "已指派给处理人，等待开始"),
     ("processing", "处理中", "处理人正在处理"),
+    ("suspended", "已挂起", "暂时停下，等待外部条件或人（可恢复）"),
     ("resolved", "待确认", "处理人已提交结果，等接收人确认"),
-    ("closed", "已关闭", "确认通过，闭环结束"),
+    ("closed", "已关闭", "确认通过或已停止，闭环结束"),
 ]
 
 # 进度分桶（未闭环任务）。边界与 `compute_progress()` 的阶梯一致：

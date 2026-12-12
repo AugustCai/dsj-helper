@@ -2,7 +2,9 @@
   <!--
     运维任务详情（docs/18 §13.2 / D13）
     与专项任务的关键差异：**没有 Markdown 正文、没有编辑锁**；
-    内容 = 基本信息 + 问题描述 + 问题截图 + 处理记录时间线 + 按状态显示的操作区。
+    内容 = 基本信息 + 协作与责任人 + 问题描述（含附件）+ 实施步骤 + 处理记录时间线 + 按状态显示的操作区。
+    第 13 轮：处理记录附件由「截图」改为「附件（≤20，任意类型）」；新增「协作与责任人」卡片、
+    标题/优先级修改入口、停止 / 挂起 / 恢复（docs/24）。
   -->
   <div class="ops-detail">
     <!-- 顶部 -->
@@ -10,7 +12,23 @@
       <span class="mono text-3">{{ task.task_no }}</span>
       <el-tag size="small" type="primary" effect="plain">运维任务</el-tag>
       <TaskStatusTag :value="task.status" />
-      <SeverityTag :value="task.priority" />
+      <el-tooltip :content="SEVERITY_HELP[task.priority] || '优先级'" placement="top">
+        <span class="prio-wrap">
+          <SeverityTag :value="task.priority" />
+          <!-- 优先级只能升级（第 13 轮需求 3）：P3→P2→P1，降级被后端 422 拒绝 -->
+          <el-button
+            v-if="canEditMeta && upgradeTargets.length > 1 && task.status !== 'closed'"
+            class="prio-up"
+            size="small"
+            text
+            :icon="Top"
+            :loading="busy === 'priority'"
+            @click="openPriorityDialog"
+          >
+            升级
+          </el-button>
+        </span>
+      </el-tooltip>
       <el-tag v-if="task.source === 'alert'" size="small" type="warning" effect="plain">来自预警</el-tag>
       <el-tag v-else-if="task.source === 'ai'" size="small" type="success" effect="plain">来自图片识别</el-tag>
       <span class="spacer" />
@@ -29,7 +47,29 @@
       </el-dropdown>
     </div>
 
-    <h1 class="title">{{ displayTitle }}</h1>
+    <h1 class="title">
+      <span class="title-text">{{ displayTitle }}</span>
+      <!-- 标题可改（第 13 轮需求 2）：只有能编辑任务的人看到笔形入口；已关闭任务不可改 -->
+      <el-tooltip v-if="canEditMeta" v-bind="TOOLTIP_DELAY" :content="titleEditHint" placement="top">
+        <span class="title-edit-wrap">
+          <el-button class="title-edit" text :icon="EditPen" :disabled="task.status === 'closed'" @click="openTitleDialog">
+            改标题
+          </el-button>
+        </span>
+      </el-tooltip>
+    </h1>
+
+    <!-- 挂起横幅（第 13 轮需求 5）：挂起中的任务在详情页顶部明确告知原因与恢复方式 -->
+    <el-alert v-if="task.status === 'suspended'" type="warning" :closable="false" show-icon class="suspend-banner">
+      <template #title>
+        任务已挂起<template v-if="task.suspended_by_name">（{{ task.suspended_by_name }}）</template>
+        <template v-if="task.suspended_at">：{{ fmtTime(task.suspended_at) }}</template>
+      </template>
+      <div class="sb-body">
+        <span v-if="suspendReasonText">原因：{{ suspendReasonText }}</span>
+        <span v-else>挂起期间不能添加处理记录；恢复后任务回到挂起前的状态。</span>
+      </div>
+    </el-alert>
 
     <!-- 总体进度（docs/19 v1.1）：后端算好，前端只渲染 -->
     <div class="progress-bar-wrap">
@@ -116,6 +156,61 @@
         </el-descriptions>
       </div>
 
+      <!--
+        协作与责任人（第 13 轮需求 2）。
+        用户原话：「任务的协作者没有显示到详情，而且目前没法改协作人」——
+        这里把**协作者**（可编辑）与**责任人/处理人/创建人/主责人**（只读）分两排展示：
+        协作者 = 被拉进来一起看/一起干的人；责任人 = 对这张单的最终结果负责的人。
+        以前详情页完全没有协作人，只能在列表页看头像，也根本没有任何修改入口。
+      -->
+      <div class="card">
+        <div class="card-title">
+          协作与责任人
+          <el-button
+            v-if="membersEditable"
+            size="small"
+            type="primary"
+            plain
+            :icon="User"
+            style="margin-left: 8px"
+            @click="openMemberDialog"
+          >
+            编辑协作人
+          </el-button>
+        </div>
+
+        <div class="member-block">
+          <span class="mb-label">责任人</span>
+          <div class="mb-chips">
+            <el-tooltip
+              v-for="r in responsibleList"
+              :key="`${r.role}-${r.user_id}`"
+              v-bind="TOOLTIP_DELAY"
+              :content="responsibleHelp(r)"
+              placement="top"
+            >
+              <span class="mb-chip" :class="`mb-chip--${r.role}`">
+                <UserAvatar :name="r.name" :size="18" />
+                <span class="chip-name">{{ r.name }}</span>
+                <span class="chip-role">{{ r.label }}</span>
+              </span>
+            </el-tooltip>
+          </div>
+        </div>
+
+        <div class="member-block">
+          <span class="mb-label">协作人</span>
+          <div v-if="collaborators.length" class="mb-chips">
+            <el-tag v-for="m in collaborators" :key="m.user_id" size="small" effect="plain" class="collab-tag">
+              <UserAvatar :name="m.name" :size="16" class="tag-av" />
+              {{ m.name }}
+              <span v-if="m.is_owner" class="tag-role">主责人</span>
+            </el-tag>
+          </div>
+          <span v-else class="text-3 mb-empty">暂无协作人{{ membersEditable ? '，点右上「编辑协作人」添加' : '' }}</span>
+        </div>
+      </div>
+
       <div class="card">
         <!-- 问题描述：可编辑 + 可加附件（docs/19 v1.1） -->
         <TaskProblemCard
@@ -164,39 +259,94 @@
       </div>
     </div>
 
-    <!-- 操作区（按当前状态显示，§13.2） -->
+    <!-- 操作区（按当前状态显示，§13.2）
+         ⚠️ 第 13 轮补充：**所有会写处理记录的动作都走同一个「说明 + 附件」弹窗**
+         （接收 / 接收并处理 / 开始处理 / 派发 / 提交完成 / 确认完成 / 打回 / 重新打开 /
+         撤销 / 停止 / 挂起 / 恢复）。原来接收、开始、确认、恢复是直接 POST，导致这些动作
+         永远带不了附件 —— 后端其实一直收 `file_ids`，是前端没给上传入口。
+         「附件要能挂到这一步的处理记录上」比"少点一次"重要得多。 -->
     <div class="action-bar">
       <template v-if="task.status === 'pending_receive'">
-        <el-button type="primary" :loading="busy === 'receive'" @click="doReceive(false)">接收</el-button>
-        <el-button :loading="busy === 'receive'" @click="doReceive(true)">接收并开始处理</el-button>
+        <el-button type="primary" @click="openDialog('receive')">接收</el-button>
+        <el-button @click="openDialog('receive_and_start')">接收并开始处理</el-button>
         <el-button v-if="isCreator" text type="danger" @click="openDialog('cancel')">撤销（误报）</el-button>
       </template>
 
       <template v-else-if="task.status === 'received'">
-        <el-button type="primary" @click="assignVisible = true">派发</el-button>
-        <el-button :loading="busy === 'start'" @click="doStart">我开始处理</el-button>
+        <el-button type="primary" :disabled="hasSubtasks" @click="openAssignDialog">派发</el-button>
+        <el-button @click="openDialog('start')">我开始处理</el-button>
+        <el-tooltip v-if="hasSubtasks" v-bind="TOOLTIP_DELAY" content="已有实施步骤：实施人请在下方「实施步骤」里逐个指派" placement="top">
+          <span class="text-3">已有实施步骤，请在步骤里指派</span>
+        </el-tooltip>
       </template>
 
       <template v-else-if="task.status === 'assigned'">
-        <el-button type="primary" :loading="busy === 'start'" @click="doStart">开始处理</el-button>
+        <el-button type="primary" @click="openDialog('start')">开始处理</el-button>
       </template>
 
       <template v-else-if="task.status === 'processing'">
-        <el-button v-if="canSubmit" type="primary" :loading="busy === 'submit'" @click="openDialog('submit')">提交完成</el-button>
+        <el-button v-if="canSubmit" type="primary" @click="openDialog('submit')">提交完成</el-button>
         <el-button :icon="Plus" @click="openDialog('progress')">添加处理记录</el-button>
       </template>
 
       <template v-else-if="task.status === 'resolved'">
         <template v-if="canConfirm">
-          <el-button type="primary" :loading="busy === 'confirm'" @click="doConfirm">确认完成</el-button>
+          <el-button type="primary" @click="openDialog('confirm')">确认完成</el-button>
           <el-button type="danger" plain @click="openDialog('reject')">打回</el-button>
         </template>
         <span v-else class="text-3">等待负责人确认</span>
       </template>
 
+      <template v-else-if="task.status === 'suspended'">
+        <el-button
+          v-if="resumeAllowed"
+          type="primary"
+          :icon="VideoPlay"
+          @click="openDialog('resume')"
+        >
+          恢复任务
+        </el-button>
+        <span v-else class="text-3">{{ capability('resume').reason || '任务已挂起' }}</span>
+      </template>
+
       <template v-else-if="task.status === 'closed'">
-        <span class="text-3">任务已关闭{{ task.confirmed_at ? `（${fmtTime(task.confirmed_at)} 确认）` : '' }}</span>
+        <span class="text-3">
+          任务已关闭<template v-if="task.stop_reason === 'stop'">（停止）</template
+          ><template v-else-if="task.confirmed_at">（{{ fmtTime(task.confirmed_at) }} 确认）</template>
+        </span>
         <el-button @click="openDialog('reopen')">重新打开</el-button>
+      </template>
+
+      <!--
+        挂起 / 停止（第 13 轮需求 4、5）：**放在所有状态之后**统一渲染，
+        避免在每个 status 分支里重复一遍。显隐/可用性完全由后端 `task.actions` 决定
+        （`actions.suspend.allowed` / `actions.stop.allowed`），前端不自己猜资格。
+      -->
+      <template v-if="task.status !== 'closed'">
+        <el-tooltip
+          v-if="suspendVisible"
+          v-bind="TOOLTIP_DELAY"
+          :content="capability('suspend').allowed ? '先把任务暂停（等外部条件/等人），列表里自动排到最后，可随时恢复' : capability('suspend').reason"
+          placement="top"
+        >
+          <span class="btn-wrap">
+            <el-button :icon="VideoPause" :disabled="!capability('suspend').allowed" @click="openDialog('suspend')">
+              挂起
+            </el-button>
+          </span>
+        </el-tooltip>
+        <el-tooltip
+          v-if="stopVisible"
+          v-bind="TOOLTIP_DELAY"
+          :content="capability('stop').allowed ? '直接关闭任务（不需要确认）。用于误报、重复单、需求取消等' : capability('stop').reason"
+          placement="top"
+        >
+          <span class="btn-wrap">
+            <el-button type="danger" plain :icon="CircleClose" :disabled="!capability('stop').allowed" @click="openDialog('stop')">
+              停止任务
+            </el-button>
+          </span>
+        </el-tooltip>
       </template>
 
       <span class="text-3 action-hint">{{ actionHint }}</span>
@@ -223,6 +373,16 @@
         <el-form-item label="说明">
           <el-input v-model="assignForm.content" type="textarea" :rows="3" placeholder="可填写派发说明" />
         </el-form-item>
+        <!-- 派发附件：统一走 `AttachmentUploader`（点选 + 拖拽 + 上限 10，第 14 轮） -->
+        <el-form-item label="附件">
+          <AttachmentUploader
+            v-model="assignFileIds"
+            :files="assignFiles"
+            :limit="ATTACHMENT_LIMIT.task"
+            variant="thumb"
+            @update:files="(v) => (assignFiles = v)"
+          />
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="assignVisible = false">取消</el-button>
@@ -230,7 +390,7 @@
       </template>
     </el-dialog>
 
-    <!-- 通用说明弹窗（submit / reject / reopen / cancel / progress） -->
+    <!-- 通用「说明 + 附件」弹窗：**所有流程动作共用**（接收/开始/派发/提交/确认/打回/重开/撤销/停止/挂起/恢复） -->
     <AddProgressDialog
       v-model="dialogVisible"
       :url="dialogMeta.url"
@@ -238,6 +398,10 @@
       :placeholder="dialogMeta.placeholder"
       :field="dialogMeta.field"
       :required="dialogMeta.required"
+      :label="dialogMeta.label"
+      :confirm-text="dialogMeta.confirmText"
+      :extra="dialogMeta.extra"
+      :hint="dialogMeta.hint"
       @done="onDialogDone"
     />
 
@@ -313,24 +477,201 @@
       :loading="converting"
       @confirm="doConvert"
     />
+
+    <!-- 改标题（第 13 轮需求 2） -->
+    <el-dialog v-model="titleDialogVisible" title="修改任务标题" width="520px" append-to-body>
+      <el-form label-width="72px" @submit.prevent>
+        <el-form-item label="标题" required>
+          <el-input
+            v-model="titleDraft"
+            maxlength="255"
+            show-word-limit
+            placeholder="一句话说清这件事，例如：交易库主从延迟超过 30 秒"
+            @keyup.enter="saveTitle"
+          />
+        </el-form-item>
+      </el-form>
+      <div class="form-hint">
+        <el-icon><InfoFilled /></el-icon>
+        <span>改名会通知相关人（责任人 / 处理人 / 创建人 / 协作人），并在处理记录里留痕。</span>
+      </div>
+      <template #footer>
+        <el-button @click="titleDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="busy === 'title'" @click="saveTitle">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 升优先级（第 13 轮需求 3）：只列「同级或更高」，降级选项直接不出现 -->
+    <el-dialog v-model="priorityDialogVisible" title="升级任务优先级" width="520px" append-to-body>
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        class="mb-12"
+        title="优先级只能升级、不能降级：已承诺的紧急度不能事后悄悄撤回。若这件事已不紧急，请用「停止任务」或「挂起」。"
+      />
+      <el-form label-width="88px">
+        <el-form-item label="当前优先级">
+          <SeverityTag :value="task.priority" />
+          <span class="text-3 ml-8">{{ SEVERITY_HELP[task.priority] || '' }}</span>
+        </el-form-item>
+        <el-form-item label="升级为" required>
+          <el-radio-group v-model="priorityDraft" class="prio-options">
+            <el-radio
+              v-for="opt in upgradeTargets.filter((p) => p !== task.priority)"
+              :key="opt"
+              :value="opt"
+              border
+            >
+              {{ SEVERITY_OPTIONS.find((o) => o.value === opt)?.label || opt }}
+            </el-radio>
+          </el-radio-group>
+          <div v-if="!upgradeTargets.filter((p) => p !== task.priority).length" class="text-3 form-hint">
+            已是最高优先级 P1，无法再升级
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="priorityDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="busy === 'priority'"
+          :disabled="!priorityDraft || priorityDraft === task.priority"
+          @click="savePriority"
+        >
+          确认升级
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!--
+      编辑协作人（第 13 轮加入；第 16 轮改造语义）。
+      **第 16 轮的口径**：协作者 = 当前干活的人，由**子任务指派权威决定**。
+      因此这里显示两类、且只有两类可分别操作：
+      - 「来自步骤指派」：只读，标灰 + 不可移除（要移出请去改派他的步骤，否则会被自动加回来）；
+      - 「手动添加」：可移除。
+      新加的人走「添加协作人」选择框。
+    -->
+    <el-dialog v-model="memberDialogVisible" title="编辑协作人" width="600px" append-to-body @open="loadMemberCandidates">
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        class="mb-12"
+        title="协作人 = 当前干活的人，由子任务的指派自动决定。"
+        description="被指派到任何实施步骤的人会自动成为协作者（改派后自动移出）。这里只补充「不干活但要跟进的旁观者」。"
+      />
+
+      <el-form label-width="88px">
+        <!-- ① 来自步骤指派：只读 -->
+        <el-form-item label="步骤指派">
+          <div v-if="memberFromSubtask.length" class="member-source-list">
+            <el-tag v-for="m in memberFromSubtask" :key="m.user_id" size="small" type="primary" effect="plain" class="member-source-tag">
+              <UserAvatar :name="m.name" :size="16" class="tag-av" />
+              {{ m.name }}
+            </el-tag>
+            <div class="form-hint term-hint">
+              <el-icon><InfoFilled /></el-icon>
+              <span>由实施步骤自动带入、<b>不可在此移除</b>；要减少请到「实施步骤」里改派</span>
+            </div>
+          </div>
+          <span v-else class="text-3">暂无（还没有指派任何实施步骤）</span>
+        </el-form-item>
+
+        <!-- ② 手动添加的旁观者：可移除 -->
+        <el-form-item label="手动添加">
+          <div v-if="memberManual.length" class="member-source-list">
+            <el-tag
+              v-for="m in memberManual"
+              :key="m.user_id"
+              size="small"
+              type="info"
+              effect="plain"
+              closable
+              class="member-source-tag"
+              @close="removeManualMember(m.user_id)"
+            >
+              <UserAvatar :name="m.name" :size="16" class="tag-av" />
+              {{ m.name }}
+            </el-tag>
+          </div>
+          <span v-else class="text-3">暂无</span>
+        </el-form-item>
+
+        <!-- ③ 新增旁观者 -->
+        <el-form-item label="添加协作人">
+          <el-select
+            v-model="memberToAdd"
+            multiple
+            filterable
+            clearable
+            :loading="memberLoading"
+            :placeholder="`选择要补充的旁观者（已选 ${memberManual.length + memberFromSubtask.length}/${memberMax}）`"
+            style="width: 100%"
+          >
+            <el-option v-for="u in memberAddCandidates" :key="u.id" :label="u.display_name" :value="u.id">
+              <div class="opt">
+                <UserAvatar :name="u.display_name" :size="18" />
+                <span>{{ u.display_name }}</span>
+                <span class="text-3 opt-org">{{ u.org_name || u.username || '' }}</span>
+              </div>
+            </el-option>
+          </el-select>
+          <div class="form-hint term-hint">
+            <el-icon><InfoFilled /></el-icon>
+            <span>主责人 {{ ownerName || '（无）' }} 会被自动保留；新增的人会收到通知，被移除的人也会收到「已移出任务」。</span>
+          </div>
+        </el-form-item>
+      </el-form>
+
+      <template #footer>
+        <el-button @click="memberDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="busy === 'member'" @click="saveMembers">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { BellFilled, InfoFilled, MoreFilled, Plus, Refresh, Share, Switch } from '@element-plus/icons-vue'
+import {
+  BellFilled,
+  CircleClose,
+  EditPen,
+  InfoFilled,
+  MoreFilled,
+  Plus,
+  Refresh,
+  Share,
+  Switch,
+  Top,
+  User,
+  VideoPause,
+  VideoPlay,
+} from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { patch, post } from '@/api/http'
+import { patch, post, put } from '@/api/http'
 import { listAllProjects, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
 import { useAuthStore } from '@/stores/auth'
 import AddProgressDialog from '@/components/task/AddProgressDialog.vue'
+import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
+import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import DangerConfirm from '@/components/common/DangerConfirm.vue'
+import SeverityTag from '@/components/common/SeverityTag.vue'
+import UserAvatar from '@/components/common/UserAvatar.vue'
 import TaskFlowChart, { type FlowStep } from '@/components/task/TaskFlowChart.vue'
 import TaskProblemCard from '@/components/task/TaskProblemCard.vue'
 import TaskProgressList from '@/components/task/TaskProgressList.vue'
 import TaskSubtaskPanel from '@/components/task/TaskSubtaskPanel.vue'
+import {
+  ATTACHMENT_LIMIT,
+  SEVERITY_HELP,
+  SEVERITY_OPTIONS,
+  isPriorityUpgrade,
+  upgradeablePriorities,
+} from '@/utils/constants'
 import { fmtDate, fmtTime } from '@/utils/format'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
 
@@ -397,11 +738,243 @@ const assignForm = reactive<{ assignee_id: number | null; due_at: string | null;
   content: '',
 })
 
+/**
+ * 派发附件（第 14 轮：统一走 `AttachmentUploader`）。
+ * 本组件只保留「已选附件」这一份状态，上传/拖拽/上限/预览全部交给组件。
+ */
+const assignFiles = ref<AttachmentFile[]>([])
+const assignFileIds = ref<number[]>([])
+
+/** 打开派发弹窗时重置上一次的残留（附件/说明不该跨次带入） */
+function openAssignDialog() {
+  assignForm.assignee_id = null
+  assignForm.due_at = null
+  assignForm.content = ''
+  assignFiles.value = []
+  assignFileIds.value = []
+  assignVisible.value = true
+}
+
 const task = computed(() => props.task)
 const userOptions = ref<UserOption[]>([])
 
 onMounted(async () => {
   userOptions.value = await fetchUserOptions()
+})
+
+/* ==================================================================== 协作与责任人（第 13 轮需求 2）
+ * 数据来源：详情接口 `task.members_detail`（后端 `service.member_overview()`）：
+ * - `collaborators[]`：`task_member` 里的协作者（可编辑）；
+ * - `responsible[]`  ：责任人 / 处理人 / 创建人 / 主责人（只读，流程身份）；
+ * - `can_edit` / `max`。
+ * 老接口没有这个字段时退化为 `task.members`（列表页那份扁平数据），保证不白屏。
+ */
+const membersDetail = computed<any>(() => {
+  const d = task.value?.members_detail
+  if (d && typeof d === 'object') return d
+  return { collaborators: task.value?.members || [], responsible: [], can_edit: false, max: 50 }
+})
+const collaborators = computed<any[]>(() => membersDetail.value?.collaborators || [])
+const responsibleList = computed<any[]>(() => membersDetail.value?.responsible || [])
+const memberMax = computed(() => Number(membersDetail.value?.max || 50))
+/** 能否编辑协作人 = 后端判定 × 前端页面权限（`task:member`） —— 双闸门，两边都要过 */
+const membersEditable = computed(() => Boolean(membersDetail.value?.can_edit) && auth.has('task:member'))
+const ownerName = computed(() => {
+  const owner = responsibleList.value.find((r: any) => r.role === 'owner')
+  return owner?.name || task.value?.owner_name || ''
+})
+
+function responsibleHelp(r: any) {
+  const map: Record<string, string> = {
+    received_by: '责任人（接收人）：认领这张单、负责最终确认关闭 / 停止的人',
+    assignee: '处理人：被指派负责实施的人；有实施步骤时以步骤指派为准',
+    created_by: '创建人：录入这张单的人，可直接撤销 / 停止',
+    owner: '主责人：任务归属人（列表按它归属可见范围）',
+  }
+  return map[r.role] || r.label || ''
+}
+
+/**
+ * 编辑协作人（第 16 轮改造）。
+ *
+ * 后端 `members_detail.collaborators[].from_subtask` 标出每个人是"被派了步骤"还是"手动加的"：
+ * - **来自步骤指派**：只读，不可在此移除 —— 手动删掉也会在下次改步骤时被自动加回来；
+ * - **手动添加**：可以移除。
+ *
+ * 提交仍走 `PUT /members` 的整体设置：传 `手动添加的人 + 本次新增的人`
+ * （步骤派生的人由后端自行保留，传不传都不影响，这里不传以免混淆）。
+ */
+const memberDialogVisible = ref(false)
+/** 本次要保留/新增的「手动旁观者」id（步骤派生的人不在其中） */
+const memberManualIds = ref<number[]>([])
+/** 选择框里刚挑中、尚未提交的新增人 */
+const memberToAdd = ref<number[]>([])
+const memberCandidates = ref<UserOption[]>([])
+const memberLoading = ref(false)
+
+/** 来自步骤指派的协作者（只读展示） */
+const memberFromSubtask = computed<any[]>(() => collaborators.value.filter((m: any) => m.from_subtask))
+
+/** 手动添加的协作者（可移除）—— 初始集合来自后端，用户移除后同步收窄 */
+const memberManual = computed<any[]>(() =>
+  collaborators.value.filter((m: any) => !m.from_subtask && memberManualIds.value.includes(Number(m.user_id))),
+)
+
+/** 下拉候选：排除已在协作者里的人 */
+const memberAddCandidates = computed(() => {
+  const taken = new Set([
+    ...collaborators.value.map((m: any) => Number(m.user_id)),
+    ...memberToAdd.value,
+  ])
+  return memberCandidates.value.filter((u) => !taken.has(u.id))
+})
+
+function openMemberDialog() {
+  // 只装"手动"的那部分；步骤派生的人不进入可编辑集合（后端会自行保留）
+  memberManualIds.value = collaborators.value
+    .filter((m: any) => !m.from_subtask)
+    .map((m: any) => Number(m.user_id))
+    .filter(Boolean)
+  memberToAdd.value = []
+  memberDialogVisible.value = true
+}
+
+/** 从"手动添加"里移除一个（提交后才真正生效） */
+function removeManualMember(uid: number) {
+  memberManualIds.value = memberManualIds.value.filter((x) => x !== uid)
+}
+
+async function loadMemberCandidates() {
+  memberLoading.value = true
+  try {
+    if (!memberCandidates.value.length) memberCandidates.value = await fetchUserOptions()
+  } finally {
+    memberLoading.value = false
+  }
+}
+
+async function saveMembers() {
+  busy.value = 'member'
+  try {
+    const ids = [...new Set([...memberManualIds.value, ...memberToAdd.value])]
+    await put(`/tasks/${task.value.id}/members`, { user_ids: ids })
+    ElMessage.success('协作人已更新')
+    memberDialogVisible.value = false
+    memberToAdd.value = []
+    emit('updated')
+  } catch {
+    /* http.ts 已 toast */
+  } finally {
+    busy.value = ''
+  }
+}
+
+/* ==================================================================== 改标题（第 13 轮需求 2） */
+const canEditMeta = computed(() => Boolean(props.canMetaEdit))
+const titleDialogVisible = ref(false)
+const titleDraft = ref('')
+
+/** 标题为何不能改（给按钮的 tooltip；空串表示可改） */
+const titleEditHint = computed(() => {
+  if (task.value?.status === 'closed') return '任务已关闭，如需修改请先「重新打开」'
+  return '修改标题（会通知相关人并留痕）'
+})
+
+function openTitleDialog() {
+  if (task.value?.status === 'closed') {
+    ElMessage.warning('任务已关闭，如需修改请先「重新打开」')
+    return
+  }
+  titleDraft.value = task.value?.title || ''
+  titleDialogVisible.value = true
+}
+
+async function saveTitle() {
+  const text = (titleDraft.value || '').trim()
+  if (!text) {
+    ElMessage.warning('标题不能为空')
+    return
+  }
+  if (text === (task.value?.title || '')) {
+    titleDialogVisible.value = false
+    return
+  }
+  busy.value = 'title'
+  try {
+    await patch(`/tasks/${task.value.id}`, { title: text })
+    ElMessage.success('标题已修改')
+    titleDialogVisible.value = false
+    emit('updated')
+  } catch {
+    /* http.ts 已 toast */
+  } finally {
+    busy.value = ''
+  }
+}
+
+/* ==================================================================== 升优先级（第 13 轮需求 3）
+ * **只能升级**：`upgradeTargets` 只含"同级或更高"，降级选项根本不出现在界面上；
+ * 后端仍会 422 `PRIORITY_DOWNGRADE`（前端预判不替代后端裁决）。
+ */
+const priorityDialogVisible = ref(false)
+const priorityDraft = ref('')
+const upgradeTargets = computed<string[]>(() => upgradeablePriorities(task.value?.priority))
+
+function openPriorityDialog() {
+  const candidates = upgradeTargets.value.filter((p) => p !== task.value?.priority)
+  if (!candidates.length) {
+    ElMessage.info('已是最高优先级 P1，无需升级')
+    return
+  }
+  priorityDraft.value = candidates[0]
+  priorityDialogVisible.value = true
+}
+
+async function savePriority() {
+  const to = priorityDraft.value
+  if (!to || to === task.value?.priority) return
+  if (!isPriorityUpgrade(task.value?.priority, to)) {
+    ElMessage.warning('优先级只能升级，不能降级')
+    return
+  }
+  busy.value = 'priority'
+  try {
+    await patch(`/tasks/${task.value.id}`, { priority: to })
+    ElMessage.success(`优先级已升级为 ${to}`)
+    priorityDialogVisible.value = false
+    emit('updated')
+  } catch {
+    /* http.ts 已 toast；后端 422 PRIORITY_DOWNGRADE 的 message 会直接显示 */
+  } finally {
+    busy.value = ''
+  }
+}
+
+/* ==================================================================== 挂起 / 恢复 / 停止（第 13 轮需求 4、5）
+ * **资格判定全部来自后端 `task.actions`**（`service.task_action_capability`），
+ * 与 `flow.flow_stop/flow_suspend/flow_resume` 是同一个函数 —— 前端不自己推资格，
+ * 避免"按钮能点但 403"或"能操作却灰掉"。
+ */
+function capability(key: 'stop' | 'suspend' | 'resume'): { allowed: boolean; reason: string } {
+  const a = task.value?.actions?.[key]
+  if (!a || typeof a !== 'object') {
+    // 老后端没有 actions 字段：退化为"能编辑就能操作"，不至于把入口整体藏掉
+    return { allowed: Boolean(canEditMeta.value) && key !== 'resume', reason: '' }
+  }
+  return { allowed: Boolean(a.allowed), reason: String(a.reason || '') }
+}
+
+/** 挂起入口：非闭环且不是"待确认"（活已干完只剩确认）才显示 */
+const suspendVisible = computed(() => ['pending_receive', 'received', 'assigned', 'processing'].includes(task.value?.status || ''))
+/** 停止入口：非闭环都显示（后端会再判资格与状态） */
+const stopVisible = computed(() => Boolean(task.value?.status) && task.value.status !== 'closed')
+const resumeAllowed = computed(() => capability('resume').allowed)
+
+/** 挂起原因（从处理记录里取最近一条 suspend 的说明，显示在顶部横幅） */
+const suspendReasonText = computed(() => {
+  const recs = (task.value?.progress || []).filter((r: any) => r.action === 'suspend')
+  const last = recs[recs.length - 1]
+  return last?.content || ''
 })
 
 const remindDays = computed(() => Number(task.value?.flow?.steps?.find((s: any) => s.key === 'confirm')?.detail?.remind_days || 7))
@@ -477,6 +1050,12 @@ const canConfirm = computed(() => {
 
 const canAddProgress = computed(() => ['assigned', 'processing'].includes(task.value?.status))
 
+/**
+ * 有无实施步骤（需求 v2.4）：有步骤时**禁止整单派发**（实施人由步骤指派决定，
+ * 两处都写 `task.assignee_id` 会互相覆盖）。后端 `has_subtasks` 已算好，前端只读。
+ */
+const hasSubtasks = computed(() => Boolean(task.value?.has_subtasks))
+
 const actionHint = computed(() => {
   switch (task.value?.status) {
     case 'pending_receive':
@@ -488,27 +1067,167 @@ const actionHint = computed(() => {
     case 'processing':
       return canSubmit.value ? '步骤完成后由你提交，接收人确认闭环' : '等待首/末步实施人或负责人提交完成'
     case 'resolved':
-      return canConfirm.value ? '请确认处理结果：确认完成则闭环，打回则退回你处理' : '确认完成 / 打回 由负责人操作'
+      return canConfirm.value ? '请确认处理结果：确认完成则闭环，打回则退回处理人' : '确认完成 / 打回 由责任人操作'
+    case 'suspended':
+      return resumeAllowed.value ? '任务已挂起：恢复后回到挂起前的状态；挂起期间不能补记处理记录' : '任务已挂起，等待责任人恢复'
     case 'closed':
-      return '如问题复现，可重新打开'
+      return task.value?.stop_reason === 'stop' ? '任务已被停止；如仍需处理，可重新打开' : '如问题复现，可重新打开'
     default:
       return ''
   }
 })
 
+/**
+ * 动作弹窗元数据（**所有会写处理记录的动作共用**）。
+ *
+ * 每个条目：说明字段（`field`/`label`/必填）、按钮文案（`confirmText`）、
+ * 动作参数（`extra`，如 `receive_and_start`）、提交前后果提示（`hint`）。
+ * 附件永远可选、上限 20，由 `AddProgressDialog` 统一处理。
+ */
 const dialogMeta = computed(() => {
   const prefix = `/tasks/${task.value?.id}`
-  const map: Record<string, { url: string; title: string; placeholder: string; field: 'content' | 'summary' | 'reason'; required: boolean }> = {
-    progress: { url: `${prefix}/progress`, title: '添加处理记录', placeholder: '同步进展，不改变任务状态（例如：已联系 DBA）', field: 'content', required: true },
-    submit: { url: `${prefix}/submit`, title: '提交完成', placeholder: '说明本次处理做了什么、结果如何（必填）', field: 'summary', required: true },
-    reject: { url: `${prefix}/reject`, title: '打回（退回处理人处理）', placeholder: '填写打回备注：哪里不符合要求、需要怎么改（必填）', field: 'reason', required: true },
-    reopen: { url: `${prefix}/reopen`, title: '重新打开', placeholder: '可选：说明重开原因', field: 'reason', required: false },
-    cancel: { url: `${prefix}/cancel`, title: '撤销任务', placeholder: '说明撤销原因（如：误报）', field: 'reason', required: true },
+  type Meta = {
+    url: string
+    title: string
+    placeholder: string
+    field: 'content' | 'summary' | 'reason'
+    required: boolean
+    label: string
+    confirmText: string
+    extra: Record<string, unknown>
+    hint: string
+  }
+  const base = { field: 'content' as const, required: true, confirmText: '', extra: {}, hint: '' }
+  const map: Record<string, Meta> = {
+    progress: {
+      ...base,
+      url: `${prefix}/progress`,
+      title: '添加处理记录',
+      placeholder: '同步进展，不改变任务状态（例如：已联系 DBA）',
+      label: '处理说明',
+      confirmText: '提交记录',
+    },
+    // ---- 接收 / 开始处理（原来直接 POST，带不了附件）
+    receive: {
+      ...base,
+      url: `${prefix}/receive`,
+      title: '接收任务',
+      placeholder: '可选：说明为什么由你接这张单、需要收集哪些信息',
+      label: '接收说明',
+      required: false,
+      confirmText: '确认接收',
+      extra: { receive_and_start: false },
+      hint: '接收后你将成为责任人，负责最终确认关闭或停止该任务。',
+    },
+    receive_and_start: {
+      ...base,
+      url: `${prefix}/receive`,
+      title: '接收并开始处理',
+      placeholder: '可选：说明你的初步判断与处理计划',
+      label: '处理说明',
+      required: false,
+      confirmText: '接收并开始',
+      extra: { receive_and_start: true },
+      hint: '接收后任务直接进入「处理中」，你同时成为责任人与处理人。',
+    },
+    start: {
+      ...base,
+      url: `${prefix}/start`,
+      title: '开始处理',
+      placeholder: '可选：说明从哪里开始、需要哪些配合',
+      label: '处理说明',
+      required: false,
+      confirmText: '开始处理',
+      hint: '任务状态将进入「处理中」。',
+    },
+    submit: {
+      ...base,
+      url: `${prefix}/submit`,
+      title: '提交完成',
+      placeholder: '说明本次处理做了什么、结果如何（必填）',
+      label: '处理说明',
+      field: 'summary',
+      confirmText: '提交结果',
+      hint: '提交后任务进入「待确认」，由责任人确认或打回。建议把验证结果、日志一并作为附件上传。',
+    },
+    confirm: {
+      ...base,
+      url: `${prefix}/confirm`,
+      title: '确认完成',
+      placeholder: '可选：确认意见（如"已核对监控，指标恢复正常"）',
+      label: '确认意见',
+      required: false,
+      confirmText: '确认完成',
+      hint: '确认后任务关闭，将通知处理人与提出人。如有核验截图可一并附上。',
+    },
+    reject: {
+      ...base,
+      url: `${prefix}/reject`,
+      title: '打回（退回处理人处理）',
+      placeholder: '填写打回备注：哪里不符合要求、需要怎么改（必填）',
+      label: '打回理由',
+      field: 'reason',
+      confirmText: '确认打回',
+      hint: '打回后任务退回处理人，退回给实际提交结果的人。可附上不符合要求的证据。',
+    },
+    reopen: {
+      ...base,
+      url: `${prefix}/reopen`,
+      title: '重新打开',
+      placeholder: '可选：说明重开原因',
+      label: '重开说明',
+      field: 'reason',
+      required: false,
+      confirmText: '重新打开',
+      hint: '任务回到「处理中」，保留原打回次数。',
+    },
+    cancel: {
+      ...base,
+      url: `${prefix}/cancel`,
+      title: '撤销任务',
+      placeholder: '说明撤销原因（如：误报、重复单）',
+      label: '撤销理由',
+      field: 'reason',
+      confirmText: '撤销任务',
+      hint: '仅创建人可撤销、仅待接收任务可撤销；撤销即关闭，不会进入待办。',
+    },
+    stop: {
+      ...base,
+      url: `${prefix}/stop`,
+      title: '停止任务',
+      placeholder: '说明为什么停止（如：重复单 / 误报 / 需求取消）。停止后任务关闭，不再显示在待办里（必填）',
+      label: '停止原因',
+      field: 'reason',
+      confirmText: '停止任务',
+      hint: '停止是一次性关闭：不经过处理与确认，将通知处理人与相关人。',
+    },
+    suspend: {
+      ...base,
+      url: `${prefix}/suspend`,
+      title: '挂起任务',
+      placeholder: '说明为什么挂起（如：等待上游重跑 / 等待厂商回复）。恢复的人需要知道原因（必填）',
+      label: '挂起原因',
+      field: 'reason',
+      confirmText: '挂起',
+      hint: '挂起后任务自动排到列表最后，但仍算未闭环；挂起期间不能补记处理记录、不能改实施步骤。',
+    },
+    resume: {
+      ...base,
+      url: `${prefix}/resume`,
+      title: '恢复任务',
+      placeholder: '可选：说明恢复后从哪里继续',
+      label: '恢复说明',
+      required: false,
+      confirmText: '恢复任务',
+      hint: '任务将回到挂起前的状态，相关人会收到通知。',
+    },
   }
   return map[dialogKind.value] || map.progress
 })
 
-const dialogKind = ref<'progress' | 'submit' | 'reject' | 'reopen' | 'cancel'>('progress')
+const dialogKind = ref<
+  'progress' | 'receive' | 'receive_and_start' | 'start' | 'submit' | 'confirm' | 'reject' | 'reopen' | 'cancel' | 'stop' | 'suspend' | 'resume'
+>('progress')
 
 function openDialog(kind: typeof dialogKind.value) {
   dialogKind.value = kind
@@ -542,22 +1261,11 @@ async function callAction(action: string, fn: () => Promise<unknown>, okMsg: str
   }
 }
 
-async function doReceive(andStart: boolean) {
-  const ok = await confirmStep(
-    andStart ? '接收并开始处理' : '接收任务',
-    andStart
-      ? '确认接收该任务并立即开始处理？你将成为责任人，负责最终确认关闭。'
-      : '确认接收该任务？接收后你将成为责任人，负责最终确认关闭。',
-  )
-  if (!ok) return
-  await callAction('receive', () => post(`/tasks/${task.value.id}/receive`, { receive_and_start: andStart }), andStart ? '已接收并开始处理' : '已接收')
-}
-
-async function doStart() {
-  if (!(await confirmStep('开始处理', '确认开始处理该任务？任务状态将进入「处理中」。'))) return
-  await callAction('start', () => post(`/tasks/${task.value.id}/start`, {}), '已开始处理')
-}
-
+/**
+ * 第 13 轮补充：**接收 / 开始处理 / 确认完成 / 恢复 不再直接 POST**，
+ * 统一走「说明 + 附件」弹窗（`openDialog`），否则这些动作永远带不了附件。
+ * 上面只剩下「派发」这一个独立弹窗（它有自己的表单：处理人 + 截止日期）。
+ */
 async function doAssign() {
   if (!assignForm.assignee_id) {
     ElMessage.warning('请选择处理人')
@@ -573,16 +1281,18 @@ async function doAssign() {
   }
   await callAction(
     'assign',
-    () => post(`/tasks/${task.value.id}/assign`, { assignee_id: assignForm.assignee_id, due_at: due, content: assignForm.content || null }),
+    () =>
+      post(`/tasks/${task.value.id}/assign`, {
+        assignee_id: assignForm.assignee_id,
+        due_at: due,
+        content: assignForm.content || null,
+        // 派发附件：挂到这条派发记录上，处理人打开任务就能看到
+        file_ids: assignFileIds.value,
+      }),
     '已派发',
   )
   assignVisible.value = false
-}
-
-async function doConfirm() {
-  const ok = await confirmStep('确认完成', '确认处理结果无误并关闭该任务？关闭后将通知处理人与提出人。')
-  if (!ok) return
-  await callAction('confirm', () => post(`/tasks/${task.value.id}/confirm`, { content: null }), '任务已关闭')
+  assignFiles.value = []
 }
 
 function onDialogDone() {
@@ -773,6 +1483,191 @@ async function doConvert() {
   font-size: 20px;
   font-weight: 600;
   color: var(--el-text-color-primary, #303133);
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 标题文字可换行（长标题不溢出），"改标题"按钮贴着标题但不撑破布局 */
+.title-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.title-edit-wrap {
+  flex: none;
+}
+
+.title-edit {
+  padding: 0 4px !important;
+  height: auto !important;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* 优先级 + 升级入口 */
+.prio-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.prio-up {
+  padding: 0 4px !important;
+  height: 20px !important;
+  font-size: 12px;
+}
+
+.prio-options {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 挂起横幅（需求 5）：顶部明确告知"现在是挂起状态" */
+.suspend-banner {
+  align-items: flex-start;
+}
+
+.suspend-banner :deep(.el-alert__title) {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sb-body {
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 2px;
+}
+
+/* 协作与责任人（需求 2） */
+.member-block {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 0;
+
+  & + .member-block {
+    border-top: 1px dashed var(--el-border-color-lighter, #ebeef5);
+    margin-top: 6px;
+    padding-top: 10px;
+  }
+}
+
+.mb-label {
+  flex: none;
+  width: 56px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  line-height: 24px;
+}
+
+.mb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 12px;
+  background: var(--el-fill-color-light, #f5f7fa);
+  font-size: 12px;
+
+  .chip-name {
+    color: var(--el-text-color-primary, #303133);
+  }
+
+  .chip-role {
+    color: var(--el-text-color-secondary, #909399);
+  }
+
+  /*
+   * ⚠️ 不要写 `&--received_by`：Sass 会把 `--received_by` 当成"类型选择器"紧跟 `&`，
+   * 报 `Cannot use type selector "--received_by" directly after nesting selector "&"`（构建 warning），
+   * 且生成的选择器也不会命中。这里显式写完整类名。
+   */
+  &.mb-chip--received_by {
+    background: var(--el-color-primary-light-9, #ecf5ff);
+  }
+
+  &.mb-chip--assignee {
+    background: var(--el-color-success-light-9, #f0f9eb);
+  }
+}
+
+/* 编辑协作人弹窗（第 16 轮）：两组来源的标签列表 */
+.member-source-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+}
+
+.member-source-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+
+  .tag-av {
+    margin-right: 2px;
+  }
+}
+
+/* 「来自步骤指派」那组下方的说明要独占一行 */
+.member-source-list .form-hint {
+  flex-basis: 100%;
+  margin-top: 2px;
+}
+
+.collab-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+
+  .tag-av {
+    margin-right: 2px;
+  }
+
+  .tag-role {
+    margin-left: 4px;
+    color: var(--el-text-color-secondary, #909399);
+  }
+}
+
+.mb-empty {
+  font-size: 12px;
+  line-height: 24px;
+}
+
+.btn-wrap {
+  display: inline-flex;
+}
+
+.opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.opt-org {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.ml-8 {
+  margin-left: 8px;
+}
+
+.mb-12 {
+  margin-bottom: 12px;
 }
 
 .card {

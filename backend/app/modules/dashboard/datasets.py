@@ -722,6 +722,7 @@ def _ds_dist_task(db: Session, user: CurrentUser, config: dict, start: date, end
         "received": "已接收",
         "assigned": "已派发",
         "processing": "处理中",
+        "suspended": "已挂起",
         "resolved": "待确认",
         "closed": "已关闭",
     }

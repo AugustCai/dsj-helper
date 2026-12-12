@@ -56,12 +56,16 @@ TASK_STATUS_PENDING_RECEIVE = "pending_receive"  # 待接收：已反馈，等�
 TASK_STATUS_RECEIVED = "received"                # 已接收：有人认领，待决定谁处理
 TASK_STATUS_ASSIGNED = "assigned"                # 已派发：已指派给处理人
 TASK_STATUS_PROCESSING = "processing"            # 处理中
+# 挂起（第 13 轮需求 5）：临时停摆，**未闭环**；挂起后列表里自动排到最后。
+# 它不是闭环态（`status != closed` 才算闭环），恢复后回到挂起前的状态（`task.resume_status`）。
+TASK_STATUS_SUSPENDED = "suspended"
 # resolved / closed 两类任务共用（含义一致）
 OPS_STATUSES = [
     TASK_STATUS_PENDING_RECEIVE,
     TASK_STATUS_RECEIVED,
     TASK_STATUS_ASSIGNED,
     TASK_STATUS_PROCESSING,
+    TASK_STATUS_SUSPENDED,
     TASK_STATUS_RESOLVED,
     TASK_STATUS_CLOSED,
 ]
@@ -70,6 +74,8 @@ OPS_STATUSES = [
 TASK_STATUSES = list(dict.fromkeys([*OPS_STATUSES, *LEGACY_TASK_STATUSES]))
 
 # 看板/统计口径：尚未闭环的状态（两类任务合并；`resolved` 视为已处理完，docs/18 §4.8.2）
+# 挂起（suspended）也算**未闭环**：它只是"暂停一下"，责任还在、迟早要恢复，
+# 因此必须继续出现在「我的待办 / 漏斗 / 进度分桶」里，否则挂起 = 变相消失。
 TASK_STATUS_ACTIVE = [
     TASK_STATUS_OPEN,            # project 旧态
     TASK_STATUS_IN_PROGRESS,     # project 旧态
@@ -78,6 +84,7 @@ TASK_STATUS_ACTIVE = [
     TASK_STATUS_RECEIVED,
     TASK_STATUS_ASSIGNED,
     TASK_STATUS_PROCESSING,
+    TASK_STATUS_SUSPENDED,
 ]
 
 # ---------------------------------------------------------------- 子任务（实施步骤，docs/19 §2）
@@ -111,7 +118,16 @@ ACT_CONFIRM = "confirm"
 ACT_REJECT = "reject"
 ACT_REOPEN = "reopen"
 ACT_CANCEL = "cancel"
-FLOW_ACTIONS = [ACT_RECEIVE, ACT_ASSIGN, ACT_START, ACT_PROCESS, ACT_SUBMIT, ACT_CONFIRM, ACT_REJECT, ACT_REOPEN, ACT_CANCEL]
+# 停止（第 13 轮需求 4）：责任人或创建人可直接关闭任务 → closed（与"确认完成"同为 closed，
+# 但记 `task.stop_reason` 区分口径，报告/看板不会把它算成"确认通过"）。
+ACT_STOP = "stop"
+# 挂起 / 恢复（第 13 轮需求 5）：责任人或组长可挂起，挂起后列表自动排到最后。
+ACT_SUSPEND = "suspend"
+ACT_RESUME = "resume"
+FLOW_ACTIONS = [
+    ACT_RECEIVE, ACT_ASSIGN, ACT_START, ACT_PROCESS, ACT_SUBMIT, ACT_CONFIRM,
+    ACT_REJECT, ACT_REOPEN, ACT_CANCEL, ACT_STOP, ACT_SUSPEND, ACT_RESUME,
+]
 
 # 待接收/已接收 不允许直接跳到 resolved/closed（docs/18 §4.4 关键约束，对应差距 G5）——
 # 唯一例外是创建人对 pending_receive 的 cancel。
@@ -162,6 +178,8 @@ class Task(PkMixin, TimestampMixin, Base):
         Index("idx_task_assignee", "assignee_id", "status"),
         # 任务分类（docs/22 §7.1）：分类统计 / 列表按分类筛选的主查询索引
         Index("idx_task_category", "category_id", "status"),
+        # 挂起（第 13 轮）：列表「挂起恒排最后」与挂起池筛选
+        Index("idx_task_suspended", "status", "suspended_at"),
     )
 
     task_no: Mapped[str] = mapped_column(String(32), nullable=False, comment="展示单号 TSK-20261203-0001")
@@ -232,6 +250,20 @@ class Task(PkMixin, TimestampMixin, Base):
         DateTime, nullable=True, comment="最近一次把评审结果并入问题描述的时间(UTC)"
     )
 
+    # ------------------------------------------------ 第 13 轮：挂起 / 停止
+    # 挂起：`status=suspended` 时记录挂起前后信息；恢复时读 `resume_status` 回到挂起前的状态
+    # （按开启挂起时的状态决定，不回落到 assigned，避免"处理中的单恢复后变回已派发"）。
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="挂起时间(UTC)，空=未挂起")
+    suspended_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="挂起人")
+    resume_status: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment="挂起前的状态（恢复时回到这里；空=processing）"
+    )
+    # 停止：`closed` 的两种来源——`confirm`（负责人确认通过）/ `stop`（责任人/创建人直接停止）。
+    # 为什么单独记：报告里「本期完成 = 确认通过」，被停止的单不该算成"做完的事"，但确实闭环了。
+    stop_reason: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment="closed 的来源：confirm 确认完成 / stop 直接停止 / cancel 撤销（空=历史数据）"
+    )
+
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Task {self.id} {self.task_no} {self.task_type}/{self.status}>"
 
@@ -251,11 +283,15 @@ class TaskProgress(PkMixin, Base):
 
     task_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="任务 id")
     actor_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="操作人")
-    action: Mapped[str] = mapped_column(String(16), nullable=False, comment="receive/assign/start/process/submit/confirm/reject/reopen/cancel")
+    action: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        comment="receive/assign/start/process/submit/confirm/reject/reopen/cancel/stop/suspend/resume",
+    )
     from_status: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="动作前状态")
     to_status: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="动作后状态（补记为 NULL）")
     content: Mapped[str | None] = mapped_column(Text, nullable=True, comment="处理说明")
-    file_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="本条记录截图 file_id 列表（≤5）")
+    file_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="本条记录附件 file_id 列表（≤20，图片/文件均可）")
     rejected_from: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="仅 reject：被打回的上一条记录 id")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="创建时间(UTC)")
 

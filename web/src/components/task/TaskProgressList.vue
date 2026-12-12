@@ -18,13 +18,11 @@
       <div v-if="rec.content" class="rec-content">{{ rec.content }}</div>
 
       <!--
-        附件（截图 / 日志 / 文件，≤5）：**不能**用 `<el-image :src="/api/v1/files/N">` 直连 ——
-        `GET /files/{id}` 要 `Authorization: Bearer`，原生 src 不带 token → 401 → 显示"加载失败"。
-        统一交给 `AttachmentList`（docs/19 §3.23 F6/F9）：图片走 `AuthImage`（axios 取 blob → objectURL），
-        非图片显示**文件类型徽标** + 「预览 / 下载」——原来这里只有一个通用 `<Document/>` 图标，
-        `.pdf/.xlsx/.log` 长得一模一样，还只能下载。
-        第 12 轮：附件元信息由后端 `progress[].files[]` 直接给出（`id/name/size/is_image/mime`），
-        不再逐个请求 `GET /files/{id}/meta`。
+        附件（第 13 轮需求 1：由「截图」改为「附件」，上限 20）：**不能**用
+        `<el-image :src="/api/v1/files/N">` 直连 —— `GET /files/{id}` 要 `Authorization: Bearer`，
+        原生 src 不带 token → 401 → 显示"加载失败"。统一交给 `AttachmentList`：
+        图片走 `AuthImage`（axios 取 blob → objectURL），非图片显示**文件类型徽标** + 「预览 / 下载」。
+        附件元信息由后端 `progress[].files[]` 直接给出（`id/name/size/is_image/mime`）。
       -->
       <div v-if="filesOf(rec).length" class="rec-files">
         <AttachmentList :files="filesOf(rec)" variant="chip" />
@@ -91,6 +89,7 @@ function transitionText(rec: TaskProgressItem) {
 function tagType(action: string) {
   switch (action) {
     case 'reject':
+    case 'stop':
       return 'danger'
     case 'confirm':
     case 'submit':
@@ -98,7 +97,10 @@ function tagType(action: string) {
     case 'receive':
     case 'assign':
     case 'start':
+    case 'resume':
       return 'primary'
+    case 'suspend':
+      return 'warning'
     case 'cancel':
       return 'info'
     default:
