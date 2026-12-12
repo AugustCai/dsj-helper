@@ -33,6 +33,7 @@ class PreferencesOut(BaseModel):
     retain_job_days: int = 30
     retain_audit_days: int = 365
     retain_notify_days: int = 90
+    retain_log_days: int = 7
     default_page_size: int = 20
     resources_page_size: int = 50
 
@@ -45,6 +46,7 @@ class PreferencesIn(BaseModel):
     retain_job_days: int | None = Field(default=None, ge=1, le=3650)
     retain_audit_days: int | None = Field(default=None, ge=1, le=3650)
     retain_notify_days: int | None = Field(default=None, ge=1, le=3650)
+    retain_log_days: int | None = Field(default=None, ge=1, le=3650)
     default_page_size: int | None = Field(default=None, ge=1, le=200)
     resources_page_size: int | None = Field(default=None, ge=1, le=200)
 
@@ -54,3 +56,29 @@ class ConfigItemOut(BaseModel):
     value: Any = None
     description: str | None = None
     updated_at: str | None = None
+
+
+class SysLogOut(BaseModel):
+    """运行日志一行（docs/25 P3）。`message` / `exc_text` 落库前已脱敏。"""
+
+    id: int
+    trace_id: str | None = None
+    level: str
+    logger: str
+    message: str
+    exc_text: str | None = None
+    path: str | None = None
+    method: str | None = None
+    status_code: int | None = None
+    duration_ms: int | None = None
+    user_id: int | None = None
+    created_at: str | None = None
+
+
+class TraceTimelineOut(BaseModel):
+    """单个 trace_id 的完整链路（按时间正序）。"""
+
+    trace_id: str
+    items: list[SysLogOut] = Field(default_factory=list)
+    total: int = 0
+

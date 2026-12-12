@@ -115,6 +115,9 @@ def setup_logging() -> None:
     file_handler = _file_handler()
     if file_handler is not None:
         handlers.append(file_handler)
+    db_handler = _db_handler()
+    if db_handler is not None:
+        handlers.append(db_handler)
 
     root = logging.getLogger()
     root.handlers = handlers
@@ -123,6 +126,50 @@ def setup_logging() -> None:
     for noisy in ("uvicorn.access", "apscheduler", "httpx", "urllib3"):
         logging.getLogger(noisy).setLevel("WARNING")
     _configured = True
+
+
+#: 进程内的 DBLogHandler（供健康检查 / 排查"日志没进表"时查状态）
+_db_handler_ref: logging.Handler | None = None
+
+
+def _db_handler() -> logging.Handler | None:
+    """把 WARNING+ 写进 `sys_log` 表（docs/25 P3）。
+
+    - 受 `LOG_TO_DB` 控制（默认开）；**worker 进程受 `LOG_TO_DB_WORKER` 控制（默认关）**，
+      见 `_is_worker_process()` 与 docs/25 §4.3.7；
+    - 只挂 WARNING+：INFO 由访问日志中间件产生、量极大，进表会拖垮数据库；
+    - **延迟导入**：`core.log_db` 依赖 model/session，放顶层会让"配日志"时就要连库。
+    """
+    global _db_handler_ref
+    if not getattr(settings, "LOG_TO_DB", True):
+        return None
+    if _is_worker_process() and not getattr(settings, "LOG_TO_DB_WORKER", False):
+        return None
+    try:
+        from app.core.log_db import DBLogHandler
+
+        handler = DBLogHandler(level=logging.WARNING, source="worker" if _is_worker_process() else "api")
+        handler.addFilter(_TraceIdFilter())
+        _db_handler_ref = handler
+        return handler
+    except Exception as exc:  # noqa: BLE001 - 建 handler 失败绝不能阻断启动
+        print(f"[logging] DB 日志 handler 不可用：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+
+
+def _is_worker_process() -> bool:
+    """当前进程是否 worker（`python -m app.worker`）。
+
+    用 `sys.argv` 判定而不是环境变量：不需要部署侧额外注入，api / worker 同一份镜像也能区分。
+    """
+    argv = " ".join(sys.argv).replace("\\", "/")
+    return "app.worker" in argv or "app/worker" in argv
+
+
+def db_handler_status() -> str | None:
+    """DBLogHandler 的禁用原因（None = 正常工作或未启用）。"""
+    handler = _db_handler_ref
+    return getattr(handler, "disabled_reason", None) if handler is not None else None
 
 
 def new_trace_id() -> str:

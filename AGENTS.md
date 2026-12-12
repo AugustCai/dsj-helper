@@ -388,6 +388,20 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_task_board.py`（21）**人员归属口径 + 任务看板**：只做中间步骤的人**必须**算承办人（并用同一用例证明「只按 `assignee_id`」会漏）、多实施人每人各计、已取消步骤不算 / 已完成步骤仍算、无步骤回落 `assignee_id`、步骤全取消等同无步骤、**SQL 口径 == 内存口径**、决策人接收人/创建人兜底、待接收与已接未派活进无主清单、路由不被 `{board_id}` 抢占、运维人员 403、组长能看到组员的承办任务、`scope=team` 无团队范围时拒绝不降级、`overdue ≤ todo` 且分桶之和 == 超期数、无样本时 `ontime_rate is None`、`_team_load` 超期不超未闭环、`rank.tasks` 中间步骤选手上榜且建单人不顶替
 - 同步更新：`test_access_catalog.py`（operator 页面豁免加 `board.task`）、`test_workbench_todo.py`（人员负载断言改为 `unclosed`/`deciding` 并校验新增列）
 
+**docs/25 运行日志（P1~P4 已实施，第 17 轮）**：
+- `test_trace_id.py`（7）**P1**：500 是 JSON 且含 `trace_id`、四个 handler 都写 `X-Trace-Id`、**日志里用同一 ID 能查到堆栈**（回归"中间件 finally 先 reset、handler 在外层执行 → 日志丢 trace_id"）、401/403/404/422 零变化
+- `test_logging_file.py`（4）**P2**：`WatchedFileHandler` 写 `LOG_DIR/app.log`、JSON 可解析且含 trace_id、默认关闭、目录不可写时降级不阻启动
+- `test_sys_log.py`（22）**P3 地基**：`redact()` 九类敏感信息（`password=`/JSON 双引号/`Authorization: Bearer`/裸 Bearer/连接串/手机/邮箱/身份证/普通文案不误伤）、`DBLogHandler` 只写 WARNING+ 且**落库内容已脱敏**、`exc_text` 与 `extra` 字段（trace/path/method/status/duration/user）落列、非请求日志 `trace_id IS NULL`、超长截断、**表不存在一次即熔断且不再刷 stderr**、`emit()` 不外抛异常、worker 默认不挂 DB handler
+- `test_sys_log_api.py`（17）**P3 接口**：`extract_trace_id`（裸 ID/大写归一下/整段 P4 提示文案/日志行/无 ID）、管理员可查、**粘贴整段提示能查到**、**抽不出 ID → 422 而非空列表**、级别/关键字（含堆栈）筛选、**operator 403**、授权后可查（页面码+操作码双闸门）、查询写审计、链路按时间正序、`meta` 路由不被抢占、按保留天数只删旧记录
+
+> ⚠️ **迁移编号踩坑（2026-12-12，必读）**：`report-center-weekly-redesign` 分支的 `0017_weekly_report` 与本分支原本的
+> `0017_sys_log` **都挂在 `0016_task_stop_suspend` 下**。两边各自应用到开发库 `dsj_helper` 后
+> `alembic_version=0017_weekly_report`，而本分支没有那个 revision 文件 → `alembic current` 直接报
+> `Can't locate revision identified by '0017_weekly_report'`，**整条迁移链不可用**。
+> 已把 sys_log 改为 **`0018_sys_log`（down_revision=`0017_weekly_report`）**，并在本分支 versions 目录保留
+> `0017_weekly_report.py` 副本以便链路可解析。**新增迁移前必须先 `alembic heads` / `alembic branch` 确认当前 head，
+> 不要按"下一个数字"硬猜。**
+
 > **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
 > `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
 
@@ -452,7 +466,7 @@ dsj-helper/
 | `resource` | `resource_category/tag/resource/resource_owner/resource_tag` | `/resources*`, `/categories*`, `/tags*` |
 | `project` | `project/project_member/project_resource` + **专项文档库**：`project_folder/project_document/project_document_version/project_folder_rule/project_doc_lock` + **分期里程碑**：`project_phase` | `/projects*`<br>**专项中心（docs/20，第 8 轮）**：<br>**本体**：`POST/PUT /projects`、`GET /projects/{id}`、`POST /projects/{id}/archive|restore|renew`、`DELETE` → **410 `PROJECT_ARCHIVE_ONLY`（专项只能归档不能删除）**；`GET /projects/{id}/member-capabilities`<br>**成员**（`router_member.py`）：`GET/POST /projects/{id}/members`、`POST .../members/{uid}/confirm`、`PUT/DELETE .../members/{uid}`、`POST /projects/{id}/leave`<br>**文档库**（`router_doc.py`，**必须注册在 `project.router` 之前**，否则 `GET /projects/doc-kinds` 被 `{project_id}` 抢占 → 422）：`GET /projects/doc-kinds`（文件类型三档唯一事实来源）、`GET /projects/{id}/folders/tree`、`POST /projects/{id}/folders`、`GET/POST /projects/{id}/documents`（**流式上传**）、`GET /projects/{id}/trash`、`PUT/DELETE /folders/{fid}`、`GET/PUT /folders/{fid}/rule`、`GET/PUT /documents/{did}`、`PUT /documents/{did}/move`、`POST /documents/{did}/replace`、`DELETE /documents/{did}`、`POST /documents/{did}/restore`、`DELETE /documents/{did}/purge?confirm_name=`、`GET /documents/{did}/download|raw|render/html`、`GET/PUT /documents/{did}/content`、`GET /documents/{did}/versions`、`GET /documents/{did}/versions/{v}`、`GET /documents/{did}/versions/{v}/diff`、`POST /documents/{did}/versions/{v}/restore`、`GET/POST/PATCH/DELETE /documents/{did}/lock`（编辑锁 TTL 90s）<br>**分期里程碑**（`router_phase.py`）：`GET/POST /projects/{id}/phases`、`GET/PUT /phases/{pid}`、`POST /phases/{pid}/start|achieve|close|next`、`POST /phases/{pid}/tasks`、`GET /phases/{pid}/tasks`、`DELETE /phases/{pid}/tasks/{task_id}`、`GET /projects/{id}/tasks`、`POST /projects/{id}/tasks/link`<br>**模块文件**：`service.py`（`_capability()` 12 个能力名：`view/upload/download/edit/delete_doc/purge_doc/manage_member/invite/archive/settings/manage_phase/link_task`；`visible_filter()`）、`document_service.py`（`doc_kinds_payload/purge_trash/trim_all_versions`）、`phase_service.py`（`on_task_closed/on_task_phase_changed` 钩子、`recalc_all_phases`） |
 | `applink` | `app_link` | `/app-links*` |
-| `audit` | `audit_log`, `system_config`（含 `/system/preferences`） | `/audit-logs`, `/system/preferences`；写审计统一调用 `audit.service.record()` |
+| `audit` | `audit_log`, `system_config`（含 `/system/preferences`）, **`sys_log`（运行日志，docs/25）** | `/audit-logs`, `/system/preferences`；写审计统一调用 `audit.service.record()`<br>**系统日志（docs/25 P3）**：`GET /system/logs?trace_id=&level=&keyword=&path=&from=&to=&page=`、`GET /system/logs/trace/{trace_id}`、`GET /system/logs/meta`（**静态子路径必须排在 `/audit-logs/{log_id}` 之外，本组用 `/system/logs` 前缀天然不冲突，但同组内 `meta`/`trace/*` 必须先于任何 `{id}`**）。页面 `sys.log`（`/system/logs`）**默认只授 admin**，操作码 `sys.log.read`（老码别名 `log:view`，**故意不挂别名映射**）。`trace_id` 支持**粘贴整段错误提示**（`service.extract_trace_id()` 抽 16 位 hex，抽不到 → 422 而非空列表）。每次查询写 `audit_log`（`action=system.log.query`） |
 | `inspect` | `inspect_plan/inspect_job/inspect_snapshot/resource_daily_metric/resource_state_event` | `/inspect/*`, `/resources/{id}/timeline|series|partitions|check-now` |
 | `alert` | `alert_rule_template/alert_rule/alert/alert_event/alert_event_batch/notify_log/sys_heartbeat` | `/alerts*`, `/alert-events/*`, `/alert-rules/*` |
 | `notify` | `sys_notify_config`（渠道配置，模型在 `notify/channels.py`，已登记到 `base_import`）+ 复用 `notify_log` | `/notifications*`, `/system/notify-config` |
@@ -500,7 +514,8 @@ dsj-helper/
 | `captcha.py` | 图形验证码：`issue()`（零依赖 SVG 点阵渲染，**不引 Pillow/字体**）、`to_data_uri()`、`consume()`（一次性、常量时间比较）、**`consume_reason()`（区分 `MISSING/EXPIRED/MISMATCH`，供登录接口给出准确提示）**；答案只存 sha256 |
 | `textdiff.py` | 编辑记录用：`diff_stats/unified_diff/make_summary` |
 | `ids.py` | 业务单号 `ALT-20261204-0001 / TSK-...` |
-| `logging.py` | JSON/明文日志 + `trace_id_var` |
+| `logging.py` | JSON/明文日志 + `trace_id_var`；**`_file_handler()`（P2：`WatchedFileHandler` 写 `LOG_DIR/app.log`，路径由 compose 按容器注入，禁写死）**；**`_db_handler()`（P3：`DBLogHandler` 挂 root logger，只收 WARNING+；**worker 进程默认不挂**，用 `_is_worker_process()`（按 `sys.argv` 判 `app.worker`）区分）；`db_handler_status()` 供 `/system/logs/meta` 回显"为什么没写进表"** |
+| `log_db.py` | **运行日志落库（docs/25 P3）**：`redact()`（密码/token/Bearer/连接串/手机/邮箱/身份证，**Handler 里统一做，不靠调用方自觉**）、`DBLogHandler`（独立 session、异常全吞、`_disable()` 熔断）。**表不存在/库连不上属结构性错误 → 一次即永久禁用**（否则 pytest 每个用例刷一大段 SQL）；`emit()` 的 **`_record_to_row` 也必须在 try 内**（`getMessage()` 格式化失败会变成"打日志导致业务失败"） |
 | `modules/ai/image_recognize.py` | 图片识别建任务：`recognize()`（Vision 调用 + 容错归一 + 降级 `needs_manual`）、`generate_content()`、`build_task_content()`（定式正文渲染） |
 | `dbtypes.py` | `PK_TYPE`：主键类型（MySQL `BIGINT` / SQLite `INTEGER`），**所有模型主键统一用 `PkMixin`，不要直接写 `BigInteger` 主键**（否则 SQLite 单测不自增） |
 

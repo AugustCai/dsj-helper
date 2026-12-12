@@ -31,6 +31,14 @@ class Settings(BaseSettings):
     # 下面两项仅供 logrotate 配置参考与运维核对，代码不据此轮转（避免"双轮转"互相覆盖）。
     LOG_FILE_MAX_MB: int = 50
     LOG_FILE_BACKUP: int = 7
+    # 是否把 WARNING+ 写入 sys_log 表（docs/25 P3，界面按 trace_id 查日志的数据源）。
+    # 表不存在时 handler 会自动失效并只在 stderr 提示——**不会**影响服务启动。
+    LOG_TO_DB: bool = True
+    # worker 是否也写 sys_log（默认 **False**，见 docs/25 §4.3.7）。
+    # worker 不是请求驱动的、trace_id 恒为 NULL，界面上按 trace_id 查不到；而它每小时跑一批任务，
+    # 与 api 的 2 个 worker 进程 **三方并发写同一张表** 只会添锁竞争。worker 的日志本来就在
+    # `/app/worker/logs/app.log`，排查直接看文件；确实要汇总进界面时把它打开即可。
+    LOG_TO_DB_WORKER: bool = False
 
     # ---- 系统库（复用已有 MySQL 8.4）----
     DB_HOST: str = "127.0.0.1"
@@ -83,6 +91,8 @@ class Settings(BaseSettings):
     RETENTION_JOB_DAYS: int = 30
     RETENTION_AUDIT_DAYS: int = 365
     RETENTION_NOTIFY_DAYS: int = 90
+    # 运行日志 sys_log（docs/25 P3）：7 天。价值密度随时间快速衰减，而写入频率远高于审计日志。
+    RETENTION_LOG_DAYS: int = 7
 
     # ---- AI（OpenAI 兼容）----
     AI_ENABLED: bool = False

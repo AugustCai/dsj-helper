@@ -129,6 +129,9 @@ PAGES: list[PageDef] = [
     PageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统管理", "Message"),
     PageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统管理", "MagicStick"),
     PageDef("sys.audit", "审计日志", "system", "/system/audit", "sys-audit", "系统管理", "Tickets"),
+    # 运行日志（docs/25 P3）：按 trace_id 查后端运行日志/异常堆栈，**默认只 admin**
+    # （含内部堆栈与库表名，给组长等于把生产内部结构摊开）
+    PageDef("sys.log", "系统日志", "system", "/system/logs", "sys-logs", "系统管理", "Document"),
     PageDef("sys.pref", "系统偏好", "system", "/system/preferences", "sys-prefs", "系统管理", "Setting"),
     # ---- 权限配置（新增，docs: 权限重构方案 §4.4）----
     PageDef("sys.perm", "权限配置", "system", "/system/access", "sys-access", "权限配置", "Lock"),
@@ -353,6 +356,9 @@ ACTIONS: list[ActionDef] = [
     _a("sys.ai.write", "修改 AI 配置", "system:config", "sys.ai"),
     _a("sys.audit.read", "查看审计日志", "audit:view", "sys.audit"),
     _a("sys.audit.export", "导出审计日志", "audit:export", "sys.audit"),
+    # 运行日志（docs/25 P3）：只读。页面码与操作码同名不同层——
+    # `menu:sys.log` 控"能不能进这个页面"，`sys.log.read` 控"接口放不放行"，两者都要授。
+    _a("sys.log.read", "查看系统日志", "log:view", "sys.log", "按 trace_id 查运行异常与堆栈"),
     _a("sys.pref.write", "系统偏好", "system:config", "sys.pref"),
     # ------------------------------------------------------------------ 权限配置
     _a("sys.perm.grant", "角色授权编辑", "role:manage", "sys.perm", "保存后立即生效"),
@@ -481,7 +487,11 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("sys.notify", sort=95, group_key="menu.system"),
     _leaf("sys.ai", sort=96, group_key="menu.system"),
     _leaf("sys.audit", sort=97, group_key="menu.system"),
-    _leaf("sys.pref", sort=98, group_key="menu.system"),
+    # 系统日志（docs/25 P3）：与审计日志相邻，都在「系统管理」下。
+    # ⚠️ sort 用 97.5 会与整数序冲突，这里把审计 97 之后整体顺延：
+    #    sys.log=98 / sys.pref=99 / sys.perm=100（只改顺序，不动任何授权口径）。
+    _leaf("sys.log", sort=98, group_key="menu.system"),
+    _leaf("sys.pref", sort=99, group_key="menu.system"),
     # 权限配置（第 17 轮：**移入「系统管理」分组**，sort=99）。
     # 理由：它和「用户与角色」「组织架构」一样都属于**系统管理员职责**，放在系统管理下才符合操作习惯
     # （历史上是顶层单项，注释写着"故意不放进系统管理分组：便于单独授给权限管理员"）。
@@ -492,7 +502,7 @@ DEFAULT_NAV: list[MenuDef] = [
     #     因此把 `menu:sys.perm` 单独授给权限管理员、不授 `menu:system` 也能看到这一项。
     #   - 老库的 `sys_menu.parent_menu_key` 由 `access_service.sync_catalog()` 按 `DEFAULT_NAV` 修正
     #     （`is_dirty=1` 即管理员手工改过的行不会被覆盖）。
-    _leaf("sys.perm", sort=99, group_key="menu.system"),
+    _leaf("sys.perm", sort=100, group_key="menu.system"),
 ]
 
 # ---- 台账叶子菜单（docs/23a §13.2：由 SPECS 生成式展开）----
@@ -669,6 +679,7 @@ ALIASES: dict[str, tuple[str, ...]] = {
     menu_code("menu.sys.notify"): ("system:config",),
     menu_code("menu.sys.ai"): ("system:config", "ai:config"),
     menu_code("menu.sys.audit"): ("audit:view",),
+    menu_code("menu.sys.log"): ("log:view",),
     menu_code("menu.sys.pref"): ("system:config",),
     menu_code("menu.sys.perm"): ("role:manage",),
     menu_code("menu.sys.perm"): ("role:manage",),
@@ -697,6 +708,9 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "board:global_edit": ("board:global:edit",),
     "calendar:import": ("calendar:manage",),
     "audit:export": ("audit:view",),
+    # 系统日志（docs/25 P3）：**故意不给别名**。它默认只授 admin，
+    # 若给 `log:view` 挂别名，老库里持有某个宽泛老码的 leader 升级后会**凭空获得**看生产堆栈的权限。
+    "log:view": (),
     "applink:view": ("applink:manage",),  # 有维护权的必然能看
     "proj_list:view": ("project:write",),
     "project:create": ("project:write",),
@@ -810,12 +824,13 @@ _DANGEROUS_CODES = {
     "ai:view",
     "audit:view",
     "audit:export",
+    "log:view",
     "access:preview",
     "system:config",
     "datasource:read",
 }
 
-_SYS_PAGE_KEYS = {"sys.user", "sys.org", "sys.datasource", "sys.category", "sys.notify", "sys.ai", "sys.audit", "sys.pref", "sys.perm"}
+_SYS_PAGE_KEYS = {"sys.user", "sys.org", "sys.datasource", "sys.category", "sys.notify", "sys.ai", "sys.audit", "sys.log", "sys.pref", "sys.perm"}
 
 # 「系统管理 / 权限配置」相关权限码：**默认只给 admin**（Q7 确认）。
 # 从默认授权里剔除，避免"随版本新增一个系统页，内置角色自动拿到"的越权默认值。
@@ -828,6 +843,9 @@ SYS_ONLY_CODES: set[str] = {
     "ai:config",
     "audit:view",
     "audit:export",
+    # 系统日志（docs/25 P3）：**默认只给 admin**。堆栈里有表名、SQL、内部路径与三方地址，
+    # 给组长等于把生产内部结构摊开；确需可单独授权。
+    "log:view",
     "user:manage",
     "role:manage",
     "org:manage",

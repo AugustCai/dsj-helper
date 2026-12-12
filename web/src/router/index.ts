@@ -76,6 +76,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'system/notify', name: 'sys-notify', component: () => import('@/views/system/NotifyView.vue'), meta: { title: '通知配置', page_key: 'sys.notify' } },
       { path: 'system/ai', name: 'sys-ai', component: () => import('@/views/system/AiView.vue'), meta: { title: 'AI 配置', page_key: 'sys.ai' } },
       { path: 'system/audit', name: 'sys-audit', component: () => import('@/views/system/AuditView.vue'), meta: { title: '审计日志', page_key: 'sys.audit' } },
+      { path: 'system/logs', name: 'sys-logs', component: () => import('@/views/system/SystemLogView.vue'), meta: { title: '系统日志', page_key: 'sys.log' } },
       { path: 'system/preferences', name: 'sys-prefs', component: () => import('@/views/system/PreferenceView.vue'), meta: { title: '系统偏好', page_key: 'sys.pref' } },
       // 权限配置（三层权限：菜单树维护 + 页面/操作×角色授权 + 角色预览）
       { path: 'system/access', name: 'sys-access', component: () => import('@/views/system/AccessView.vue'), meta: { title: '权限配置', page_key: 'sys.perm' } },

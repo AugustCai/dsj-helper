@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 from typing import Any
 
 from sqlalchemy import select
@@ -223,3 +224,123 @@ def list_actions(db: Session) -> list[str]:
 
 def json_dumps(value: Any) -> str:  # pragma: no cover - 兼容辅助
     return json.dumps(value, ensure_ascii=False, default=str)
+
+
+# ====================================================================== 运行日志（docs/25 P3）
+#: 从用户粘贴的一整段错误文本里抽 trace_id（16 位 hex）。
+#: 用户在群里看到的往往是「系统繁忙…错误编号：a3f8c2d1e4b5a697（已复制，请发给管理员）」整句，
+#: 直接拿去精确匹配必然查不到 —— 这个接口的核心输入就是这段文本，所以要自己抽。
+_TRACE_ID_RE = re.compile(r"\b([0-9a-fA-F]{16})\b")
+
+#: 允许的级别（封闭集，防止拿任意字符串拼查询）
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def extract_trace_id(text: str | None) -> str | None:
+    """从任意文本里抽 trace_id；本身就是 16 位 hex 时原样返回。"""
+    if not text:
+        return None
+    text = text.strip()
+    if len(text) == 16 and all(c in "0123456789abcdefABCDEF" for c in text):
+        return text.lower()
+    m = _TRACE_ID_RE.search(text)
+    return m.group(1).lower() if m else None
+
+
+def serialize_sys_log(row: Any) -> dict[str, Any]:
+    from app.core.timeutil import as_iso
+
+    return {
+        "id": row.id,
+        "trace_id": row.trace_id,
+        "level": row.level,
+        "logger": row.logger,
+        "message": row.message,
+        "exc_text": row.exc_text,
+        "path": row.path,
+        "method": row.method,
+        "status_code": row.status_code,
+        "duration_ms": row.duration_ms,
+        "user_id": row.user_id,
+        "created_at": as_iso(row.created_at),
+    }
+
+
+def query_sys_log(
+    db: Session,
+    *,
+    trace_id: str | None = None,
+    level: str | None = None,
+    keyword: str | None = None,
+    path: str | None = None,
+    from_dt=None,
+    to_dt=None,
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "-created_at",
+) -> tuple[list[dict[str, Any]], int]:
+    """查 `sys_log`。
+
+    ⚠️ **只做精确匹配与白名单字段的 LIKE**，不接受任意 SQL / 任意列排序
+    （docs/25 §2.2：不做任意查询，安全风险）。
+    """
+    from sqlalchemy import func, or_
+
+    from app.core.pagination import apply_sort
+    from app.modules.audit.models import SysLog
+
+    stmt = select(SysLog)
+    if trace_id:
+        stmt = stmt.where(SysLog.trace_id == trace_id)
+    if level:
+        stmt = stmt.where(SysLog.level == level.upper())
+    if path:
+        stmt = stmt.where(SysLog.path.like(f"%{path.strip()}%"))
+    if keyword:
+        like = f"%{keyword.strip()}%"
+        # 堆栈也要能搜（研发常拿异常类型名来找）
+        stmt = stmt.where(
+            or_(SysLog.message.like(like), SysLog.exc_text.like(like), SysLog.logger.like(like))
+        )
+    if from_dt is not None:
+        stmt = stmt.where(SysLog.created_at >= from_dt)
+    if to_dt is not None:
+        stmt = stmt.where(SysLog.created_at <= to_dt)
+
+    total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0
+    stmt = apply_sort(stmt, SysLog, sort, allowed={"id", "created_at", "level", "duration_ms"})
+    if not stmt._order_by_clauses:  # type: ignore[attr-defined]
+        stmt = stmt.order_by(SysLog.id.desc())
+    rows = db.execute(stmt.offset((max(page, 1) - 1) * page_size).limit(page_size)).scalars().all()
+    return [serialize_sys_log(r) for r in rows], total
+
+
+def trace_timeline(db: Session, trace_id: str, *, limit: int = 200) -> dict[str, Any]:
+    """某个 trace_id 的完整链路，**按时间正序**（形成"这次请求发生了什么"的叙事）。
+
+    与 `query_sys_log` 的区别：那边默认倒序便于"看最近的"，这里专为单次请求回放。
+    """
+    from app.modules.audit.models import SysLog
+
+    stmt = (
+        select(SysLog)
+        .where(SysLog.trace_id == trace_id)
+        .order_by(SysLog.created_at.asc(), SysLog.id.asc())
+        .limit(max(1, min(limit, 500)))
+    )
+    rows = db.execute(stmt).scalars().all()
+    return {"trace_id": trace_id, "items": [serialize_sys_log(r) for r in rows], "total": len(rows)}
+
+
+def prune_sys_log(db: Session, *, days: int) -> int:
+    """按保留天数清理 `sys_log`（供 worker retention 调用）。返回删除行数。"""
+    from datetime import timedelta
+
+    from sqlalchemy import delete
+
+    from app.core.timeutil import now_utc
+    from app.modules.audit.models import SysLog
+
+    cutoff = now_utc() - timedelta(days=max(days, 1))
+    result = db.execute(delete(SysLog).where(SysLog.created_at < cutoff))
+    return int(result.rowcount or 0)
