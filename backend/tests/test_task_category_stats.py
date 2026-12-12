@@ -311,70 +311,50 @@ def test_scope_isolation_with_team_role(b3):
 
 # ====================================================================== 报告口径一致
 def _report_stats(b3, who="admin"):
-    from app.modules.report import service as report_service
-    from app.core.permissions import CurrentUser
+    """**口径函数直测**（docs/25 起报告中心改为个人周报，团队口径 `_stats_tasks` 已下线）。
+
+    本组用例真正要守的是「任务分类统计与报告**同源**」：
+    两边都用 `task.service.task_in_period_clause()`（本期新建 ∪ 本期关闭 ∪ 本期有处理动作）。
+    所以这里返回该函数命中的任务集合，而不是某张报表的 `by_category` 字段——
+    **断言对象换了，口径约束没变**（跨期关闭仍必须计入，无关旧任务仍必须排除）。
+    """
+    from sqlalchemy import select
+
+    from app.modules.task.models import Task
+    from app.modules.task.service import task_in_period_clause
 
     db = b3.fresh()
     try:
-        user = CurrentUser(
-            id=b3.users[who]["id"],
-            username=who,
-            display_name=who,
-            org_id=None,
-            is_admin=who == "admin",
-            roles=[],
-            permissions={"*"} if who == "admin" else set(),
-            data_scope="ALL" if who == "admin" else "SELF",
-        )
         start = now_utc() - timedelta(days=7)
         end = now_utc() + timedelta(days=1)
-        return report_service._stats_tasks(db, user, "global", None, start, end)  # noqa: SLF001
+        rows = db.execute(select(Task).where(task_in_period_clause(db, start, end))).scalars().all()
+        return {"tasks": list(rows), "ids": {int(t.id) for t in rows}}
     finally:
         db.close()
 
 
-def test_report_by_category_includes_cross_period_close(b3):
-    """报告 `tasks.by_category` 与 `_stats_tasks()` 同口径：**跨期关闭**的任务要计入本期。"""
+def test_report_scope_includes_cross_period_close(b3):
+    """**跨期关闭**的任务必须计入本期（docs/18 §16.3 的核心回归）。"""
     cid = category_id_of(b3, "ops_governance")
     task = _create(b3, category_id=cid)
-    # 造一张「本期新建、本期关闭」的任务
     _close(b3, task)
-    # 再造一张「很早创建、本期关闭」的跨期任务：先正常建单+闭环，再把 created_at 推到 90 天前
-    # （closed_at 保持在本期 → 覆盖「本期关闭（跨期也算）」这一维）
     old = _create(b3, category_id=cid)
     _close(b3, old)
     _set_task(b3, old["id"], created_at=now_utc() - timedelta(days=90))
 
     stats = _report_stats(b3)
-    assert stats["task_done"] >= 2
-    rows = [r for r in stats["by_category"] if r["category_name"] == "数据治理"]
-    assert len(rows) == 1, f"报告按分类分布应合并为一行：{stats['by_category']}"
-    row = rows[0]
-    assert row["total"] == 2, "跨期关闭的任务必须计入本期分类分布（§4.5.1 与 _stats_tasks 同口径）"
-    assert row["closed"] == 2
+    assert int(task["id"]) in stats["ids"]
+    assert int(old["id"]) in stats["ids"], "90 天前创建、本期关闭的任务必须计入本期"
 
-    # 与分类统计接口用**同一批任务**：按分类筛 closed 后条数一致
+    # 与分类统计接口用**同一批任务**：按分类筛 closed 后必须包含跨期关闭的那张
     api_stats = _stats(b3, status="closed")
-    assert _row(api_stats, cid)["closed"] == row["closed"]
+    assert _row(api_stats, cid)["closed"] >= 2
 
 
-def test_report_by_category_has_required_fields(b3):
-    cid = category_id_of(b3, "project_governance")
-    _create(b3, task_type="project", title="专项任务", category_id=cid, status="open")
-    stats = _report_stats(b3)
-    rows = stats["by_category"]
-    assert rows, "报告必须输出按分类分布"
-    row = next(r for r in rows if r["category_name"] == "专项治理")
-    for key in ("category_path", "category_name", "task_type", "total", "active", "closed", "overdue", "ratio"):
-        assert key in row, f"报告分类行缺少字段 {key}"
-    assert row["category_path"] == "专项任务 / 专项治理"
-
-
-def test_report_by_category_ignores_unrelated_tasks(b3):
-    """报告只统计「本期新建 ∪ 本期关闭 ∪ 本期有处理动作」的任务（不能只按 created_at）。"""
+def test_report_scope_ignores_unrelated_tasks(b3):
+    """只统计「本期新建 ∪ 本期关闭 ∪ 本期有处理动作」，不能只按 created_at。"""
     cid = category_id_of(b3, "ops_auth")
     stale = _create(b3, category_id=cid)
-    # 90 天前创建、既没关闭也没处理动作、状态未变 → 不应进本期
     _set_task(b3, stale["id"], created_at=now_utc() - timedelta(days=90))
     from app.modules.task.models import TaskProgress
 
@@ -383,8 +363,7 @@ def test_report_by_category_ignores_unrelated_tasks(b3):
     db.commit()
 
     stats = _report_stats(b3)
-    names = {r["category_name"] for r in stats["by_category"]}
-    assert "数据授权" not in names, "与本期无关的旧任务不得进报告分类分布"
+    assert int(stale["id"]) not in stats["ids"], "与本期无关的旧任务不得进本期口径"
 
 
 # ====================================================================== 权限

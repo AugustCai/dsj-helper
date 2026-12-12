@@ -105,6 +105,12 @@ class Settings(BaseSettings):
     IMPORT_CONCURRENCY: int = 1  # 导入任务全局并发（4C 机器必须为 1，否则 OOM）
     IMPORT_BATCH_ROWS: int = 500  # 每处理多少行提交一次
 
+    # ---- 周报生成管道（docs/25 §5.2 / §5.3）----
+    # 全局并发：每份周报要调一次 AI，机器只有 4C，顺序跑即可（40 份约 5~10 分钟）
+    REPORT_CONCURRENCY: int = 1
+    REPORT_POLL_SECONDS: float = 3.0  # worker 轮询间隔
+    REPORT_ITEM_TIMEOUT_SECONDS: int = 180  # 单份周报超时（AI 挂死不能堵住管道）
+
     # ---- 专项文档库（docs/20 §5 / §11.4）----
     # 专项文档是"网盘"场景，比任务附件大：单文件 200MB（Nginx client_max_body_size 已是 510m，无需改）
     MAX_DOC_BYTES: int = 200 * 1024 * 1024

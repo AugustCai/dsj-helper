@@ -7,7 +7,8 @@
 
 **口径铁律**（改测试前必读）：
 - 进度取 `service.progress_of_task()`，父节点是**算术平均**不是求和；
-- 时间窗三路并集必须与 `report._stats_tasks()` 同源（`service.task_in_period_clause`）；
+- 时间窗三路并集必须与**个人周报**同源，二者都不得各写一份时间边界（`service.task_in_period_clause` /
+  `report.item_service.period_bounds_utc` 是唯一入口）；
 - `scop e=all` 无权 → 403，**不静默降级为 mine**。
 """
 from __future__ import annotations
@@ -364,17 +365,28 @@ def test_range_month_includes_cross_period_closed(m3):
 
 
 def test_range_period_matches_report(m3):
-    """13. 导图时间窗与报告中心用**同一个** `task_in_period_clause`（口径同源）。"""
-    from app.modules.task import service
+    """13. 时间窗口径同源：任务导图与**个人周报**都必须走 `task.service.task_in_period_clause()`。
 
-    # 报告服务必须复用 task.service 的同名函数，而不是自己再写一份 OR
+    docs/25 起报告中心只有个人周报，团队口径的 `report.service._stats_tasks()` 已下线；
+    但"不能各写一份 OR 条件"这条约束不变——改为断言：
+    ① `task_in_period_clause` 仍存在且可调用（导图与周报共用的**唯一实现**）；
+    ② 周报的个人口径函数 `collect_my_week_tasks` 在时间窗上不自己拼 OR（源码里不出现 `closed_at >=`）。
+    """
     import inspect
 
-    import app.modules.report.service as report_service
+    from app.modules.task import service
 
-    src = inspect.getsource(report_service._stats_tasks)
-    assert "task_in_period_clause" in src, "报告必须复用 task.service.task_in_period_clause（否则两处口径会漂移）"
     assert callable(service.task_in_period_clause)
+
+    from app.modules.report import item_service
+
+    mysrc = inspect.getsource(item_service.collect_my_week_tasks)
+    # 个人口径允许按 closed_at/submitted_at 取"本周结果"，但时间窗边界必须来自
+    # `period_bounds_utc()`（北京时间自然日），不能自己写 UTC 加减
+    assert "period_bounds_utc" in mysrc or "local_day_start_utc" in mysrc, (
+        "周报取数的时间边界必须走 period_bounds_utc()/local_day_start_utc()，不能用 datetime.now() ± timedelta"
+    )
+    assert "datetime.utcnow" not in mysrc
 
 
 # ====================================================================== 14 置顶

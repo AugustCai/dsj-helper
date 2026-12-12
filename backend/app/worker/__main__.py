@@ -1,13 +1,14 @@
 """worker 进程入口：python -m app.worker
 
-启动 7 个循环线程：
-- scheduler：到期巡检计划 → 生成检查任务
+启动 8 个循环线程：
+- scheduler：到期巡检计划 → 生成检查任务；**+ 到点把当周周报放进队列**（docs/25 §5.1）
 - runner   ：领取检查任务 → 采集 → 落库
 - evaluator：日指标 → 预警规则评估 → 通知
 - retention：数据清理（每小时）
 - importer ：消费 `import_job` 队列（异步大文件导入，**全局并发 1**，docs/10 §14）
 - task_reminder：`resolved` 超 7 天未确认 → 通知组长兜底（只发一次，docs/18 §4.8 D6）
 - project_jobs：专项到期/回收站清理/版本瘦身/期进度兜底重算（docs/20 §8、§11.4）
+- report_jobs：消费 `report` 队列 → 逐份生成个人周报（**全局并发 1**，docs/25 §5.2）
 收到 SIGTERN/SIGINT 后停止领新任务并退出。
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ from app.worker import (
     evaluator,
     importer,
     project_jobs,
+    report_jobs,
     retention,
     run_threads,
     runner,
@@ -66,6 +68,8 @@ def main() -> int:
             ("importer", importer.run_forever),
             ("task_reminder", task_reminder.run_forever),
             ("project_jobs", project_jobs.run_forever),
+            # 周报：scheduler 负责"到点入队"，这里负责"逐份生成"（docs/25 §5.2）
+            ("report_jobs", report_jobs.run_forever),
         ],
     )
 

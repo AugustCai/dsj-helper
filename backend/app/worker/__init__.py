@@ -1,4 +1,4 @@
-"""后台 worker 公共设施（docs/05 §4~§7、docs/06 §3）。
+﻿"""后台 worker 公共设施（docs/05 §4~§7、docs/06 §3）。
 
 - `runtime`      进程级上下文：实例 id、线程池、停止信号、心跳
 - `scheduler`    调度 tick：到期计划 → 建 inspect_job → 推进 next_run_at（MySQL `GET_LOCK` 防多实例）
@@ -56,7 +56,7 @@ class WorkerRuntime:
         self.tick_seconds = max(1, int(getattr(settings, "SCHEDULER_TICK_SECONDS", 30) or 30))
         self._pool: ThreadPoolExecutor | None = None
         self._threads: list[threading.Thread] = []
-        self.stats: dict[str, Any] = {"scheduler": {}, "runner": {}, "evaluator": {}, "retention": {}, "importer": {}, "task_reminder": {}}
+        self.stats: dict[str, Any] = {"scheduler": {}, "runner": {}, "evaluator": {}, "retention": {}, "importer": {}, "task_reminder": {}, "report_jobs": {}}
 
     # ---- 线程池（采集任务：每数据源 4 / 全局 16，见 docs/05 §4 保护措施 1） ----
     @property

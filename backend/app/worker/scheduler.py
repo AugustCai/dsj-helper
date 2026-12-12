@@ -47,6 +47,11 @@ def tick(db: Session, *, now: datetime | None = None, use_lock: bool = True) -> 
         finalized = _finalize_previous_day(db, now)
         if finalized is not None:
             result["finalized"] = finalized
+        # 周报自动派发（docs/25 §5.1）：到点（默认每周日 15:00，可配）把当周周报放进队列。
+        # 与上面的日固化同构：都是"按时间判断 + 用 system_config 标记防重复"。
+        weekly = _enqueue_weekly_reports(db, now)
+        if weekly is not None:
+            result["weekly_report"] = weekly
         heartbeat(db, "scheduler", status="ok", detail={**result, "at": as_iso(now)})
         db.commit()
     except Exception as exc:  # noqa: BLE001 - 调度异常不能退出循环
@@ -92,6 +97,25 @@ def _finalize_previous_day(db: Session, now: datetime) -> dict[str, int] | None:
     except Exception as exc:  # noqa: BLE001
         logger.debug("日聚合固化跳过：%s", type(exc).__name__)
         return None
+
+
+def _enqueue_weekly_reports(db: Session, now: datetime) -> dict[str, Any] | None:
+    """到点把当周周报放进队列（docs/25 §5.1）。
+
+    - 判定全在 `report.dispatch.should_enqueue/enqueue_weekly`（**唯一时间口径**在 `report.config_service`）；
+    - 这里只做"吞异常 + 不阻断调度"：周报派发失败不能影响巡检计划推进。
+    """
+    try:
+        from app.modules.report.dispatch import enqueue_weekly
+
+        return enqueue_weekly(db, now=now)
+    except Exception as exc:  # noqa: BLE001 - 周报派发失败不能挂掉调度
+        logger.exception("周报自动派发失败：%s", exc)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
 def run_forever(rt=runtime) -> None:

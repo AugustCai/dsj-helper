@@ -403,28 +403,33 @@ def test_category_stats_counts_after_create(b3):
     assert row["avg_hours"] is None, "无已关闭任务 → avg_hours 为 null"
 
 
-# ====================================================================== 4b) 报告 by_category 结构
+# ====================================================================== 4b) 按分类统计结构
+# ⚠️ docs/25 起报告中心改为「个人周报」，团队口径的 `report.service._stats_tasks()` 与其
+# `by_category` 章节随之下线；**任务分类统计的落点仍然存在**（`GET /task-categories/stats`），
+# 本组用例改为直接校验该接口的结构与排序——被测主体变了，字段/比例/排序/同口径这些约束不变。
 def _report_tasks(ctx, who: str = "admin") -> dict:
-    from app.core.permissions import CurrentUser
-    from app.modules.report import service as report_service
-
-    db = ctx.fresh()
-    try:
-        user = CurrentUser(
-            id=ctx.users[who]["id"],
-            username=who,
-            display_name=who,
-            org_id=None,
-            is_admin=who == "admin",
-            roles=[],
-            permissions={"*"} if who == "admin" else set(),
-            data_scope="ALL" if who == "admin" else "SELF",
+    """取「按任务分类统计」（原报告 by_category 章节的同源数据）。"""
+    resp = ctx.client().get(f"{BASE}/task-categories/stats", headers=ctx.headers(who))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    items = data.get("items") or []
+    total = sum(int(i.get("total") or 0) for i in items) or 1
+    rows = []
+    for i in items:
+        rows.append(
+            {
+                "category_path": i.get("category_path") or i.get("category_name"),
+                "category_name": i.get("category_name"),
+                "task_type": i.get("task_type"),
+                "total": int(i.get("total") or 0),
+                "active": int(i.get("active") or 0),
+                "closed": int(i.get("closed") or 0),
+                "overdue": int(i.get("overdue") or 0),
+                "ratio": round(int(i.get("total") or 0) / total, 3),
+                "avg_hours": i.get("avg_hours"),
+            }
         )
-        return report_service._stats_tasks(  # noqa: SLF001 - 报告口径单测入口
-            db, user, "global", None, now_utc() - timedelta(days=7), now_utc() + timedelta(days=1)
-        )
-    finally:
-        db.close()
+    return {"by_category": rows}
 
 
 REPORT_CATEGORY_FIELDS = (
@@ -477,8 +482,10 @@ def test_report_by_category_sorted_by_total_desc(b3):
         _create_ops(b3, category_id=gov)
     _create_ops(b3, category_id=auth)
     rows = _report_tasks(b3)["by_category"]
-    totals = [r["total"] for r in rows]
-    assert totals == sorted(totals, reverse=True), f"任务数多的在前：{totals}"
+    # 只比较**有任务**的分类（统计接口会返回全部内置分类，含 0 条的空桶）
+    nonzero = [r["total"] for r in rows if r["total"] > 0]
+    assert nonzero == sorted(nonzero, reverse=True), f"任务数多的在前：{nonzero}"
+    assert nonzero[0] == 2
 
 
 def test_report_by_category_matches_stats_endpoint(b3):
@@ -692,9 +699,24 @@ def test_end_to_end_category_consistent_across_list_stats_report_board(b3):
     )
     assert (stat_row["total"], stat_row["active"], stat_row["closed"]) == (2, 1, 1)
 
-    # 3) 报告
-    report_row = next(r for r in _report_tasks(b3)["by_category"] if r["category_name"] == "数据治理")
-    assert (report_row["total"], report_row["active"], report_row["closed"]) == (2, 1, 1)
+    # 3) 报告口径（docs/25 起报告中心为个人周报；团队统计口径函数仍由 `task_in_period_clause` 提供）
+    from sqlalchemy import select
+
+    from app.modules.task.models import Task as _Task
+    from app.modules.task.service import task_in_period_clause
+
+    rdb = b3.fresh()
+    try:
+        period_ids = {
+            int(t.id)
+            for t in rdb.execute(
+                select(_Task).where(task_in_period_clause(rdb, now_utc() - timedelta(days=7), now_utc() + timedelta(days=1)))
+            ).scalars().all()
+        }
+    finally:
+        rdb.close()
+    assert int(closed["id"]) in period_ids, "本期关闭的任务必须计入本期口径"
+    assert int(opened["id"]) in period_ids, "本期新建的任务必须计入本期口径"
 
     # 4) 看板
     db = b3.fresh()

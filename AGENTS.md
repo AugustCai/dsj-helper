@@ -95,7 +95,44 @@
   - **报告区间测试必须用业务口径日期**：算报告 `period_start/period_end` 要用 `today_local()`（北京时间自然日），
     不能用 `datetime.now(timezone.utc).date()` —— 在北京时间 00:00–08:00 之间 UTC 还停在前一天，
     区间会漏掉刚创建的任务（跨零点跑测试必挂，真实踩到过）。
-- 详细设计：`docs/`（19 篇，从需求到部署）｜开发约定：`DEVDOC.md`、`docs/dev/`
+- **报告中心改版：个人周报**（第 16 轮，docs/25，迁移 `0017_weekly_report`）——**月报已下线**：
+  - **一份周报 = 一个人 × 一个自然周**。唯一键 `uk_report_user_week(report_type, period_start, user_id)`，
+    从 DB 层保证"重新生成是覆盖同一行"，不会产生重复报告。
+  - **目标周次 = 触发时刻所在周（本周）**：默认**每周日 15:00** 生成 `12-13` 所在周，即 `12-07 ~ 12-13`
+    （用户确认的口径）。**`config_service.trigger_point()` 是唯一时间口径**，前端/CLI/设置页一律调它，禁止自己算星期几。
+    ⚠️ 补跑时必须按**触发时刻**算周次（周日停机、周一恢复 → 目标周仍是 `12-07`），用"当前时间所在周"会整整错开 7 天。
+  - **生成时间可配**（与模板同页维护）：`report.schedule.dow/time/catchup_days` 存 `system_config`，
+    保存后**下一次 30s tick 即生效**，不用重启 worker。`dow` 建议周五~周日（周报统计「本周」，
+    在周一~周四生成会缺当周剩余天数 —— 设置页有橙色告警 `week_completeness_warn`，只提示不硬拦）。
+  - **生成一律异步排队**：`POST /reports` 只入队返回 **202**；worker 新增 `report_jobs` 线程（全局并发 1、
+    FIFO、`claim_one()` 单条原子提交、崩溃 30min 回收、退出时 running 回队列）。进度由 `report_job` 批次给出，
+    **`succeeded/failed` 每次都从 `report` 实算**（不内存累加，崩溃重启后自动正确）。
+  - **重新生成不会再入队一次**：已 `queued` → 复用；`running` → 置 `rerun_requested`，本轮结束后立刻再排一次
+    （既不浪费运行、也不静默吞掉用户的点击）；`success/failed` → 重新置 queued。
+  - **正文由模板渲染，AI 只写「本周工作总结」一段**：`工作周报日期`（`period_label()` 中文周次）/
+    `本周完成工作`（`render_done_table()`）系统给；`下周工作计划` 留空待填；`难题与痛点` **默认「无」且不强校验**。
+    AI 失败时其余四节仍完整（只该节是占位句）——**不能让 AI 挂掉导致整份周报失败**。
+  - **中文周次**：`period_label.py` 按**周内周四**判月（`11-30~12-06` = 十二月第一周），
+    按周一/周日判会出现"同月两个第一周"。前端、AI 提示词、导出文件名**全部用它**。
+  - **「本周完成工作」只列有结果的**（已完成/已停止/已撤销/已提交待确认），进行中的不进表；
+    `stop_reason`（属于未合并的 `0016`）用 `getattr` 软取，**没有该列的老库一律算「已完成」**。
+  - **编辑**：只属于本人（管理员有 `report:view:all` 能看、**不能改**）；乐观锁 `base_edited_at` 冲突返回 409；
+    人工版存 `content_edited_md`，**重新生成不覆盖**（系统版留在 `content_md`）。
+  - **整篇复制 = 纯文本**：服务端 `render_text.markdown_to_plain()` 单点实现（前端那份 `simpleMarkdown` 是渲染 HTML 用的，不能复用）；
+    前端只做 `navigator.clipboard` → `execCommand` → 手动复制框三级降级（**内网 HTTP 下 clipboard API 不可用**，
+    全站统一 `web/src/utils/clipboard.ts` 的 `copyText()`）。
+  - **⚠️ ORM 陷阱（本轮真实踩到）**：`generate_one()` 内部多次 `db.commit()`，`claim_one()` 提交后若继续持有旧 `row` 快照，
+    会被后续 flush 把 `period_label/title/done_count` 刷回 NULL/0，**表现为"正文齐全但完成数为 0"**。
+    处置：① `claim_one()` 提交后重新取行；② `mark_success()` 把这三个字段**与正文同一事务**写入；
+    ③ 末尾再用一条显式 `update()` 保底回写。改这块时**不要删这三道保险**。
+  - **明细写入必须走 savepoint**：`report_item` 的"删+插"若直接 `db.flush()`，之后任何一步失败进入
+    "待回滚"状态都会把它一起丢掉（表现为"生成成功但明细表空"）。用 `db.begin_nested()` 包住。
+  - 权限码（`permission_def.py`）：`report:view:team`（既有，看/组长看本组）、`report:view:all`、`report:regenerate`、
+    `report:edit`（后两个**默认授予 leader+operator**，需求明确"每个人都可以再生成或编辑"）、`report:manage`（**仅管理员**，
+    对他人重新生成/补跑）、`report_template:read/write`（**只声明不默认授权**，页面在「系统管理」下）。
+    新页面 `sys.report_template`（`/system/report-template`），菜单 sort=99。
+  - **页面可见性唯一判定**：`report/access.py`（本人 / 管理员 / `view:all` / 组长看本组）；
+    越权一律 **404**，不暴露存在性。
 - **单部门单租户**：只服务一个运维部门，**只有一张部门级运维日历**（管理员与组长维护同一张表，不存在多组口径冲突）
 - **运维日历与排班**（第 2 轮）：农历重大节日展示 + 法定节假日/调休维护 + 请假审核 + 值班排班 + 资源分类 A/B 角与通讯录，见 `docs/17`
 - **运维任务实施步骤**（第 4 轮）：接收人可把「问题描述」交给 **AI 拆解**成可指派的实施步骤（AI 不可用时规则降级）；指派后处理人**自动加入主任务协作者**并收通知；接收人可增删改指派。见 `docs/19`
@@ -245,6 +282,28 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 **第五轮新增测试（任务导图 docs/21）**：
 - `test_task_map.py`（20）**`GET /tasks/map`**：路由不被 `{task_id}` 抢占、401/403、`scope=mine` 与 `/tasks?mine=true` 条数一致、`scope=all` 越权 403（**不静默降级**）、**D3 可见性口径**（`can_see_all_tasks` 按 `data_scope`，`task:edit` 不算）、五层结构、**L2 标签来自 `task_category.name`**、节点统计自洽（`open+resolved+done==total`、子节点之和==父节点）、**进度取算术平均不是求和**、叶子进度==详情 `progress_info.percent`、**专项任务 6 态映射**（draft0/open10/in_progress50/pending40/resolved90/closed100）、逾期判定（已关闭不算）、**跨期关闭计入本期**、**时间窗与报告同源**（`task_in_period_clause`）、置顶按用户、**两种截断分离**（`leaf_truncated` vs 顶层 `truncated`）、专项分支、空数据、非法参数
 
+**第 16 轮新增测试（报告中心改版 · 个人周报 docs/25，共 156 例）**：
+- `test_report_period_label.py`（12）**中文周次**：用户确认的例子（`12-07~12-13`=十二月第二周）、跨月周按周四判
+  （`11-30~12-06`=十二月第一周，附"按周一/周日判会重号"的反证）、跨年周带年份、连续 4 年每周不重号不跳号
+- `test_report_schedule.py`（37）**唯一时间口径**：7 种 dow × 边界小时、`12-13 15:00 → week_start=12-07`、
+  **补跑到周一仍取 12-07**（反证"用当前时间算会错开 7 天"）、补跑窗口 0/2 天边界、脏配置回落默认、期望值校验
+- `test_report_template.py`（27）模板解析（5 章节 + `*` 必填识别）、校验（空/超长/未知变量/脚本/提示词）、
+  `{{}}` 渲染无残留、`find_missing_sections`、版本递增、恢复默认
+- `test_report_done_tasks.py`（13）**「这周做的任务」口径**：本人动过手才算、别人闭环的不算、上周无动作不算、
+  协作者有记录才算、完成工作表只列有结果的、`stop_reason` 无该列时降级为「已完成」、排序与转义
+- `test_report_plain_text.py`（10）Markdown→纯文本：标题去 `#`、粗体去 `**`、表格去分隔行、**`*` 必填标记删除**、
+  `（待填写）`/`无` 如实保留、空行压缩
+- `test_report_weekly.py`（26）**队列与生成**：一人一周唯一、重复入队复用、`rerun_requested`、FIFO/并发 1、
+  崩溃回收、批次进度实算、`partial`、重试失败项、**AI 成功/降级仍 success**、明细落库、失败原因落库、
+  重生成覆盖同行、**人工编辑不被重生成覆盖**、乐观锁 409、版本恢复、调度到点派发/未到点/catchup
+- `test_report_api.py`（21）**接口**：静态路径不被 `{report_id}` 抢占（含路由定义顺序断言）、`POST /reports` 202、
+  `monthly`/`team` 422、**本周可生成而未来周 422**、全链路、编辑/版本、复制（**不落库不改 edit_count**）、
+  越权 404、管理员能看不能改、模板 CRUD/试渲染/恢复/历史、生成设置 GET/PUT/预览（**preview 不落库**）
+- `test_report_task_scope.py`（**重写**，7→9）口径主体改为个人周报：跨期关闭计入、只评论不算、时间边界同源，端到端断言明细与纯文本
+- **改造的既有用例**（不是放松断言，是被测对象随 docs/25 变化）：`test_task_map.py` 的"时间窗同源"改为校验
+  `collect_my_week_tasks` 走 `period_bounds_utc()`；`test_task_category_stats.py` / `test_task_category_integration.py`
+  的 `by_category` 断言改为直接校验同源函数 `task_in_period_clause()` 与 `/task-categories/stats`
+
 > **Windows 沙箱下跑测试**：`$env:TEMP` 目录可能不可写（`PermissionError: WinError 5`），把
 > `STORAGE_LOCAL_DIR` 指到工作区内临时目录（如 `D:\...\dsj-helper\.tmp-pytest-files`），跑完删除。
 
@@ -319,7 +378,7 @@ dsj-helper/
 | `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`）、**`map_service.py`（任务导图：`build_map()` / `can_see_all_tasks()`，只读聚合不写库）**<br>**任务导图（docs/21）**：`GET /tasks/map?scope=mine|all&range=active|month|quarter|custom&start=&end=&task_type=all|ops|project&leaf_limit=30&max_tasks=500`（**必须排在 `/tasks/{task_id}` 之前**）；返回五层树（`type:→cat:→prio:→status:→task:`）+ `kpi` + 两种截断标记 |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、`/tasks/{id}/ai/*` |
 | `file` | `file_object` | `/files*` |
-| `report` | `report` | `/reports*` |
+| `report` | `report` + **`report_item`**（明细）+ **`report_job`**（批次/进度）+ **`report_template`**（正文模板 & 提示词）+ **`report_version`**（编辑版本） | `/reports*`（**docs/25 报告中心改版：只有「个人周报」，月报已下线**）<br>**生成（异步）**：`POST /reports` → **202 只入队**（20x 语义变了，前端必须处理 202）、`POST /reports/{id}/regenerate`（再次入队，queued 复用 / running 记 `rerun_requested`）<br>**列表/详情**：`GET /reports?scope=mine|all&week=&status=&sort=`、`GET /reports/{id}`（含 `items`/`sections`/`permissions`）、`DELETE /reports/{id}`<br>**编辑**：`PUT /reports/{id}/content`（乐观锁 `base_edited_at`）、`POST /reports/{id}/reset-content`、`GET /reports/{id}/versions`、`GET/POST /reports/{id}/versions/{v}[/restore]`<br>**复制/导出**：`GET /reports/{id}/plain`（**纯文本**，不含页脚）、`POST /reports/plain`（编辑态用，**不落库**）、`GET /reports/{id}/export?format=md|html|txt`<br>**进度**：`GET /reports/jobs?status=active`、`GET /reports/jobs/{id}`、`POST /reports/jobs/{id}/retry-failed`、`POST /reports/jobs`（管理员补派）、`GET /reports/schedule`（人人可读的"下次何时生成/生成哪一周"）、`GET /reports/preview/stats`<br>**系统管理·周报模板**：`GET/PUT /system/report-template`、`POST .../preview`、`POST .../reset`、`GET .../history`、`GET/PUT /system/report-template/config`、`POST .../config/preview`（**只算不存**）<br>**⚠️ 全部静态子路径必须定义在 `/reports/{report_id}` 之前**（`schedule`/`jobs`/`plain`/`preview`）<br>**模块文件**：`service.py`（生成编排 `generate_one()` / 序列化 / 权限 / 编辑 / 导出）、`item_service.py`（**个人周报口径** `collect_my_week_tasks()` + 完成工作表）、`queue_service.py`（批次/认领/进度/重试）、`config_service.py`（**唯一时间口径**）、`dispatch.py`（scheduler 到点派发）、`period_label.py`（中文周次）、`template_service.py`（模板解析/校验/渲染）、`ai_summary.py`（**只写「本周工作总结」一段**）、`render_text.py`（Markdown→纯文本）、`access.py`（可见性）、`schedule_view.py`（设置序列化）、`placeholders.py`（占位常量） |
 | `dashboard` | `board/board_widget` | `/boards*`, `/home/*`（**`GET /home/board`** 为工作台重设计聚合：任务 KPI + 状态漏斗 + 专项进展 + 预警摘要 + 辅助区 + 团队负载，实现在 `dashboard/home_view.py`，**分块失败只降级该块**） |
 
 > 新增模块：在 `app/modules/<name>/` 实现 4 件套 → 在 `app/modules/registry.py` 注册 → 在 `app/db/base_import.py` 的 `_MODELS` 登记 → 写 Alembic 迁移 → **更新本文件**。
@@ -448,7 +507,10 @@ dsj-helper/
     - **每个动作的固定副作用**（少一个都算 bug）：校验状态（非法 → 409 `INVALID_TRANSITION` + `{action,from,to,allowed}`）→ 校验权限（403）→ 写 `task_progress` → 写 `task_activity` → 发通知 → 写审计。
     - **`_notify` 必须用 `send_inapp`**：历史上写错过（导入 `notify_inapp` 不存在、`ImportError` 被静默吞掉 → 全部任务通知从未发出），失败一律 `logger.warning`；`tests/test_task_notify.py` 守回归。
     - **兜底提醒（D6）**：`resolved` 且 `submitted_at < now-N天` 且 `reminder_sent_at IS NULL` → worker `task_reminder` 通知组长+管理员，只发一次，**不改变状态、不自动关闭**；阈值 `system_config: task.confirm_reminder_days`（默认 7）；试运行下静默但仍写 `reminder_sent_at`（防结束后集中轰炸）。
-    - **报告口径（§16.3）**：`report._stats_tasks()` 取「本期新建 ∪ 本期关闭（**跨期也算**）∪ 本期有 `task_progress` 动作」并集，**不能**只按 `created_at` 过滤（否则周报出现"本周完成 0 单"）。
+    - **报告口径（§16.3，docs/25 起改为个人周报）**：`report.item_service.collect_my_week_tasks()` 取**本人本周真的动过手**的任务
+      （本周闭环/提交 ∪ 本人有 `task_progress` ∪ 本人动过实施步骤，**且** 与他相关）；「本周完成工作」只列**有结果**的（已完成/已停止/已撤销/已提交待确认）。
+      旧的团队口径 `_stats_tasks()` 已随 v1 service 下线；**时间边界统一由 `period_bounds_utc()`（北京时间自然日）给出**，不能自己 UTC 加减。
+      「跨期关闭要算本期完成」这条业务回归由 `tests/test_report_task_scope.py` 守住（主体换成个人周报，断言不放宽）。
     - **流程图判定全在后端**（`build_flow()`）：超时/跳过/当前步/合并帧都由后端算，前端 `TaskFlowChart.vue` 只渲染，禁止前端自行推断业务规则。
     - **流程图布局铁律（最终方案）**：每个步骤是 **flex 竖排两段**——① `.node-row`（固定 14px 高）只放圆点和向右的连线；② `.body`（`padding-top: 6px`）放**全部文字**，即"**节点在上、文字在节点正下方**"。
       **连线必须绝对定位在 `.node-row` 内部**（`top:50%; left:12px; right:0`），**绝不能做成横跨整个 `.step` 的绝对定位**——那样线会压到 `.label`/`.actor` 上（踩过两次：先是 `top:9px` 穿字，后是 grid 两列让节点与文字同排）。

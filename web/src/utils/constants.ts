@@ -264,25 +264,88 @@ export const SAVE_TYPES = [
   { value: 'restore', label: '恢复版本', type: 'warning' },
 ]
 
-/** 报告状态（docs/04 §8 report.status） */
-export const REPORT_STATUS = [
-  { value: 'generating', label: '生成中', type: 'warning' },
-  { value: 'success', label: '已生成', type: 'success' },
-  { value: 'failed', label: '生成失败', type: 'danger' },
-  { value: 'draft', label: '草稿', type: 'info' },
+/**
+ * 周报状态（docs/25 §7.7）
+ *
+ * **F1（AGENTS.md §4.0）：每个代号都要有中文名 + 一句说明**，不能只显示 queued/running。
+ * `incomplete` = 模板里带 `*` 的必填章节还没填（默认是「难题与痛点」未填时才出现，
+ * 因为它生成时默认填「无」——所以正常情况下看不到这个状态）。
+ */
+export const REPORT_STATUS: { value: string; label: string; type: string; help: string }[] = [
+  { value: 'queued', label: '排队中', type: 'info', help: '已进入生成队列，等待后台依次处理' },
+  { value: 'running', label: '生成中', type: 'warning', help: '后台正在汇总本周任务并撰写「本周工作总结」' },
+  { value: 'success', label: '已生成', type: 'success', help: '可查看、编辑、复制全文、导出' },
+  { value: 'incomplete', label: '待补充', type: 'warning', help: '带 * 的必填章节还没填写，点「编辑」补齐即可' },
+  { value: 'failed', label: '生成失败', type: 'danger', help: '可点「重新生成」再排队一次' },
+  { value: 'cancelled', label: '已取消', type: 'info', help: '本次生成已取消' },
+  { value: 'archived', label: '历史归档', type: 'info', help: '月报等历史报告，只读（月报功能已下线）' },
 ]
 
-export const REPORT_TYPES = [
-  { value: 'weekly', label: '周报' },
-  { value: 'monthly', label: '月报' },
+/** 生成阶段（"生成中"时给一句人话，避免只转圈） */
+export const REPORT_STAGES: { value: string; label: string }[] = [
+  { value: 'waiting', label: '排队等待' },
+  { value: 'collecting', label: '正在汇总本周任务' },
+  { value: 'ai_generating', label: '正在生成本周工作总结' },
+  { value: 'rendering', label: '正在生成正文' },
+  { value: 'done', label: '已完成' },
 ]
 
-export const REPORT_SCOPES = [
-  { value: 'user', label: '个人' },
-  { value: 'team', label: '团队' },
-  { value: 'project', label: '专项' },
-  { value: 'all', label: '全体' },
+/**
+ * 周报章节（与模板标题一一对应）。
+ *
+ * 详情页/编辑器按这张表渲染「谁填这一节」，后端 `GET /reports/{id}` 也会返回 `sections`
+ * （以**模板实际内容**为准），本常量只作**兜底默认值**与文案说明用。
+ */
+export const REPORT_SECTIONS: { key: string; title: string; source: string; required?: boolean; help: string }[] = [
+  { key: 'period', title: '工作周报日期', source: 'system', help: '系统按周次自动填写，如「十二月第二周（12-07 ~ 12-13）」' },
+  {
+    key: 'done_summary',
+    title: '本周完成工作',
+    source: 'system',
+    help: '系统从已完成/已关闭的任务汇总成果：完成了几项运维/专项工作、紧急与非紧急各几个',
+  },
+  {
+    key: 'next_plan',
+    title: '下周工作计划',
+    source: 'system',
+    help: '系统从**未闭环**任务的状态自动生成：继续推进哪些运维任务、继续开展哪些专项',
+  },
+  {
+    key: 'weekly_summary',
+    title: '本周工作总结',
+    source: 'system',
+    help: '系统从任务状态（进度）、任务角色（主要负责/参与）、专项三个维度生成；AI 仅在不改动数字的前提下润色',
+  },
+  {
+    key: 'pain_points',
+    title: '本周工作中遇到的难题与痛点',
+    source: 'user',
+    required: true,
+    help: '带 * 必填；本周无难题时保留默认「无」即可',
+  },
 ]
+
+/** 章节来源的中文名（F1：界面上出现 system/ai/user 必须给中文） */
+export const REPORT_SECTION_SOURCE: Record<string, { label: string; type: string }> = {
+  system: { label: '系统自动', type: 'info' },
+  ai: { label: 'AI 撰写', type: 'success' },
+  user: { label: '本人填写', type: 'warning' },
+  static: { label: '固定文本', type: 'info' },
+}
+
+/** 周报「本周完成工作」的结果标签（与后端 `item_service.OUTCOME_LABELS` 同源） */
+export const REPORT_OUTCOMES: { value: string; label: string; type: string }[] = [
+  { value: 'done', label: '已完成', type: 'success' },
+  { value: 'stopped', label: '已停止', type: 'info' },
+  { value: 'cancelled', label: '已撤销', type: 'info' },
+  { value: 'pending_confirm', label: '已提交待确认', type: 'warning' },
+]
+
+/** 报告类型：**只剩周报**（月报已下线，docs/25 §2.2） */
+export const REPORT_TYPES = [{ value: 'weekly', label: '周报' }]
+
+/** 报告范围：**只剩个人**（一份周报 = 一个人 × 一个自然周） */
+export const REPORT_SCOPES = [{ value: 'user', label: '个人' }]
 
 /* ====================================================================== 专项中心（docs/20 §10.6）
  *

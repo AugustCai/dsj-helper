@@ -1,47 +1,102 @@
-"""报告业务层（docs/07 §8）：先统计后叙述。
+"""报告业务层（docs/25 报告中心改版 v1.4）。
 
-- 统计直接查已有表（`alert`、`task`、`resource_daily_metric`、`inspect_job`、`resource`），
-  用 `has_table` 守卫：表不存在时输出 0 而不是报错；
-- AI 不可用：只输出数据统计部分（`ai_generated=false`，叙述段为空）；
-- 导出：`md` / `html`（HTML 复用任务模块的安全 Markdown 渲染器 + 水印）。
+## 结构
+
+| 模块 | 职责 |
+|------|------|
+| `config_service` | 生成设置（星期几/几点/补跑窗口）+ 时间推导 |
+| `period_label` | 中文周次「十二月第二周（12-07 ~ 12-13）」 |
+| `template_service` | 模板解析/校验/渲染 |
+| `item_service` | 「这周做的任务」口径 + 完成工作表 |
+| `queue_service` | 批次/排队/认领/进度 |
+| `ai_summary` | 「本周工作总结」一段 |
+| `render_text` | Markdown → 纯文本（整篇复制） |
+| **本文件** | **生成流程编排** + 序列化 + 权限 + 编辑 + 导出 |
+
+## 生成流程（§5.3，worker 调用 `generate_one`）
+
+```
+取任务明细 → 算周期标签 → 渲染完成工作表 → 填默认值 → AI 写总结 → 套模板 → 必填校验 → 落库
+```
+
+**AI 只写一段**：失败时其余章节仍然完整，不会"整份只剩统计"。
+
+## 与 v1 的口径差异（重要）
+
+- 只有 `weekly` + `user`（月报/团队/专项/全体已归档）；
+- **不再同步生成**：`POST /reports` 只入队，返回 202；
+- 任务统计口径走 `item_service.collect_my_week_tasks`，**不再用** `_stats_tasks` 的团队口径
+  （那份仍保留在 `legacy_stats.py`，只给历史报告与导出的兼容路径用）。
 """
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.core.errors import forbidden, not_found, validation_error
+from app.core.errors import conflict, forbidden, not_found, validation_error
 from app.core.logging import get_logger
 from app.core.pagination import PageParams, apply_sort, make_page
-from app.core.timeutil import as_iso, local_day_start_utc, now_utc, today_local
-from app.core.permissions import CurrentUser, SCOPE_ALL
-from app.modules.dashboard.datasets import has_table
+from app.core.timeutil import as_iso, now_utc, today_local
+from app.modules.report import placeholders, template_service
+from app.modules.report.item_service import (
+    collect_my_week_tasks,
+    counts_of,
+    period_bounds_utc,
+    render_category_table,
+    render_done_table,
+    to_report_item,
+    week_bounds,
+)
+from app.modules.report.narrative import build_sections
 from app.modules.report.models import (
-    REPORT_MONTHLY,
-    REPORT_TYPES,
+    JOB_TYPE_SINGLE,
+    QUEUE_QUEUED,
+    QUEUE_SUCCESS,
     REPORT_WEEKLY,
-    SCOPE_ALL,
+    SCOPE_ALL,  # 本模块是唯一来源（v1 里"先 import 了 core 的同名常量又被覆盖"是潜伏 bug，见 §8 P1）
     SCOPE_PROJECT,
     SCOPE_TEAM,
     SCOPE_USER,
-    STATUS_FAILED,
+    STATUS_ARCHIVED,
+    STATUS_INCOMPLETE,
+    STATUS_QUEUED,
     STATUS_SUCCESS,
+    TRIGGER_MANUAL,
     Report,
+    ReportItem,
+    ReportJob,
+    ReportVersion,
+)
+from app.modules.report.period_label import period_label as _period_label
+from app.modules.report.period_label import period_range as _period_range
+from app.modules.report.queue_service import (
+    enqueue_batch,
+    enqueue_report,
+    get_job_or_404,
+    queue_position,
+    refresh_job_progress,
 )
 
 logger = get_logger(__name__)
 
 SCOPE_LABELS = {SCOPE_USER: "个人", SCOPE_TEAM: "团队", SCOPE_PROJECT: "专项", SCOPE_ALL: "全体"}
 STATUS_LABELS = {
+    "queued": "排队中",
+    "running": "生成中",
+    "success": "已生成",
+    "incomplete": "待补充",
+    "failed": "生成失败",
+    "archived": "历史归档",
+    "cancelled": "已取消",
+    # 旧状态（历史数据兼容）
     "draft": "草稿",
-    # 旧 6 态（专项任务）
     "open": "待处理",
     "in_progress": "进行中",
     "pending": "等待中",
-    # 运维任务 7 态（docs/18 §4.1）
     "pending_receive": "待接收",
     "received": "已接收",
     "assigned": "已派发",
@@ -51,780 +106,997 @@ STATUS_LABELS = {
 }
 
 
-# ====================================================================== 周期
-def default_period(report_type: str, ref: date | None = None) -> tuple[date, date]:
-    """默认周期：周报=上一个自然周（周一~周日）；月报=上一个自然月。"""
-    ref = ref or today_local()
-    if report_type == REPORT_WEEKLY:
-        this_monday = ref - timedelta(days=ref.weekday())
-        start = this_monday - timedelta(days=7)
-        return start, start + timedelta(days=6)
-    if report_type == REPORT_MONTHLY:
-        first = ref.replace(day=1)
-        end = first - timedelta(days=1)
-        return end.replace(day=1), end
-    raise validation_error(f"非法的报告类型：{report_type}")
+# ====================================================================== 权限
+def can_view(db: Session, user: Any, row: Report) -> bool:
+    """看：本人 / 管理员 / `report:view:all` / 组长看本组（判定集中在 `access.visible`）。"""
+    from app.modules.report.access import visible
+
+    return visible(db, user, row)
 
 
-def resolve_period(report_type: str, period_start: date | None, period_end: date | None) -> tuple[date, date]:
-    if period_start and period_end:
-        if period_end < period_start:
-            raise validation_error("period_end 不能早于 period_start")
-        if (period_end - period_start).days > 400:
-            raise validation_error("统计周期过长")
-        return period_start, period_end
-    return default_period(report_type)
+def _ensure_visible(db: Session, user: Any, row: Report) -> None:
+    from app.modules.report.access import visible
+
+    if not visible(db, user, row):
+        raise not_found("报告")
 
 
-def _scope_clause_for_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None):
-    from app.modules.task.models import Task
-    from app.modules.task import service as task_service
-
-    if scope_type == SCOPE_USER:
-        uid = scope_id or user.id
-        return Task.owner_id == uid
-    if scope_type == SCOPE_TEAM:
-        from app.core.permissions import team_user_ids
-
-        ids = team_user_ids(db, user)
-        if ids is None:
-            return None
-        return Task.owner_id.in_(ids)
-    if scope_type == SCOPE_PROJECT:
-        return Task.project_id == scope_id if scope_id else None
-    clause = task_service.scope_clause(db, user)
-    return clause
+def can_edit(db: Session, user: Any, row: Report) -> bool:
+    """编辑正文：**只属于本人**（管理员只看不改，Q3 定案）。"""
+    if row.user_id is None:
+        return False
+    if int(row.user_id) == int(user.id):
+        return user.has("report:edit") or user.is_admin
+    return False
 
 
-def check_scope_permission(user: CurrentUser, scope_type: str, scope_id: int | None) -> None:
-    """范围权限：admin 全部；leader 可看团队与组员个人；operator 只能看自己。"""
+def can_regenerate(db: Session, user: Any, row: Report) -> bool:
+    """重新生成：本人 + `report:regenerate`；或被授了 `report:manage` 的管理动作。"""
     if user.is_admin:
-        return
-    if scope_type == SCOPE_ALL:
-        raise forbidden("仅管理员可生成全体报告")
-    if scope_type == SCOPE_TEAM:
-        if not (user.data_scope == SCOPE_TEAM or user.has("report:view:team")):
-            raise forbidden("无权生成团队报告")
-        return
-    if scope_type == SCOPE_USER:
-        if scope_id and scope_id != user.id and user.data_scope != SCOPE_TEAM:
-            raise forbidden("无权查看他人报告")
-        return
-    if scope_type == SCOPE_PROJECT:
-        return
+        return True
+    if row.user_id is not None and int(row.user_id) == int(user.id):
+        return user.has("report:regenerate")
+    return user.has("report:manage")
 
 
-# ====================================================================== 统计
-def collect_stats(db: Session, user: CurrentUser, *, scope_type: str, scope_id: int | None, start: date, end: date) -> dict[str, Any]:
-    start_utc = local_day_start_utc(start)
-    end_utc = local_day_start_utc(end + timedelta(days=1))
-    stats: dict[str, Any] = {
-        "period": {"from": start.isoformat(), "to": end.isoformat(), "days": (end - start).days + 1},
-        "scope": {"type": scope_type, "id": scope_id, "label": SCOPE_LABELS.get(scope_type, scope_type)},
-    }
-    stats.update(_stats_resources(db, user, scope_type, scope_id))
-    stats.update(_stats_inspect(db, scope_type, scope_id, start_utc, end_utc))
-    stats.update(_stats_alerts(db, user, scope_type, scope_id, start_utc, end_utc))
-    stats.update(_stats_tasks(db, user, scope_type, scope_id, start_utc, end_utc))
-    stats.update(_stats_metrics(db, user, scope_type, scope_id, start, end))
-    return stats
+# ====================================================================== 受众
+def report_owner_ids(db: Session) -> list[int]:
+    """哪些人要自动生周报（§3.2）。
 
-
-def _stats_resources(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None) -> dict[str, Any]:
-    if not has_table(db, "resource"):
-        return {"resource_total": 0, "important_total": 0, "inspect_cov": 0.0}
-    try:
-        from app.modules.resource.models import Resource
-
-        from app.modules.dashboard.datasets import resource_scope_ids
-
-        scope = resource_scope_ids(db, user)
-        stmt = select(func.count()).select_from(Resource)
-        imp = select(func.count()).select_from(Resource).where(Resource.resource_level == "important")
-        if scope is not None:
-            if not scope:
-                return {"resource_total": 0, "important_total": 0, "inspect_cov": 0.0}
-            stmt = stmt.where(Resource.id.in_(scope))
-            imp = imp.where(Resource.id.in_(scope))
-        total = int(db.execute(stmt).scalar() or 0)
-        important = int(db.execute(imp).scalar() or 0)
-        with_plan = important
-        if has_table(db, "inspect_plan") and important:
-            try:
-                from app.modules.inspect.models import InspectPlan
-
-                plan_stmt = select(func.count(func.distinct(InspectPlan.resource_id))).where(InspectPlan.enabled.is_(True))
-                if scope is not None:
-                    plan_stmt = plan_stmt.where(InspectPlan.resource_id.in_(scope))
-                with_plan = int(db.execute(plan_stmt).scalar() or 0)
-            except Exception:  # noqa: BLE001
-                with_plan = important
-        return {
-            "resource_total": total,
-            "important_total": important,
-            "inspect_cov": round(min(with_plan / important, 1.0), 4) if important else 0.0,
-        }
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("report resource stats failed: %s", exc)
-        return {"resource_total": 0, "important_total": 0, "inspect_cov": 0.0}
-
-
-def _stats_inspect(db: Session, scope_type: str, scope_id: int | None, start_utc: datetime, end_utc: datetime) -> dict[str, Any]:
-    if not has_table(db, "inspect_job"):
-        return {"check_total": 0, "check_success": 0, "check_success_rate": 0.0, "check_p95_ms": 0}
-    try:
-        from sqlalchemy import text
-
-        row = db.execute(
-            text(
-                "SELECT COUNT(*), SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) "
-                "FROM inspect_job WHERE due_at >= :s AND due_at < :e"
-            ),
-            {"s": start_utc, "e": end_utc},
-        ).first()
-        total = int(row[0] or 0) if row else 0
-        ok = int(row[1] or 0) if row else 0
-        p95 = 0
-        if has_table(db, "inspect_snapshot"):
-            try:
-                p95 = int(db.execute(text("SELECT MAX(duration_ms) FROM inspect_snapshot WHERE checked_at >= :s AND checked_at < :e"), {"s": start_utc, "e": end_utc}).scalar() or 0)
-            except Exception:  # noqa: BLE001
-                p95 = 0
-        return {"check_total": total, "check_success": ok, "check_success_rate": round(ok / total, 4) if total else 0.0, "check_p95_ms": p95}
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("report inspect stats failed: %s", exc)
-        return {"check_total": 0, "check_success": 0, "check_success_rate": 0.0, "check_p95_ms": 0}
-
-
-def _stats_alerts(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None, start_utc: datetime, end_utc: datetime) -> dict[str, Any]:
-    empty = {
-        "alert_new": 0,
-        "alert_by_category": [],
-        "alert_by_severity": [],
-        "alert_closed": 0,
-        "alert_close_rate": 0.0,
-        "mtta_minutes": None,
-        "mttr_minutes": None,
-        "top_resources": [],
-    }
-    if not has_table(db, "alert"):
-        return empty
-    try:
-        from app.modules.alert.models import Alert
-        from app.modules.dashboard.datasets import resource_scope_ids
-
-        scope = resource_scope_ids(db, user)
-        base = select(Alert).where(Alert.first_fired_at >= start_utc, Alert.first_fired_at < end_utc)
-        if scope is not None:
-            if not scope:
-                return empty
-            base = base.where(Alert.resource_id.in_(scope))
-        alerts = list(db.execute(base).scalars().all())
-        total = len(alerts)
-        by_cat: dict[str, int] = {}
-        by_sev: dict[str, int] = {}
-        by_res: dict[int, int] = {}
-        ack_deltas: list[float] = []
-        resolve_deltas: list[float] = []
-        closed = 0
-        for a in alerts:
-            by_cat[a.category or "UNKNOWN"] = by_cat.get(a.category or "UNKNOWN", 0) + 1
-            by_sev[a.severity or "-"] = by_sev.get(a.severity or "-", 0) + 1
-            by_res[a.resource_id] = by_res.get(a.resource_id, 0) + 1
-            if a.status in ("resolved", "closed") or a.resolved_at is not None:
-                closed += 1
-            if getattr(a, "acknowledged_at", None) and a.first_fired_at:
-                ack_deltas.append((a.acknowledged_at - a.first_fired_at).total_seconds() / 60)
-            if a.resolved_at and a.first_fired_at:
-                resolve_deltas.append((a.resolved_at - a.first_fired_at).total_seconds() / 60)
-        top = sorted(by_res.items(), key=lambda x: -x[1])[:10]
-        names = _resource_names(db, [r for r, _ in top])
-        return {
-            "alert_new": total,
-            "alert_by_category": [{"name": k, "value": v} for k, v in sorted(by_cat.items(), key=lambda x: -x[1])],
-            "alert_by_severity": [{"name": k, "value": v} for k, v in sorted(by_sev.items())],
-            "alert_closed": closed,
-            "alert_close_rate": round(closed / total, 4) if total else 0.0,
-            "mtta_minutes": round(sum(ack_deltas) / len(ack_deltas), 1) if ack_deltas else None,
-            "mttr_minutes": round(sum(resolve_deltas) / len(resolve_deltas), 1) if resolve_deltas else None,
-            "top_resources": [{"resource_id": rid, "name": names.get(rid) or f"资源{rid}", "count": cnt} for rid, cnt in top],
-        }
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("report alert stats failed: %s", exc)
-        return empty
-
-
-def _stats_tasks(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None, start_utc: datetime, end_utc: datetime) -> dict[str, Any]:
-    """任务统计（docs/18 §16.3 口径修正）。
-
-    **修正前**：只按 `created_at ∈ [start, end)` 过滤 → 上期创建、本期关闭的任务不计入本期完成数，
-    周报出现"本周完成 0 单"却实际干了 5 单。
-
-    **修正后**：覆盖「在该周期内有过工作发生的任务」，即三者并集：
-    1. 新建：`created_at ∈ [start, end)` —— 本期新增了多少问题；
-    2. 完成：`closed_at ∈ [start, end)` —— 本期关掉了多少单（**跨期任务也算**）；
-    3. 有处理动作：`id IN (SELECT task_id FROM task_progress WHERE created_at ∈ [start,end))`。
-
-    另增加「运维任务专项」口径（§16.4）：平均响应/处理时长、打回率、反馈来源分布。
+    口径：账号启用 + 有 `operator`/`leader` 内置角色（或持有任务类操作码）；
+    **排除纯管理员**（`is_admin` 且没有任务类操作码）；**不看本周有没有任务**
+    （有没有任务在生成时决定，见 `generate_one` 与 `empty_report` 开关）。
     """
-    empty = {
-        "task_created": 0,
-        "task_done": 0,
-        "task_open": 0,
-        "task_overdue": 0,
-        "task_by_status": [],
-        "by_category": [],
-        "contributors": [],
-        "task_list": [],
-        "ops_task": {},
-    }
-    if not has_table(db, "task"):
-        return empty
     try:
-        from app.modules.task.models import Task
-        from app.modules.task.service import task_in_period_clause, user_name_map
-
-        clause = _scope_clause_for_tasks(db, user, scope_type, scope_id)
-        # 三路并集（新建 ∪ 本期关闭 ∪ 本期有处理动作）抽到 task.service，与任务导图共用同一口径
-        # （docs/21 §5.3.2：不能在两处各写一份 OR 条件，否则汇报数字对不上）
-        stmt = select(Task).where(task_in_period_clause(db, start_utc, end_utc))
-        if clause is not None:
-            stmt = stmt.where(clause)
-        tasks = list(db.execute(stmt.order_by(Task.updated_at.desc())).scalars().all())
-
-        # 本期关闭的任务（跨期也算，供"完成"口径）
-        closed_ids = {int(t.id) for t in tasks if t.closed_at is not None and start_utc <= t.closed_at < end_utc}
-        created_ids = {int(t.id) for t in tasks if start_utc <= t.created_at < end_utc}
-
-        now = now_utc()
-        by_status: dict[str, int] = {}
-        contributors: dict[int, dict[str, int]] = {}
-        overdue = 0
-        done = 0
-        for t in tasks:
-            by_status[t.status] = by_status.get(t.status, 0) + 1
-            is_done = int(t.id) in closed_ids
-            if is_done:
-                done += 1
-            if t.due_at is not None and t.due_at < now and t.status not in ("resolved", "closed"):
-                overdue += 1
-            owner = getattr(t, "assignee_id", None) or t.owner_id
-            item = contributors.setdefault(int(owner), {"done": 0, "total": 0})
-            item["total"] += 1
-            if is_done:
-                item["done"] += 1
-        names = user_name_map(db, contributors.keys())
-        contrib_list = sorted(
-            [{"user_id": uid, "name": names.get(uid) or f"#{uid}", **v} for uid, v in contributors.items()],
-            key=lambda x: (-x["done"], -x["total"]),
-        )
-        task_list = [
-            {
-                "id": t.id,
-                "task_no": t.task_no,
-                "title": t.title,
-                "status": t.status,
-                "priority": t.priority,
-                "owner_id": t.owner_id,
-                "is_created": int(t.id) in created_ids,
-                "is_closed": int(t.id) in closed_ids,
-            }
-            for t in tasks[:50]
-        ]
-
-        return {
-            "task_created": len(created_ids),
-            "task_done": done,
-            "task_open": len(tasks) - done,
-            "task_overdue": overdue,
-            "task_total_involved": len(tasks),
-            "task_by_status": [{"name": STATUS_LABELS.get(k, k), "value": v} for k, v in by_status.items()],
-            # 按任务分类分布（docs/22 §4.5.2「三个落点」之二：报告中心）
-            "by_category": _stats_tasks_by_category(db, tasks, closed_ids),
-            "contributors": contrib_list[:10],
-            "task_list": task_list,
-            "ops_task": _stats_ops_tasks(db, tasks, created_ids, closed_ids),
-        }
+        from app.modules.user.models import SysRole, SysUser, SysUserRole
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        rows = db.execute(
+            select(SysUser.id, SysUser.is_admin).where(SysUser.status == 1)
+        ).all()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("report task stats failed: %s", exc)
-        return empty
-
-
-def _stats_tasks_by_category(db: Session, tasks: list[Any], closed_ids: set[int]) -> list[dict[str, Any]]:
-    """报告「按任务分类分布」章节（docs/22 §4.5.2）。
-
-    **口径与 §4.5.1 一致**，且必须建立在 `_stats_tasks()` 已经算好的「本期新建 ∪ 本期关闭 ∪
-    本期有处理动作」任务集合上（传入的 `tasks` 就是这个**去重后**的集合），
-    不能自己再按 `created_at` 查一遍——否则会退化成"只统计本期新建"，
-    跨期关闭的任务在分布里消失，与 `test_report_task_scope.py` 守的口径打架。
-
-    每行::
-
-        {category_path, category_name, task_type, total, active, closed, overdue, ratio, avg_hours}
-
-    | 字段 | 口径 |
-    |---|---|
-    | `total` | 该分类在集合里的任务数 |
-    | `active` | `status != 'closed'`（`resolved` 待确认也算未闭环，与列表 KPI 一致） |
-    | `closed` | `status == 'closed'` |
-    | `overdue` | `closed_at IS NULL AND due_at < now` |
-    | `ratio` | `total / 集合总任务数`，保留 3 位 |
-    | `avg_hours` | 已关闭任务的 `AVG(closed_at - created_at)`，保留 1 位；无已关闭任务时 null |
-
-    **分类信息一次批量查**（`_category_map`），不逐任务查库；分类被删/脏数据落到「未分类」桶。
-    """
-    if not tasks:
+        logger.warning("周报受众查询失败：%s", exc)
         return []
-    out: list[dict[str, Any]] = []
-    try:
-        from app.modules.task.service import _category_map
-
-        cat_map = _category_map(db, [getattr(t, "category_id", None) for t in tasks])
-        now = now_utc()
-        buckets: dict[Any, dict[str, Any]] = {}
-        for t in tasks:
-            cid = getattr(t, "category_id", None)
-            key = int(cid) if cid else None
-            info = cat_map.get(key) or {}
-            bucket = buckets.setdefault(
-                key,
-                {
-                    "category_path": info.get("category_path") or "未分类",
-                    "category_name": info.get("category_name") or "未分类",
-                    "task_type": info.get("category_type"),
-                    "total": 0,
-                    "active": 0,
-                    "closed": 0,
-                    "overdue": 0,
-                    "_hours": [],
-                },
-            )
-            bucket["total"] += 1
-            if t.status == "closed":
-                bucket["closed"] += 1
-                if getattr(t, "closed_at", None) and getattr(t, "created_at", None):
-                    bucket["_hours"].append((t.closed_at - t.created_at).total_seconds() / 3600.0)
-            else:
-                bucket["active"] += 1
-                if getattr(t, "closed_at", None) is None and getattr(t, "due_at", None) is not None and t.due_at < now:
-                    bucket["overdue"] += 1
-        total_all = len(tasks) or 1
-        for bucket in buckets.values():
-            hours = bucket.pop("_hours")
-            bucket["avg_hours"] = round(sum(hours) / len(hours), 1) if hours else None
-            bucket["ratio"] = round(bucket["total"] / total_all, 3)
-            out.append(bucket)
-        # 任务数多的在前；同数量按分类路径保证顺序稳定（报告每次生成结果可复现）
-        out.sort(key=lambda x: (-x["total"], x["category_path"]))
-    except Exception as exc:  # noqa: BLE001 - 分布算不出来不应让整份报告失败
-        logger.debug("report task by_category failed: %s", exc)
+    if not rows:
         return []
+
+    role_rows = db.execute(select(SysUserRole.user_id, SysRole.code).join(SysRole, SysRole.id == SysUserRole.role_id)).all()
+    roles_of: dict[int, set[str]] = {}
+    for uid, code in role_rows:
+        roles_of.setdefault(int(uid), set()).add(str(code or "").lower())
+
+    out: list[int] = []
+    for uid, is_admin in rows:
+        codes = roles_of.get(int(uid), set())
+        if codes & {"operator", "leader"}:
+            out.append(int(uid))
+            continue
+        if codes & {"admin"}:
+            # 内置 admin 角色 = 纯管理员，不产出个人周报
+            continue
+        if is_admin:
+            continue
+        # 自定义角色：持有任务类操作码的也算运维人员
+        if _has_task_codes(db, int(uid)):
+            out.append(int(uid))
     return out
 
 
-def _stats_ops_tasks(db: Session, tasks: list[Any], created_ids: set[int], closed_ids: set[int]) -> dict[str, Any]:
-    """运维任务专项章节（docs/18 §16.4）：平均响应/处理时长、打回率、反馈来源分布、超期未关闭。"""
-    out: dict[str, Any] = {
-        "reported": len(created_ids),
-        "closed": len(closed_ids),
-        "open": 0,
-        "avg_response_hours": None,
-        "avg_handle_hours": None,
-        "reject_rate": 0.0,
-        "rejected_total": 0,
-        "by_reporter_org": [],
-        "closed_list": [],
-        "overdue_list": [],
-    }
+_TASK_CODES = (
+    "task:receive",
+    "task:submit",
+    "task:progress",
+    "task:edit",
+    "task:create",
+    "report:view:team",
+    "report:edit",
+    "report:regenerate",
+)
+
+
+def _has_task_codes(db: Session, user_id: int) -> bool:
     try:
-        ops = [t for t in tasks if (getattr(t, "task_type", None) or "ops") == "ops"]
-        if not ops:
-            return out
-        now = now_utc()
-        resp: list[float] = []
-        handle: list[float] = []
-        rejected_total = 0
-        by_org: dict[str, int] = {}
-        overdue_list: list[dict[str, Any]] = []
-        closed_list: list[dict[str, Any]] = []
+        from app.modules.user.models import SysPermission, SysRolePermission, SysUserRole
+
+        stmt = (
+            select(func.count())
+            .select_from(SysUserRole)
+            .join(SysRolePermission, SysRolePermission.role_id == SysUserRole.role_id)
+            .join(SysPermission, SysPermission.id == SysRolePermission.permission_id)
+            .where(SysUserRole.user_id == user_id, SysPermission.code.in_(_TASK_CODES))
+        )
+        return int(db.execute(stmt).scalar() or 0) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ====================================================================== 周期
+def normalize_week(period_start: date | None = None, ref: date | None = None) -> date:
+    """把任意日期规整到所在周的周一（「本周」口径，§5.1.1 v1.4）。"""
+    ref = ref or today_local()
+    base = period_start or ref
+    if isinstance(base, datetime):
+        base = base.date()
+    return base - timedelta(days=base.weekday())
+
+
+def latest_week_monday(ref: date | None = None) -> date:
+    """最近一个可生成的周次（= 本周，v1.4 用户定案）。"""
+    return normalize_week(ref)
+
+
+def ensure_not_future(period_start: date, ref: date | None = None) -> None:
+    """未来周不允许生成（`FUTURE_WEEK`）。「本周」与过去 8 周一律允许。"""
+    this_monday = latest_week_monday(ref)
+    if period_start > this_monday:
+        raise validation_error(
+            "不能生成未来周的周报",
+            {"code": "FUTURE_WEEK", "latest_week": this_monday.isoformat()},
+        )
+
+
+def default_period(ref: date | None = None) -> tuple[date, date]:
+    """默认周期：**本周**（周一 ~ 周日）。"""
+    return week_bounds(latest_week_monday(ref))
+
+
+def resolve_period(period_start: date | None, period_end: date | None = None, ref: date | None = None) -> tuple[date, date]:
+    start = normalize_week(period_start, ref)
+    end = start + timedelta(days=6)
+    if period_end and period_end != end:
+        # 只接受"同属一周"的 end（避免生成半周/半月）
+        if normalize_week(period_end, ref) != start:
+            raise validation_error("统计周期必须是一整周（周一 ~ 周日）", {"code": "INVALID_WEEK"})
+    return start, end
+
+
+# ====================================================================== 生成（worker 调用）
+async def generate_one(db: Session, report: Report, *, schedule: Any | None = None) -> Report:
+    """生成一份周报（§5.3）。**同步、可被测试直接调用**；异常统一转 `mark_failed`。"""
+    from app.modules.report import queue_service
+    from app.modules.report.ai_summary import write_summary
+
+    row = report
+    started = now_utc()
+    # **从库里重新取一次当前行**：`report` 可能来自 `claim_one()` 的另一个事务/另一个会话，
+    # 其属性快照与库不一致；后续多次 `commit()` 时 ORM 会把这份旧快照刷回库，
+    # 覆盖掉本函数刚算好的 `period_label / title / done_count`（真实踩到）。
+    try:
+        fresh_row = db.get(Report, int(report.id))
+        if fresh_row is not None:
+            db.refresh(fresh_row)
+            row = fresh_row
+    except Exception:  # noqa: BLE001 - 取不到就沿用传入对象
+        row = report
+    try:
+        tpl = template_service.ensure_template(db)
+        row.template_id = tpl.id
+        row.template_version = tpl.version
+        row.stage = "collecting"
+        db.commit()
+
+        uid = int(row.user_id or row.scope_id or 0)
+        period_start, period_end = row.period_start, row.period_end
+        if not uid:
+            raise validation_error("周报没有归属人", {"code": "NO_OWNER"})
+
+        # 1) 任务明细（先删后插，同事务：重生成要反映最新数据）
+        #
+        # ⚠️ **必须用 savepoint 包住"删+插"**：这段之后还有 AI 调用、模板渲染等一堆可能失败的步骤，
+        # 而 SQLAlchemy 的 `Session` 一旦进入"flush 失败待回滚"状态，后续任何 commit 都会把
+        # **已经执行过的 DML 一起丢掉**（表现为"周报生成成功但明细表空"，真实踩到）。
+        # 用 `begin_nested()` 把明细写入隔离成一个 savepoint，失败只丢这一段。
+        items = collect_my_week_tasks(db, uid, period_start, period_end)
+        try:
+            with db.begin_nested():
+                db.execute(ReportItem.__table__.delete().where(ReportItem.report_id == int(row.id)))
+                for item in items:
+                    db.add(to_report_item(int(row.id), item))
+                db.flush()
+        except Exception as exc:  # noqa: BLE001 - 明细写失败不能让整份周报失败（正文仍可生成）
+            logger.warning("周报明细写入失败（已跳过，report=%s）：%s", row.id, exc)
+
+        # 2) 周期标签 + 三段叙述（docs/25 §4.5：规则生成，"讲人话"，不出明细表格）
+        label = _period_label(period_start, period_end)
+        rng = _period_range(period_start, period_end)
+        counts = counts_of(items)
+        category_md = render_category_table(items)
+        # 规则生成的三段：完成工作 / 下周计划 / 工作总结
+        sections = build_sections(items)
+        done_summary = sections["done_summary"]
+        next_plan = sections["next_plan"]
+        weekly_summary = sections["weekly_summary"]
+        row.period_label = label.split("（")[0] if label else None
+        row.done_count = len([i for i in items if i.get("outcome")])
+
         from app.modules.task.service import user_name_map
 
-        names = user_name_map(db, {getattr(t, "received_by", None) for t in ops} | {getattr(t, "assignee_id", None) for t in ops})
-        for t in ops:
-            org = (getattr(t, "reporter_org", None) or "未填").strip() or "未填"
-            by_org[org] = by_org.get(org, 0) + 1
-            rejected_total += int(getattr(t, "rejected_count", 0) or 0)
-            received_at = getattr(t, "received_at", None)
-            submitted_at = getattr(t, "submitted_at", None)
-            closed_at = getattr(t, "closed_at", None)
-            if received_at is not None and t.created_at is not None:
-                resp.append(max((received_at - t.created_at).total_seconds(), 0) / 3600.0)
-            if submitted_at is not None and received_at is not None:
-                handle.append(max((submitted_at - received_at).total_seconds(), 0) / 3600.0)
-            if int(t.id) in closed_ids:
-                closed_list.append(
-                    {
-                        "task_no": t.task_no,
-                        "title": t.title,
-                        "reporter": getattr(t, "reporter_name", "") or "-",
-                        "assignee": names.get(getattr(t, "assignee_id", None)) or "-",
-                        "hours": round((closed_at - t.created_at).total_seconds() / 3600.0, 1) if closed_at and t.created_at else None,
-                    }
-                )
-            if t.status not in ("resolved", "closed"):
-                if t.due_at is not None and t.due_at < now:
-                    overdue_list.append(
-                        {
-                            "task_no": t.task_no,
-                            "title": t.title,
-                            "status": STATUS_LABELS.get(t.status, t.status),
-                            "hours": round((now - t.due_at).total_seconds() / 3600.0, 1),
-                        }
-                    )
-        out["open"] = len([t for t in ops if t.status not in ("resolved", "closed")])
-        out["avg_response_hours"] = round(sum(resp) / len(resp), 2) if resp else None
-        out["avg_handle_hours"] = round(sum(handle) / len(handle), 2) if handle else None
-        out["rejected_total"] = rejected_total
-        out["reject_rate"] = round(rejected_total / len(ops), 3) if ops else 0.0
-        total_org = sum(by_org.values()) or 1
-        out["by_reporter_org"] = sorted(
-            [{"org": k, "count": v, "ratio": round(v / total_org, 3)} for k, v in by_org.items()],
-            key=lambda x: -x["count"],
-        )[:10]
-        out["closed_list"] = closed_list[:20]
-        out["overdue_list"] = sorted(overdue_list, key=lambda x: -x["hours"])[:10]
-        return out
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("ops task stats failed: %s", exc)
-        return out
+        names = user_name_map(db, [uid])
+        user_name = names.get(uid) or f"用户{uid}"
+        row.title = f"{user_name}的周报 · {label}"
 
+        alerts: dict[str, Any] = {}
+        try:
+            alerts = _alerts_brief(db, uid, period_start, period_end)
+        except Exception as exc:  # noqa: BLE001 - 预警摘要缺失不影响生成
+            logger.debug("周报预警摘要失败：%s", exc)
 
-def _stats_metrics(db: Session, user: CurrentUser, scope_type: str, scope_id: int | None, start: date, end: date) -> dict[str, Any]:
-    if not has_table(db, "resource_daily_metric"):
-        return {"daily_total": [], "metric_days": 0}
-    try:
-        from app.modules.dashboard.datasets import resource_scope_ids
-        from app.modules.inspect.models import ResourceDailyMetric as Metric
+        # 3) 默认值（用户在正文里可直接改）
+        template_row = tpl
+        require_star = bool(getattr(schedule, "require_star_sections", False))
+        # 本人已人工编辑过（且保存了计划/痛点）时，重生成**保留人工内容**
+        if row.content_edited_md and (row.next_plan or "").strip() and row.next_plan != placeholders.NEXT_PLAN:
+            next_plan = row.next_plan or next_plan
+        pain_points = row.pain_points if (row.content_edited_md and row.pain_points) else placeholders.PAIN_POINTS_DEFAULT
 
-        scope = resource_scope_ids(db, user)
-        stmt = select(Metric.stat_date, func.sum(Metric.delta_rows)).where(Metric.stat_date >= start, Metric.stat_date <= end).group_by(Metric.stat_date).order_by(Metric.stat_date)
-        if scope is not None:
-            if not scope:
-                return {"daily_total": [], "metric_days": 0}
-            stmt = stmt.where(Metric.resource_id.in_(scope))
-        rows = db.execute(stmt).all()
-        return {
-            "daily_total": [{"date": str(r[0])[:10], "value": int(r[1] or 0)} for r in rows],
-            "metric_days": len(rows),
-        }
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("report metric stats failed: %s", exc)
-        return {"daily_total": [], "metric_days": 0}
-
-
-def _resource_names(db: Session, ids: list[int]) -> dict[int, str]:
-    if not ids or not has_table(db, "resource"):
-        return {}
-    try:
-        from app.modules.resource.models import Resource
-
-        rows = db.execute(select(Resource.id, Resource.schema_name, Resource.object_name, Resource.display_name).where(Resource.id.in_(ids))).all()
-        return {r[0]: (r[3] or f"{r[1] + '.' if r[1] else ''}{r[2]}") for r in rows}
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-# ====================================================================== 渲染
-def render_stats_md(stats: dict[str, Any], title: str) -> str:
-    lines = [f"# {title}", "", f"> 统计周期：{stats['period']['from']} ~ {stats['period']['to']}（{stats['period']['days']} 天）"]
-
-    def pct(v: Any) -> str:
-        return f"{v * 100:.1f}%" if isinstance(v, (int, float)) else "-"
-
-    lines += ["", "## 一、总体概览", "", "| 指标 | 数值 |", "|------|------|"]
-    lines += [
-        f"| 资源总数 | {stats.get('resource_total', 0)} |",
-        f"| 重点资源 | {stats.get('important_total', 0)} |",
-        f"| 巡检覆盖率 | {pct(stats.get('inspect_cov'))} |",
-        f"| 采集成功次数 / 总次数 | {stats.get('check_success', 0)} / {stats.get('check_total', 0)} |",
-        f"| 采集成功率 | {pct(stats.get('check_success_rate'))} |",
-        f"| 新增预警 | {stats.get('alert_new', 0)} |",
-        f"| 已闭环预警 | {stats.get('alert_closed', 0)}（闭环率 {pct(stats.get('alert_close_rate'))}） |",
-        f"| MTTA / MTTR | {_fmt_min(stats.get('mtta_minutes'))} / {_fmt_min(stats.get('mttr_minutes'))} |",
-        f"| 新建任务 / 完成 / 未完成 / 超期 | {stats.get('task_created', 0)} / {stats.get('task_done', 0)} / {stats.get('task_open', 0)} / {stats.get('task_overdue', 0)} |",
-    ]
-
-    lines += ["", "## 二、预警分析", ""]
-    if stats.get("alert_by_category"):
-        lines += ["| 类型 | 数量 |", "|------|------|"]
-        lines += [f"| {i['name']} | {i['value']} |" for i in stats["alert_by_category"]]
-    else:
-        lines.append("- 本期无新增预警")
-    if stats.get("top_resources"):
-        lines += ["", "### 预警最多资源 Top", "", "| 资源 | 预警数 |", "|------|--------|"]
-        lines += [f"| {i['name']} | {i['count']} |" for i in stats["top_resources"]]
-
-    lines += ["", "## 三、任务进展", ""]
-    if stats.get("task_by_status"):
-        lines += ["| 状态 | 数量 |", "|------|------|"]
-        lines += [f"| {i['name']} | {i['value']} |" for i in stats["task_by_status"]]
-    else:
-        lines.append("- 本期无新建任务")
-    # 按任务分类分布（docs/22 §4.5.2）：口径同 §4.5.1，任务集合 = 本期新建 ∪ 本期关闭 ∪ 有处理动作
-    by_category = stats.get("by_category") or []
-    if by_category:
-        lines += [
-            "",
-            "### 按任务分类分布",
-            "",
-            "| 任务分类 | 任务数 | 占比 | 未闭环 | 已关闭 | 超期 | 平均处理时长(h) |",
-            "|----------|-------:|-----:|-------:|-------:|-----:|----------------:|",
-        ]
-        for item in by_category:
-            lines.append(
-                f"| {item.get('category_path') or '-'} | {item.get('total', 0)} | {pct(item.get('ratio'))} | "
-                f"{item.get('active', 0)} | {item.get('closed', 0)} | {item.get('overdue', 0)} | "
-                f"{_fmt_hours(item.get('avg_hours'))} |"
+        # 4) AI 只做**润色**（三段已由规则生成，AI 不负责产出事实）
+        ai_status = "skipped"
+        ai_model = None
+        ai_degraded = True
+        prompt_snapshot = None
+        if bool(template_row.ai_enabled):
+            row.stage = "ai_generating"
+            db.commit()
+            ctx_for_ai = {
+                "user_name": user_name,
+                "period_label": label,
+                "period_range": rng,
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
+                "report_id": row.id,
+                "generated_at": as_iso(now_utc()) or "",
+                # 三段草稿：AI 只润色，不产出事实（见 prompt_system）
+                "done_summary": done_summary,
+                "next_plan": next_plan,
+                "weekly_summary": weekly_summary,
+            }
+            ai = await write_summary(
+                db,
+                report_id=int(row.id),
+                user_id=uid,
+                prompt_system=template_row.prompt_system or "",
+                prompt_user=template_row.prompt_user or "",
+                ctx=ctx_for_ai,
+                items=items,
+                counts=counts,
+                alerts=alerts,
+                temperature=float(template_row.ai_temperature) if template_row.ai_temperature is not None else None,
+                max_tokens=template_row.ai_max_tokens,
             )
-    if stats.get("contributors"):
-        lines += ["", "### 协作者贡献", "", "| 成员 | 完成 | 总计 |", "|------|------|------|"]
-        lines += [f"| {c['name']} | {c['done']} | {c['total']} |" for c in stats["contributors"]]
+            ai_status = ai["status"]
+            ai_model = ai.get("model")
+            ai_degraded = bool(ai.get("degraded"))
+            prompt_snapshot = {
+                "system": template_row.prompt_system,
+                "user": template_row.prompt_user,
+                "template_version": template_row.version,
+            }
+            # 润色结果按段回填（AI 返回三段时用 AI 的，否则保留规则文本）
+            polished = _split_polished(ai.get("content") or "")
+            if polished.get("done_summary"):
+                done_summary = polished["done_summary"]
+            if polished.get("next_plan"):
+                next_plan = polished["next_plan"]
+            if polished.get("weekly_summary"):
+                weekly_summary = polished["weekly_summary"]
 
-    # ---- 运维任务专项（docs/18 §16.4）
-    ops = stats.get("ops_task") or {}
-    if ops.get("reported") or ops.get("closed") or ops.get("open"):
-        lines += ["", "### 运维任务专项", ""]
-        lines += [
-            "| 指标 | 数值 |",
-            "|------|------|",
-            f"| 本期新提出 | {ops.get('reported', 0)} |",
-            f"| 本期已关闭 | {ops.get('closed', 0)} |",
-            f"| 期末未关闭 | {ops.get('open', 0)} |",
-            f"| 平均响应时长 | {_fmt_hours(ops.get('avg_response_hours'))} |",
-            f"| 平均处理时长 | {_fmt_hours(ops.get('avg_handle_hours'))} |",
-            f"| 打回率 | {ops.get('reject_rate', 0) * 100:.1f}%（打回 {ops.get('rejected_total', 0)} 次） |",
-        ]
-        if ops.get("by_reporter_org"):
-            lines += ["", "#### 按反馈来源", "", "| 反馈人所属 | 数量 | 占比 |", "|-----------|------|------|"]
-            lines += [f"| {i['org']} | {i['count']} | {i['ratio'] * 100:.0f}% |" for i in ops["by_reporter_org"]]
-        if ops.get("closed_list"):
-            lines += ["", "#### 本期关闭清单", "", "| 单号 | 标题 | 提出人 | 处理人 | 用时(h) |", "|------|------|--------|--------|---------|"]
-            lines += [
-                f"| {i['task_no']} | {i['title']} | {i['reporter']} | {i['assignee']} | {i['hours'] if i['hours'] is not None else '-'} |"
-                for i in ops["closed_list"]
-            ]
-        if ops.get("overdue_list"):
-            lines += ["", "#### 超期未关闭（需关注）", "", "| 单号 | 标题 | 状态 | 已超期(h) |", "|------|------|------|-----------|"]
-            lines += [f"| {i['task_no']} | {i['title']} | {i['status']} | {i['hours']} |" for i in ops["overdue_list"]]
+        # 5) 套模板
+        row.stage = "rendering"
+        db.commit()
+        ctx = {
+            "user_name": user_name,
+            "period_label": label,
+            "period_range": rng,
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "report_id": row.id,
+            "generated_at": as_iso(now_utc()) or "",
+            # 三段规则叙述（v1.6 主口径）
+            "done_summary": done_summary,
+            "next_plan": next_plan,
+            "weekly_summary": weekly_summary,
+            # 旧变量（自定义模板兼容）
+            "done_tasks": done_summary,
+            "ai_summary": weekly_summary,
+            "pain_points": pain_points,
+            "task_total": counts["task_total"],
+            "task_done": counts["task_done"],
+            "task_carry": counts["task_carry"],
+            "category_table": category_md,
+            "alert_summary": alerts.get("summary") or "本周无新增预警",
+            "facts_json": json.dumps(
+                {
+                    "user_name": user_name,
+                    "period": {"label": label, "range": rng},
+                    "counts": counts,
+                    "tasks": items,
+                },
+                ensure_ascii=False,
+                default=str,
+            )[:12000],
+        }
+        content_md = template_service.render_body(template_row.body_md or "", ctx)
+        missing = template_service.find_missing_sections(template_row.body_md or "", content_md)
 
-    lines += ["", "## 四、数据健康", ""]
-    if stats.get("daily_total"):
-        lines += ["| 日期 | 日增量合计 |", "|------|-----------|"]
-        lines += [f"| {i['date']} | {i['value']:,} |" for i in stats["daily_total"]]
-    else:
-        lines.append("- 本期无日增量数据")
-    return "\n".join(lines) + "\n"
+        # 6) 必填硬校验（默认关闭；用户 Q6c 定案"难题与痛点不改"，此开关留给需要强制的团队）
+        if require_star and missing:
+            raise validation_error(
+                "必填章节未填写：" + "、".join(missing),
+                {"code": "REQUIRED_SECTION_EMPTY", "missing": missing},
+            )
 
-
-def _fmt_hours(v: Any) -> str:
-    if v is None:
-        return "-"
-    return f"{float(v):.1f} 小时"
-
-
-def _fmt_min(v: Any) -> str:
-    if v is None:
-        return "-"
-    return f"{v} 分钟"
-
-
-def render_report_md(stats: dict[str, Any], title: str, narrative: str | None) -> str:
-    base = render_stats_md(stats, title)
-    if narrative and narrative.strip():
-        return base + "\n## 五、结论与建议\n\n" + narrative.strip() + "\n"
-    return base + "\n> 本期未生成 AI 叙述（AI 不可用时仅输出统计部分）。\n"
-
-
-# ====================================================================== 生成
-async def create_report(
-    db: Session,
-    user: CurrentUser,
-    *,
-    report_type: str,
-    scope_type: str = SCOPE_USER,
-    scope_id: int | None = None,
-    period_start: date | None = None,
-    period_end: date | None = None,
-    title: str | None = None,
-) -> Report:
-    if report_type not in REPORT_TYPES:
-        raise validation_error("报告类型只能是 weekly / monthly")
-    check_scope_permission(user, scope_type, scope_id)
-    start, end = resolve_period(report_type, period_start, period_end)
-    if scope_type == SCOPE_USER and not scope_id:
-        scope_id = user.id
-    effective_id = scope_id if scope_id is not None else 0
-
-    stats = collect_stats(db, user, scope_type=scope_type, scope_id=scope_id, start=start, end=end)
-    scope_label = SCOPE_LABELS.get(scope_type, scope_type)
-    label = "周报" if report_type == REPORT_WEEKLY else "月报"
-    title = title or f"{start.isoformat()} ~ {end.isoformat()} {scope_label}{label}"
-
-    narrative = ""
-    ai_generated = False
-    try:
-        from app.modules.ai import service as ai_service
-
-        result = await ai_service.write_report_narrative(
-            db, report_id=None, stats=stats, task_list=stats.get("task_list") or [], title=title, user_id=user.id
-        )
-        narrative = result.get("narrative") or ""
-        ai_generated = bool(narrative) and not result.get("degraded")
-    except Exception as exc:  # noqa: BLE001 - AI 失败只影响叙述段
-        logger.warning("report narrative failed: %s", exc)
-
-    content_md = render_report_md(stats, title, narrative)
-
-    existing = db.execute(
-        select(Report).where(
-            Report.report_type == report_type,
-            Report.period_start == start,
-            Report.scope_type == scope_type,
-            Report.scope_id == effective_id,
-        )
-    ).scalars().first()
-    if existing is not None:
-        existing.period_end = end
-        existing.title = title
-        existing.content_md = content_md
-        existing.stats_json = stats
-        existing.status = STATUS_SUCCESS
-        existing.ai_generated = ai_generated
-        existing.created_by = user.id
-        existing.created_at = now_utc()
-        row = existing
-    else:
-        row = Report(
-            report_type=report_type,
-            period_start=start,
-            period_end=end,
-            scope_type=scope_type,
-            scope_id=effective_id,
-            title=title,
+        row.next_plan = next_plan
+        row.pain_points = pain_points
+        # `period_label / done_count / title` 与正文**在同一个事务里**落库（见 `mark_success` 参数说明）：
+        # 分两次 commit 时，后一次可能把旧快照刷回去，表现为"正文齐全但 done_count=0 / period_label 为空"。
+        queue_service.mark_success(
+            db,
+            row,
             content_md=content_md,
-            stats_json=stats,
-            status=STATUS_SUCCESS,
-            ai_generated=ai_generated,
-            created_by=user.id,
-            created_at=now_utc(),
+            missing_sections=missing,
+            ai_status=ai_status,
+            ai_model=ai_model,
+            ai_degraded=ai_degraded,
+            template_id=template_row.id,
+            template_version=template_row.version,
+            prompt_snapshot=prompt_snapshot,
+            period_label=(label.split("（")[0] if label else None),
+            done_count=len([i for i in items if i.get("outcome")]),
+            title=row.title,
         )
-        db.add(row)
-    db.flush()
+        # 生成中又被点了「重新生成」→ 立刻再排一次
+        if queue_service.maybe_rerun(db, row):
+            db.commit()
+        # ⚠️ **用一条显式 UPDATE 保底写回这三个字段**：
+        # 本函数内部有多次 `db.commit()`（stage 推进 / mark_success / notify），
+        # 一旦 ORM 的脏检查在某次 flush 里用了旧快照，`period_label / title / done_count`
+        # 会被刷回 NULL/0（已在真实运行中复现）。ORM 层面无法 100% 保证顺序，
+        # 这里用 `update()` 直接落库，**与内容同一次也保证最终值正确**。
+        try:
+            db.execute(
+                update(Report)
+                .where(Report.id == int(row.id))
+                .values(
+                    period_label=(label.split("（")[0] if label else None),
+                    done_count=len([i for i in items if i.get("outcome")]),
+                    title=row.title,
+                )
+            )
+            db.commit()
+        except Exception as exc:  # noqa: BLE001 - 保底写失败不应让整份周报失败
+            logger.warning("周报摘要字段回写失败（report=%s）：%s", row.id, exc)
+        _notify_owner(db, row, uid, schedule=schedule)
+        logger.info("周报生成完成 report=%s user=%s week=%s done=%s ai=%s", row.id, uid, period_start, row.done_count, ai_status)
+        return row
+    except Exception as exc:  # noqa: BLE001 - 任何异常都落 failed，不能让 worker 循环挂掉
+        db.rollback()
+        code = getattr(exc, "code", None) or "UNKNOWN"
+        msg = getattr(exc, "message", None) or str(exc)
+        logger.warning("周报生成失败 report=%s：%s", getattr(report, "id", "?"), msg)
+        try:
+            fresh = db.get(Report, report.id)
+            if fresh is not None:
+                queue_service.mark_failed(db, fresh, error_code=str(code), error_msg=str(msg))
+                return fresh
+        except Exception:  # noqa: BLE001
+            db.rollback()
+        raise
+    finally:
+        try:
+            if report.started_at is None:
+                report.started_at = started
+        except Exception:  # noqa: BLE001
+            pass
 
+
+def _split_polished(text: str) -> dict[str, str]:
+    """拆 AI 润色结果的三段。
+
+    期望 AI 原样返回带 `【本周完成工作】/【下周工作计划】/【本周工作总结】` 标记的文本；
+    找不到标记时**不采用**（返回空 dict）——宁可保留规则生成的准确文本，也不要被 AI 改乱。
+    """
+    import re
+
+    out: dict[str, str] = {}
+    markers = {
+        "done_summary": "【本周完成工作】",
+        "next_plan": "【下周工作计划】",
+        "weekly_summary": "【本周工作总结】",
+    }
+    positions = []
+    for key, marker in markers.items():
+        idx = text.find(marker)
+        if idx >= 0:
+            positions.append((idx, key, marker))
+    if len(positions) < 2:
+        return {}
+    positions.sort()
+    for i, (idx, key, marker) in enumerate(positions):
+        start = idx + len(marker)
+        end = positions[i + 1][0] if i + 1 < len(positions) else len(text)
+        chunk = text[start:end].strip()
+        chunk = re.sub(r"^[：:\s]+", "", chunk)
+        if chunk:
+            out[key] = chunk
+    return out
+
+
+def _alerts_brief(db: Session, user_id: int, period_start: date, period_end: date) -> dict[str, Any]:
+    """本周预警摘要（`{{alert_summary}}`）：本人负责资源的预警数与闭环数。
+
+    ⚠️ **必须用 savepoint**：本函数在写入 `report_item` 之后调用，任何一步失败
+    （缺表 / 缺列 / 缺模型）如果直接 `db.rollback()`，会把**已经 flush 的明细一起回滚**，
+    表现为「周报生成了但明细表空」（真实踩到）。用 `db.begin_nested()` 隔离。
+    """
+    try:
+        with db.begin_nested():
+            return _alerts_brief_inner(db, user_id, period_start, period_end)
+    except Exception as exc:  # noqa: BLE001 - 预警摘要失败不影响生成
+        logger.debug("周报预警摘要失败（已忽略）：%s", exc)
+        return {}
+
+
+def _alerts_brief_inner(db: Session, user_id: int, period_start: date, period_end: date) -> dict[str, Any]:
+    from app.modules.alert.models import Alert
+    from app.modules.dashboard.datasets import has_table
+    from app.modules.resource.models import ResourceOwner
+
+    if not has_table(db, "alert") or not has_table(db, "resource_owner"):
+        return {}
+    start_utc, end_utc = period_bounds_utc(period_start, period_end)
+    owned = set(db.execute(select(ResourceOwner.resource_id).where(ResourceOwner.user_id == user_id)).scalars().all())
+    if not owned:
+        return {"new": 0, "closed": 0, "summary": "本周无新增预警"}
+    rows = list(
+        db.execute(
+            select(Alert.status).where(
+                Alert.resource_id.in_(list(owned)),
+                Alert.first_fired_at >= start_utc,
+                Alert.first_fired_at < end_utc,
+            )
+        ).scalars().all()
+    )
+    total = len(rows)
+    closed = len([s for s in rows if s in ("resolved", "closed")])
+    summary = f"本周新增预警 {total} 条，已闭环 {closed} 条" if total else "本周无新增预警"
+    return {"new": total, "closed": closed, "summary": summary}
+
+
+def _notify_owner(db: Session, row: Report, user_id: int, *, schedule: Any | None = None) -> None:
+    """`notify_self` 打开时给本人发站内信（默认关闭，40 人周日同时发会很吵）。"""
+    if not getattr(schedule, "notify_self", False):
+        return
+    try:
+        from app.modules.notify.service import BIZ_REPORT, send_inapp
+
+        send_inapp(
+            db,
+            [user_id],
+            title=f"周报已生成：{row.period_label or row.period_start}",
+            content="本周周报已自动生成，可查看、补充「下周工作计划」或直接复制全文。",
+            link=f"/report?report={row.id}",
+            biz_type=BIZ_REPORT,
+            biz_id=int(row.id or 0),
+        )
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("周报生成通知失败：%s", exc)
+
+
+# ====================================================================== 入队（API 调用）
+def create_my_report(
+    db: Session,
+    user: Any,
+    *,
+    period_start: date | None = None,
+) -> tuple[Report, ReportJob]:
+    """「生成我的周报」：入队并返回 `(报告, 批次)`。"""
+    ensure_not_future(normalize_week(period_start), None)
+    start, end = resolve_period(period_start)
+    job = ReportJob(
+        job_type=JOB_TYPE_SINGLE,
+        period_start=start,
+        period_end=end,
+        trigger=TRIGGER_MANUAL,
+        total=1,
+        status="queued",
+        created_by=getattr(user, "id", None),
+    )
+    db.add(job)
+    db.flush()
+    row, _created = enqueue_report(
+        db,
+        user_id=int(user.id),
+        period_start=start,
+        period_end=end,
+        job_id=job.id,
+        created_by=getattr(user, "id", None),
+    )
+    refresh_job_progress(db, job.id)
     try:
         from app.modules.audit.service import record as audit_record
 
-        audit_record(db, user=user, action="report.generate", target_type="report", target_id=row.id, after={"type": report_type, "scope": scope_type, "title": title})
+        audit_record(db, user=user, action="report.enqueue", target_type="report", target_id=row.id,
+                     after={"week": start.isoformat(), "job_id": job.id})
+    except Exception:  # noqa: BLE001
+        pass
+    return row, job
+
+
+def regenerate(db: Session, user: Any, report_id: int) -> tuple[Report, ReportJob]:
+    row = db.get(Report, report_id)
+    if row is None or row.status == STATUS_ARCHIVED:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    if not can_regenerate(db, user, row):
+        raise forbidden("只能重新生成自己的周报")
+    if row.queue_status == "running":
+        row.rerun_requested = True
+        db.flush()
+        row.regen_count = int(row.regen_count or 0) + 1
+        job = db.get(ReportJob, row.job_id) if row.job_id else None
+        if job is None:
+            job = ReportJob(
+                job_type=JOB_TYPE_SINGLE, period_start=row.period_start, period_end=row.period_end,
+                trigger=TRIGGER_MANUAL, total=1, status="running", created_by=getattr(user, "id", None),
+            )
+            db.add(job)
+            db.flush()
+            row.job_id = job.id
+        db.commit()
+        return row, job
+
+    job = ReportJob(
+        job_type=JOB_TYPE_SINGLE,
+        period_start=row.period_start,
+        period_end=row.period_end,
+        trigger=TRIGGER_MANUAL,
+        total=1,
+        status="queued",
+        created_by=getattr(user, "id", None),
+    )
+    db.add(job)
+    db.flush()
+    row, _ = enqueue_report(
+        db,
+        user_id=int(row.user_id or user.id),
+        period_start=row.period_start,
+        period_end=row.period_end,
+        job_id=job.id,
+        created_by=getattr(user, "id", None),
+        force_requeue=True,
+    )
+    row.regen_count = int(row.regen_count or 0) + 1
+    refresh_job_progress(db, job.id)
+    try:
+        from app.modules.audit.service import record as audit_record
+
+        audit_record(db, user=user, action="report.regenerate", target_type="report", target_id=row.id,
+                     after={"job_id": job.id, "attempt": row.attempt})
+    except Exception:  # noqa: BLE001
+        pass
+    return row, job
+
+
+# ====================================================================== 编辑
+def get_content(row: Report) -> tuple[str, str]:
+    """`(展示用正文, 来源)`；来源 ∈ `edited / system`。"""
+    if row.content_edited_md and row.content_edited_md.strip():
+        return row.content_edited_md, "edited"
+    return row.content_md or "", "system"
+
+
+def update_content(
+    db: Session,
+    user: Any,
+    report_id: int,
+    content_md: str,
+    *,
+    base_edited_at: str | None = None,
+    next_plan: str | None = None,
+    pain_points: str | None = None,
+    summary: str | None = None,
+) -> Report:
+    row = db.get(Report, report_id)
+    if row is None or row.status == STATUS_ARCHIVED:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    if not can_edit(db, user, row):
+        raise forbidden("只能编辑自己的周报")
+    if row.queue_status in ("queued", "running"):
+        raise conflict("REPORT_NOT_READY", "周报正在生成中，请生成完成后再编辑")
+    if not (content_md or "").strip():
+        raise validation_error("正文不能为空")
+    # 乐观锁
+    if base_edited_at and row.edited_at is not None:
+        current = as_iso(row.edited_at)
+        if current and current != base_edited_at:
+            raise conflict("EDIT_CONFLICT", "周报已在别处修改，请刷新后再改")
+    row.content_edited_md = content_md
+    row.edited_by = getattr(user, "id", None)
+    row.edited_at = now_utc()
+    row.edit_count = int(row.edit_count or 0) + 1
+    if next_plan is not None:
+        row.next_plan = next_plan
+    if pain_points is not None:
+        row.pain_points = pain_points
+    # 必填章节重算（编辑后可能补齐了）
+    try:
+        tpl = template_service.ensure_template(db)
+        row.missing_sections = template_service.find_missing_sections(tpl.body_md or "", content_md)
+        if row.queue_status == QUEUE_SUCCESS:
+            row.status = STATUS_INCOMPLETE if row.missing_sections else STATUS_SUCCESS
+    except Exception:  # noqa: BLE001
+        pass
+    _save_version(db, row, content_md, save_type="manual", summary=summary, user_id=getattr(user, "id", None))
+    db.flush()
+    try:
+        from app.modules.audit.service import record as audit_record
+
+        audit_record(db, user=user, action="report.edit", target_type="report", target_id=row.id,
+                     after={"edit_count": row.edit_count, "missing": row.missing_sections})
     except Exception:  # noqa: BLE001
         pass
     return row
 
 
-# ====================================================================== 查询
-def serialize(row: Report, *, with_content: bool = True) -> dict[str, Any]:
-    out = {
+def reset_content(db: Session, user: Any, report_id: int) -> Report:
+    row = db.get(Report, report_id)
+    if row is None:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    if not can_edit(db, user, row):
+        raise forbidden("只能编辑自己的周报")
+    row.content_edited_md = None
+    row.edited_at = now_utc()
+    _save_version(db, row, row.content_md or "", save_type="manual", summary="恢复系统版本", user_id=getattr(user, "id", None))
+    db.flush()
+    return row
+
+
+def _save_version(db: Session, row: Report, content_md: str, *, save_type: str, summary: str | None, user_id: int | None) -> ReportVersion:
+    no = int(
+        db.execute(select(func.max(ReportVersion.version_no)).where(ReportVersion.report_id == row.id)).scalar() or 0
+    ) + 1
+    ver = ReportVersion(
+        report_id=int(row.id),
+        version_no=no,
+        content_md=content_md,
+        save_type=save_type,
+        summary=(summary or "")[:255] or None,
+        created_by=user_id,
+    )
+    db.add(ver)
+    db.flush()
+    return ver
+
+
+def list_versions(db: Session, user: Any, report_id: int) -> list[dict[str, Any]]:
+    row = db.get(Report, report_id)
+    if row is None:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    rows = (
+        db.execute(select(ReportVersion).where(ReportVersion.report_id == row.id).order_by(ReportVersion.version_no.desc()))
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "version_no": r.version_no,
+            "save_type": r.save_type,
+            "summary": r.summary,
+            "created_by": r.created_by,
+            "created_at": as_iso(r.created_at),
+            "length": len(r.content_md or ""),
+        }
+        for r in rows
+    ]
+
+
+def get_version(db: Session, user: Any, report_id: int, version_no: int) -> dict[str, Any]:
+    row = db.get(Report, report_id)
+    if row is None:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    ver = (
+        db.execute(
+            select(ReportVersion).where(ReportVersion.report_id == row.id, ReportVersion.version_no == version_no)
+        )
+        .scalars()
+        .first()
+    )
+    if ver is None:
+        raise not_found("版本")
+    return {
+        "version_no": ver.version_no,
+        "content_md": ver.content_md,
+        "save_type": ver.save_type,
+        "summary": ver.summary,
+        "created_at": as_iso(ver.created_at),
+    }
+
+
+def restore_version(db: Session, user: Any, report_id: int, version_no: int) -> Report:
+    data = get_version(db, user, report_id, version_no)
+    row = db.get(Report, report_id)
+    assert row is not None
+    if not can_edit(db, user, row):
+        raise forbidden("只能编辑自己的周报")
+    if row.queue_status in ("queued", "running"):
+        raise conflict("REPORT_NOT_READY", "周报正在生成中，请生成完成后再编辑")
+    row.content_edited_md = data["content_md"]
+    row.edited_by = getattr(user, "id", None)
+    row.edited_at = now_utc()
+    row.edit_count = int(row.edit_count or 0) + 1
+    _save_version(db, row, data["content_md"], save_type="restore", summary=f"恢复第 {version_no} 版", user_id=getattr(user, "id", None))
+    db.flush()
+    return row
+
+
+# ====================================================================== 序列化
+def serialize(row: Report, *, with_content: bool = True, user_name: str | None = None, queue_position_value: int | None = None) -> dict[str, Any]:
+    content, source = get_content(row) if with_content else ("", "system")
+    out: dict[str, Any] = {
         "id": row.id,
         "report_type": row.report_type,
         "period_start": row.period_start.isoformat() if row.period_start else None,
         "period_end": row.period_end.isoformat() if row.period_end else None,
+        "period_label": row.period_label or (_period_label(row.period_start, row.period_end).split("（")[0] if row.period_start and row.period_end else None),
+        "period_range": _period_range(row.period_start, row.period_end) if row.period_start and row.period_end else None,
         "scope_type": row.scope_type,
         "scope_id": row.scope_id,
         "scope_label": SCOPE_LABELS.get(row.scope_type),
+        "user_id": row.user_id,
+        "user_name": user_name,
         "title": row.title,
         "status": row.status,
+        "queue_status": row.queue_status,
+        "stage": row.stage,
+        "job_id": row.job_id,
+        "attempt": row.attempt,
+        "regen_count": row.regen_count,
+        "rerun_requested": bool(row.rerun_requested),
+        "queue_position": queue_position_value,
         "ai_generated": bool(row.ai_generated),
+        "ai_status": row.ai_status,
+        "ai_model": row.ai_model,
+        "ai_degraded": bool(row.ai_degraded),
+        "missing_sections": row.missing_sections or [],
+        "done_count": int(row.done_count or 0),
+        "template_version": row.template_version,
+        "error_code": row.error_code,
+        "error_msg": row.error_msg,
+        "edit_count": int(row.edit_count or 0),
+        "edited_by": row.edited_by,
+        "edited_at": as_iso(row.edited_at),
+        "is_edited": bool(row.content_edited_md and row.content_edited_md.strip()),
+        "content_source": source,
         "created_by": row.created_by,
         "created_at": as_iso(row.created_at),
+        "queued_at": as_iso(row.queued_at),
+        "started_at": as_iso(row.started_at),
+        "finished_at": as_iso(row.finished_at),
+        "duration_ms": row.duration_ms,
     }
     if with_content:
-        out["content_md"] = row.content_md
+        out["content_md"] = content
+        out["raw_content_md"] = row.content_md
+        out["next_plan"] = row.next_plan
+        out["pain_points"] = row.pain_points
         out["stats"] = row.stats_json
+        out["stats_json"] = row.stats_json  # 修 P3：前端历史上读的是 stats_json，两个键都给
     return out
 
 
+def serialize_detail(db: Session, user: Any, row: Report) -> dict[str, Any]:
+    from app.modules.task.service import user_name_map
+
+    names = user_name_map(db, [row.user_id])
+    out = serialize(row, with_content=True, user_name=names.get(row.user_id), queue_position_value=queue_position(db, row))
+    out["items"] = list_items(db, int(row.id))
+    # 权限快照（前端据此决定按钮显隐；后端接口仍各自校验）
+    tpl = None
+    try:
+        tpl = template_service.ensure_template(db)
+    except Exception:  # noqa: BLE001
+        tpl = None
+    out["permissions"] = {
+        "can_edit": can_edit(db, user, row),
+        "can_regenerate": can_regenerate(db, user, row),
+        "can_view": True,
+    }
+    if tpl is not None:
+        out["sections"] = template_service.extract_sections(tpl.body_md or "")
+        out["template"] = {"id": tpl.id, "version": tpl.version, "name": tpl.name}
+    return out
+
+
+def list_items(db: Session, report_id: int) -> list[dict[str, Any]]:
+    rows = (
+        db.execute(select(ReportItem).where(ReportItem.report_id == report_id).order_by(ReportItem.display_order.asc(), ReportItem.id.asc()))
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "task_id": r.task_id,
+            "task_no": r.task_no,
+            "title": r.title,
+            "category_id": r.category_id,
+            "category_path": r.category_path,
+            "status": r.status,
+            "priority": r.priority,
+            "outcome": r.outcome,
+            "closed_this_week": bool(r.closed_this_week),
+            "result_at": as_iso(r.result_at),
+            "hours": float(r.hours) if r.hours is not None else None,
+            "progress_summary": r.progress_summary,
+            "display_order": r.display_order,
+        }
+        for r in rows
+    ]
+
+
+# ====================================================================== 查询
 def list_reports(
     db: Session,
-    user: CurrentUser,
+    user: Any,
     *,
     params: PageParams,
+    scope: str = "mine",
+    week: date | None = None,
+    status: str | None = None,
     report_type: str | None = None,
-    scope_type: str | None = None,
 ) -> dict[str, Any]:
+    from app.modules.report.access import visible_filter
+    from app.modules.task.service import user_name_map
+
     stmt = select(Report)
+    if scope == "mine":
+        stmt = stmt.where(Report.user_id == getattr(user, "id", None))
+    else:
+        if not (user.is_admin or user.has("report:view:all") or user.has("report:view:team")):
+            raise forbidden("无权查看他人周报")
+        clause = visible_filter(db, user)
+        if clause is not None:
+            stmt = stmt.where(clause)
+    if week is not None:
+        stmt = stmt.where(Report.period_start == normalize_week(week))
+    if status:
+        stmt = stmt.where(Report.status == status)
+    else:
+        # 默认不混入历史归档（月报等），要看需显式 status=archived
+        stmt = stmt.where(Report.status != STATUS_ARCHIVED)
     if report_type:
         stmt = stmt.where(Report.report_type == report_type)
-    if scope_type:
-        stmt = stmt.where(Report.scope_type == scope_type)
-    if not user.is_admin:
-        scope_ids = {user.id}
-        if user.data_scope == SCOPE_TEAM:
-            from app.core.permissions import team_user_ids
-
-            ids = team_user_ids(db, user)
-            scope_ids = set(ids or [user.id])
-        stmt = stmt.where(
-            Report.created_by == user.id
-            if user.data_scope != SCOPE_TEAM
-            else (Report.scope_id.in_(scope_ids) | (Report.created_by == user.id))
-        )
     total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
-    stmt = apply_sort(stmt, Report, params.sort or "-created_at", allowed={"id", "created_at", "period_start"}).offset(params.offset).limit(params.limit)
+    stmt = apply_sort(stmt, Report, params.sort or "-period_start", allowed={"id", "created_at", "period_start", "updated_at"}).offset(params.offset).limit(params.limit)
     rows = list(db.execute(stmt).scalars().all())
-    return make_page([serialize(r, with_content=False) for r in rows], total, params)
+    names = user_name_map(db, {r.user_id for r in rows})
+    items = []
+    for r in rows:
+        item = serialize(r, with_content=False, user_name=names.get(r.user_id))
+        if r.queue_status == QUEUE_QUEUED:
+            item["queue_position"] = queue_position(db, r)
+        items.append(item)
+    return make_page(items, total, params)
 
 
-def get_report(db: Session, user: CurrentUser, report_id: int) -> dict[str, Any]:
+def get_report(db: Session, user: Any, report_id: int) -> dict[str, Any]:
     row = db.get(Report, report_id)
     if row is None:
         raise not_found("报告")
-    if not user.is_admin and row.created_by != user.id and not (user.data_scope == SCOPE_TEAM):
-        raise not_found("报告")
-    return serialize(row)
+    _ensure_visible(db, user, row)
+    # worker 在**另一个会话**里改过这一行（生成、标记成功、写明细），
+    # 当前会话里的对象可能是旧快照（`expire_on_commit=False` 的 flap）→ 强制刷新，
+    # 否则详情会显示"已生成"但 done_count=0 / items 为空（真实踩到）。
+    try:
+        db.refresh(row)
+    except Exception:  # noqa: BLE001 - 刷新失败不影响读取
+        pass
+    return serialize_detail(db, user, row)
 
 
-def delete_report(db: Session, user: CurrentUser, report_id: int) -> dict[str, Any]:
+def delete_report(db: Session, user: Any, report_id: int) -> dict[str, Any]:
     row = db.get(Report, report_id)
     if row is None:
         raise not_found("报告")
-    if not user.is_admin and row.created_by != user.id:
+    _ensure_visible(db, user, row)
+    own = row.user_id is not None and int(row.user_id) == int(user.id)
+    if not (own or user.has("report:delete") or user.has("report:manage")):
         raise forbidden("只能删除自己生成的报告")
+    db.execute(ReportItem.__table__.delete().where(ReportItem.report_id == row.id))
     db.delete(row)
     db.flush()
     return {"ok": True, "id": report_id}
 
 
-def export_report(db: Session, user: CurrentUser, report_id: int, fmt: str = "md") -> tuple[str, str, str]:
-    """返回 (content, media_type, filename)。"""
+# ====================================================================== 导出 / 复制
+def export_report(db: Session, user: Any, report_id: int, fmt: str = "md") -> tuple[str, str, str]:
     from app.modules.task.markdown_render import html_page, render_markdown
 
-    data = get_report(db, user, report_id)
-    title = data.get("title") or f"报告-{report_id}"
+    row = db.get(Report, report_id)
+    if row is None:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    content, _src = get_content(row)
+    title = row.title or f"周报-{report_id}"
     safe_title = title.replace("/", "-").replace(" ", "_")
     if fmt == "html":
-        body = render_markdown(data.get("content_md") or "")
+        body = render_markdown(content)
         html = html_page(title, body, watermark_text="内部资料 · 请勿外传")
         return html, "text/html; charset=utf-8", f"{safe_title}.html"
-    return (data.get("content_md") or ""), "text/markdown; charset=utf-8", f"{safe_title}.md"
+    if fmt == "txt":
+        from app.modules.report.render_text import markdown_to_plain
+
+        return markdown_to_plain(content), "text/plain; charset=utf-8", f"{safe_title}.txt"
+    return content, "text/markdown; charset=utf-8", f"{safe_title}.md"
+
+
+def plain_payload(db: Session, user: Any, report_id: int) -> dict[str, Any]:
+    """「整篇复制」：纯文本 + 原始 Markdown + 来源标识（§6.4.1）。"""
+    from app.modules.report.render_text import markdown_to_plain
+
+    row = db.get(Report, report_id)
+    if row is None:
+        raise not_found("报告")
+    _ensure_visible(db, user, row)
+    content, source = get_content(row)
+    return {"plain_text": markdown_to_plain(content), "plain_md": content, "source": source}
+
+
+def plain_from_md(content_md: str) -> dict[str, Any]:
+    """编辑态"复制当前编辑器内容"：把前端发来的 Markdown 转纯文本，**不落库、不改 edit_count**。"""
+    from app.modules.report.render_text import markdown_to_plain
+
+    return {"plain_text": markdown_to_plain(content_md or ""), "source": "draft"}
+
+
+def preview_stats(db: Session, user: Any, *, period_start: date | None = None) -> dict[str, Any]:
+    """生成前的统计预览（不落库）：本周任务明细 + 计数。"""
+    start, end = resolve_period(period_start)
+    items = collect_my_week_tasks(db, int(user.id), start, end)
+    counts = counts_of(items)
+    return {
+        "period": {"start": start.isoformat(), "end": end.isoformat(), "label": _period_label(start, end)},
+        "counts": counts,
+        "tasks": items,
+        "done_table": render_done_table(items),
+    }
 
 
 __all__ = [
-    "create_report",
-    "collect_stats",
+    "can_view",
+    "can_edit",
+    "can_regenerate",
+    "report_owner_ids",
+    "normalize_week",
+    "latest_week_monday",
+    "ensure_not_future",
     "default_period",
+    "resolve_period",
+    "generate_one",
+    "create_my_report",
+    "regenerate",
+    "serialize",
+    "serialize_detail",
+    "list_reports",
+    "get_report",
     "delete_report",
     "export_report",
-    "get_report",
-    "list_reports",
-    "render_report_md",
-    "resolve_period",
+    "plain_payload",
+    "plain_from_md",
+    "preview_stats",
+    "get_content",
+    "update_content",
+    "reset_content",
+    "list_versions",
+    "get_version",
+    "restore_version",
+    "list_items",
+    "SCOPE_LABELS",
+    "STATUS_LABELS",
 ]
