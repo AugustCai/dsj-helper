@@ -1,5 +1,10 @@
+<!--
+  运行日志面板（docs/25 P3 的 SystemLogView 抽出，合并页用）。
+  **只拆外壳，逻辑零改动**：PageContainer 由合并页 LogsView 提供。
+-->
+
 <template>
-  <PageContainer title="系统日志" sub="按错误编号（trace_id）查后端运行异常与堆栈，用于排查线上报错">
+  <div class="sys-log-panel">
     <!-- 主入口：trace_id。用户从错误提示里拿到的就是这串，粘贴即查 -->
     <div class="card trace-card">
       <div class="trace-row">
@@ -152,7 +157,7 @@
       </div>
       <EmptyState v-else description="该错误编号下没有日志记录（可能是很早的记录，已超出保留期）" />
     </el-drawer>
-  </PageContainer>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -162,7 +167,6 @@ import { nextTick, onMounted, ref } from 'vue'
 import { get, safeGet } from '@/api/http'
 import CopyText from '@/components/common/CopyText.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import PageContainer from '@/components/common/PageContainer.vue'
 import { useListQuery } from '@/utils/composables'
 import { fmtTimeSec, fromNow } from '@/utils/format'
 

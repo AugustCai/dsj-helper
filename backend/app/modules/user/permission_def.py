@@ -128,7 +128,14 @@ PAGES: list[PageDef] = [
     PageDef("sys.category", "分类与标签", "system", "/system/categories", "sys-categories", "系统管理", "CollectionTag"),
     PageDef("sys.notify", "通知配置", "system", "/system/notify", "sys-notify", "系统管理", "Message"),
     PageDef("sys.ai", "AI 配置", "system", "/system/ai", "sys-ai", "系统管理", "MagicStick"),
-    PageDef("sys.audit", "审计日志", "system", "/system/audit", "sys-audit", "系统管理", "Tickets"),
+    # 审计日志（docs/25 第 18 轮）：**页面保留、不进侧栏（hidden_in_menu=True）**。
+    # 三个日志页合并成一个「系统日志」页（`sys.log`，三个 tab）。`sys.audit` 这个**页面**必须留着：
+    # ① `GET /audit-logs` 仍挂 `require_action("sys.audit.read")`，该动作的 `pages=("sys.audit",)`
+    #    要靠它对角色做级联授权，删了动作就悬空；
+    # ② 合并页的「审计日志」tab 用它判可见性（`auth.hasPage('sys.audit')`）。
+    # `hidden_in_menu=True` = 「有页面码、但不再对应侧栏菜单项」，与详情页同一语义
+    # （`_nav_key_of` 据此不生成菜单 key）。前端 `/system/audit` 仍保留一条重定向到合并页。
+    PageDef("sys.audit", "审计日志", "system", "/system/audit", "sys-audit", "系统管理", "Tickets", hidden_in_menu=True),
     # 运行日志（docs/25 P3）：按 trace_id 查后端运行日志/异常堆栈，**默认只 admin**
     # （含内部堆栈与库表名，给组长等于把生产内部结构摊开）
     PageDef("sys.log", "系统日志", "system", "/system/logs", "sys-logs", "系统管理", "Document"),
@@ -486,10 +493,11 @@ DEFAULT_NAV: list[MenuDef] = [
     _leaf("sys.category", sort=94, group_key="menu.system"),
     _leaf("sys.notify", sort=95, group_key="menu.system"),
     _leaf("sys.ai", sort=96, group_key="menu.system"),
-    _leaf("sys.audit", sort=97, group_key="menu.system"),
-    # 系统日志（docs/25 P3）：与审计日志相邻，都在「系统管理」下。
-    # ⚠️ sort 用 97.5 会与整数序冲突，这里把审计 97 之后整体顺延：
-    #    sys.log=98 / sys.pref=99 / sys.perm=100（只改顺序，不动任何授权口径）。
+    # ⚠️ **`_leaf("sys.audit")` 已删除**（docs/25 第 18 轮：日志三页合并）。
+    # 侧边栏不再有「审计日志」入口，它的内容变成「系统日志 → 审计日志」tab。
+    # 页面 `sys.audit` 本身仍保留（见 PAGES 里的说明），只是不再对应菜单项。
+    # sort 97 由此空出，保持 98/99/100 不动，避免影响管理员已调整过的顺序。
+    # 系统日志（docs/25 P3）：「系统管理」下，紧跟 AI 配置。
     _leaf("sys.log", sort=98, group_key="menu.system"),
     _leaf("sys.pref", sort=99, group_key="menu.system"),
     # 权限配置（第 17 轮：**移入「系统管理」分组**，sort=99）。
