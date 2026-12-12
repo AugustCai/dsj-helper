@@ -1225,6 +1225,31 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
    - 启动方式、依赖服务、环境变量（§2、§7）；
    - 部署方式、容器、端口（§6）。
 2. **同步更新对应的 `docs/` 设计文档**：接口变了→`docs/10`；表变了→`docs/04`；规则变了→`docs/06`/`docs/07`；界面结构变了→`docs/11`；部署变了→`docs/13`。
+2.1. **新增 `docs/NN-*.md` 的编号必须先查后取（强制，2026-12-12 两次撞车后新增）**：
+   - **取号前必须 `ls docs/` 确认**，**禁止按"上一份是 24，那我就是 25"硬猜**。多个 worktree 并行开工时，
+     各自看到的"下一个数字"往往是**同一个** —— 本项目已真实撞车两次：
+     报告中心方案与日志方案都叫 `25`、任务功能优化与任务看板都叫 `24`，
+     合并到 main 后才被发现，只能事后批量改文件名 + 改 20+ 处引用。
+   - **并行开发期优先用「大跨度取号」**：约定各 worktree 从不同区间取
+     （如报告中心用 `25~29`、日志用 `30+`），或先在方案首行写
+     `> 文档号：待定（合并时分配）`，**合并进 main 的那个人统一分配**。
+   - **合并后必须做一次重号检查**（改完立刻跑，不要等下次）：
+     ```bash
+     # 列出重号
+     Get-ChildItem docs -Filter *.md | ForEach-Object { if ($_.Name -match '^(\d+[a-z]?)-') { $matches[1] } } |
+       Group-Object | Where-Object Count -gt 1
+     ```
+   - **让号原则**：优先让**零引用**的那份让号（搜 `docs/NN` 看谁被引用得多），
+     被代码 / `AGENTS.md` 广泛引用的那份保留原号；改号用 `git mv` 保留历史，
+     并同步改：文档首行标题 `# NN ·`、`docs/README.md` 索引行、`AGENTS.md` 引用、代码注释里的 `docs/NN`。
+     ```powershell
+     # 看某个编号被谁引用（PowerShell；排除 node_modules / .agents 等无关目录）
+     Get-ChildItem -Recurse -Include *.py,*.ts,*.vue,*.md -File |
+       Where-Object { $_.FullName -notmatch 'node_modules|\\\.git\\|\.venv|__pycache__|\.agents' } |
+       Select-String -Pattern 'docs/24' | ForEach-Object { "$($_.Path):$($_.LineNumber)" }
+     ```
+   - ⚠️ **改引用时不能全局替换**：`AGENTS.md` 等文件里同一段可能同时存在两个 `docs/25`
+     （一个指报告中心、一个指运行日志），必须按**行内上下文**判断归属，否则会改错别人的引用。
 3. **`docs/dev/UNIT-*.md`** 记录各开发单元的详细交付与遗留项；单元完成后必须填完。
 4. 本文件保持"**当前事实**"，不写历史过程；变更原因写进提交信息或 `docs/dev/`。
 5. 若发现本文件与实际代码不一致，**以代码为准并立即修正本文件**（不要放着过期）。
