@@ -32,6 +32,10 @@ _MODELS = [
     # 本期（S1 框架阶段）`SPECS` 为空 → 无台账表，`create_all` / Alembic 看不到任何 ledger_* 表，符合预期。
     "app.modules.ledger.models_base",  # LedgerBase（abstract，登记它只为集中导入顺序可读）
     "app.modules.ledger.specs",        # 目前为空；装台账后其 models 随之被导入
+    # 动态台账（docs/31）：ledger_dynamic_def / ledger_dynamic_col。
+    # ⚠️ 它**不在** `ledger.specs` 里：动态台账不是"又一张台账"（无物理表、无 CRUD、无菜单），
+    #    只是宿主台账页面内的只读视图（docs/31 §3 / D1/D3）。
+    "app.modules.ledger_dynamic.models",
 ]
 
 

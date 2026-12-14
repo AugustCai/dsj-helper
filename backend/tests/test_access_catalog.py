@@ -1018,3 +1018,84 @@ class TestFrontendButtonPermCodes:
         # 后端闸门也用同一个 key，改 key 名时两边要一起看
         router = (BACKEND / "app" / "modules" / "project" / "router.py").read_text(encoding="utf-8")
         assert 'require_action("proj.create")' in router
+
+
+# ====================================================================== 9. 动态台账（docs/31）
+class TestLedgerDynamicCatalog:
+    """动态台账的权限口径（docs/31 §6）。
+
+    **一句话**：动态台账不拥有自己的页面码/菜单，查看端继承宿主台账页面（用户定案 D3）；
+    配置端只有 1 个系统页面 + 4 个操作码，**默认只给 admin**。
+
+    ⚠️ `test_dynamic_ledger_has_no_page_or_menu` 是**反向金丝雀**：将来有人"顺手"给动态台账
+       发一个页面码或菜单项，它必须红 —— 否则 D3 的"零新增、跟着宿主页面走"会被悄悄改掉。
+    """
+
+    PAGE_KEY = "sys.ledger_setting"
+    ACTION_KEYS = {
+        "sys.ledger_setting.read": "ledger_dynamic:read",
+        "sys.ledger_setting.write": "ledger_dynamic:write",
+        "sys.ledger_setting.delete": "ledger_dynamic:delete",
+        "sys.ledger_setting.verify": "ledger_dynamic:verify",
+    }
+    CODES = set(ACTION_KEYS.values())
+
+    def test_page_declared_under_system(self):
+        page = pd.PAGE_BY_KEY[self.PAGE_KEY]
+        assert page.group == "系统管理"
+        # ⚠️ 必须是 system（见 permission_def 里该页面上的注释）：否则菜单码会被当业务码默认授给内置角色
+        assert page.module == "system"
+        assert page.route_path == "/system/ledger-settings"
+
+    def test_four_actions_declared_with_host_page(self):
+        for key, code in self.ACTION_KEYS.items():
+            act = pd.ACTION_BY_KEY[key]
+            assert act.code == code, key
+            assert act.pages == (self.PAGE_KEY,), f"{key} 的宿主页面必须是 {self.PAGE_KEY}"
+            assert act.code in pd.PERMISSION_CODE_SET
+
+    def test_codes_are_sys_only(self):
+        """4 个码全部系统专用：默认只给 admin（`ledger_dynamic:write` 是"能不能从源库搬数"的开关）。"""
+        missing = self.CODES - pd.SYS_ONLY_CODES
+        assert not missing, f"这些码没有进 SYS_ONLY_CODES（会被默认授给内置角色）：{sorted(missing)}"
+
+    @pytest.mark.parametrize("role", ["leader", "operator"])
+    def test_builtin_roles_get_nothing(self, role):
+        granted = set(pd.ROLE_DEFAULT_CODES[role])
+        assert not (granted & self.CODES), f"{role} 默认拿到了动态台账配置码：{sorted(granted & self.CODES)}"
+        assert f"menu:{self.PAGE_KEY}" not in granted, f"{role} 默认能进「台账设置」"
+
+    def test_menu_leaf_sits_in_system_group(self):
+        menu = pd.MENU_BY_KEY["menu.sys.ledger_setting"]
+        assert menu.page_key == self.PAGE_KEY
+        assert menu.group_key == "menu.system"
+        assert menu.sort == 99, "sort=99 夹在 系统日志(98) 与 周报模板(100) 之间"
+        siblings = [m.sort for m in pd.DEFAULT_NAV if m.group_key == "menu.system" and m.key != menu.key]
+        assert 99 not in siblings, "sort 撞车：同一分组内不能有两个 99"
+
+    def test_dynamic_ledger_has_no_page_or_menu(self):
+        """反向金丝雀（D3）：动态台账**不允许**有自己的页面码或菜单项。"""
+        dl_pages = [p.key for p in pd.PAGES if p.key.startswith("dl_")]
+        assert not dl_pages, f"动态台账不应有页面（查看端继承宿主台账页面）：{dl_pages}"
+        dl_menus = [m.key for m in pd.DEFAULT_NAV if str(m.page_key or "").startswith("dl_")]
+        assert not dl_menus, f"动态台账不应有菜单项：{dl_menus}"
+        # 也不允许"按宿主 spec 生成一个 dl_ 页面码"这种变体
+        dl_codes = [c for c in pd.PERMISSION_CODE_SET if c.startswith("menu:dl_")]
+        assert not dl_codes, f"动态台账不应有页面码/菜单码：{dl_codes}"
+
+    def test_host_pages_exist(self):
+        """`host_ledger_code` 的取值域是 `REGISTRY`，每个宿主都必须有真实页面码（D3 的可见性来源）。"""
+        from app.modules.ledger.spec import SPECS
+
+        assert SPECS, "至少要装一张台账，动态台账才有宿主可挂"
+        for spec in SPECS:
+            assert spec.page_key in pd.PAGE_BY_KEY, f"台账 {spec.code} 的页面 {spec.page_key} 未声明"
+
+    def test_settings_route_exists_in_frontend(self):
+        if not ROUTER_FILE.exists():
+            pytest.skip("前端路由文件不存在")
+        text = ROUTER_FILE.read_text(encoding="utf-8")
+        assert "'system/ledger-settings'" in text, "配置页路由缺失（/system/ledger-settings）"
+        assert "page_key: 'sys.ledger_setting'" in text
+        # 查看端**不加路由**：动态台账是已有台账页面里的 Tab
+        assert "ledger/dynamic" not in text, "查看端不应新增路由（D1：做成已有台账页内的 Tab）"

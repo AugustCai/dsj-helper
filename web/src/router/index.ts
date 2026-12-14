@@ -92,6 +92,9 @@ const routes: RouteRecordRaw[] = [
       { path: 'system/audit', redirect: { path: '/system/logs', query: { tab: 'audit' } } },
       // 周报模板（docs/27 §7.6）：正文模板 / AI 提示词 / 生成时间（星期几 + 几点）
       { path: 'system/report-template', name: 'sys-report-template', component: () => import('@/views/system/ReportTemplateView.vue'), meta: { title: '周报模板', page_key: 'sys.report_template' } },
+      // 台账设置（docs/31）：动态台账的**配置端**。查看端**不新增路由**——
+      // 动态台账是已有台账页（如 `/ledger/delivery`）里多出来的一个 Tab（用户定案 D1）。
+      { path: 'system/ledger-settings', name: 'sys-ledger-settings', component: () => import('@/views/system/LedgerSettingView.vue'), meta: { title: '台账设置', page_key: 'sys.ledger_setting' } },
       // 权限配置（三层权限：菜单树维护 + 页面/操作×角色授权 + 角色预览）
       { path: 'system/access', name: 'sys-access', component: () => import('@/views/system/AccessView.vue'), meta: { title: '权限配置', page_key: 'sys.perm' } },
       { path: 'profile', name: 'profile', component: () => import('@/views/ProfileView.vue'), meta: { title: '个人中心', page_key: 'me.profile' } },

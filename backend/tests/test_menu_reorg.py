@@ -69,12 +69,13 @@ class TestDefaultNavShape:
         assert pd.PAGE_BY_KEY["sys.perm"].page_code == "menu:sys.perm"
 
     def test_system_group_has_expected_leaves(self):
-        """系统管理只保留"系统管理职责"的 6 项（合并后）。
+        """系统管理只保留"系统管理职责"的项（合并后 + docs/31 台账设置）。
 
         第 17 轮在 main 的第 18 轮结构（`sys.log` 日志合并页 / `sys.report_template` 周报模板 /
         `sys.perm` 已在系统管理下）之上做合并：三个配置页并成「系统设置」、
-        数据源与分类与标签移走。**不再断言"恰好 5 项"**——main 侧随时可能新增系统页，
+        数据源与分类与标签移走。**不再断言"恰好 N 项"**——main 侧随时可能新增系统页，
         这里断言的是"该有的在、该走的走了"。
+        docs/31（P1，2026-12-14）新增 `menu.sys.ledger_setting`（sort=99，夹在 `sys.log` 与周报模板之间）。
         """
         children = _children_of("menu.system")
         assert children == [
@@ -82,6 +83,7 @@ class TestDefaultNavShape:
             "menu.sys.org",
             "menu.sys.settings",
             "menu.sys.log",
+            "menu.sys.ledger_setting",
             "menu.sys.report_template",
             "menu.sys.perm",
         ], f"系统管理子菜单与预期不符，实际 {children}"
