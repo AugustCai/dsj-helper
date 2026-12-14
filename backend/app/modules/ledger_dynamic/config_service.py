@@ -254,6 +254,11 @@ def _col_payload(row: LedgerDynamicCol) -> dict[str, Any]:
     }
 
 
+#: 公开别名（跨模块用）：`query_service.tabs()` 要给前端下发列定义，
+#: 不该去 import 一个下划线开头的私有名（同仓复用可以让耦合可见，但别让它变成"事实上的公开 API"）
+col_payload = _col_payload
+
+
 def def_payload(defn: LedgerDynamicDef, cols: list[LedgerDynamicCol] | None = None) -> dict[str, Any]:
     """定义 → 接口 JSON（`/settings` 列表/详情；`/tabs` 只用其中的列定义子集）。"""
     ordered = sorted(cols or [], key=lambda c: (int(c.sort or 0), int(c.id or 0)))
@@ -524,6 +529,7 @@ def mark_verified(
 
 __all__ = [
     "assert_query_sql",
+    "col_payload",
     "columns_of",
     "create_def",
     "def_payload",

@@ -135,6 +135,9 @@ class DynamicVerifyIn(BaseModel):
     """试跑（P2 的 `POST /ledger/dynamic/settings/verify` 用它）。
 
     只接受 `ds_id` + `sql_text`：**前端绝不直连数据源**，一切执行都在服务端闸门下（§8.4）。
+
+    `def_id` 可选：改一张已有台账时传，服务端把结论写回 `last_verified_*`（配置页显示
+    "这张台账还能跑通吗"）；新建时还没有 id，前端不传。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -142,6 +145,7 @@ class DynamicVerifyIn(BaseModel):
     ds_id: int = Field(gt=0)
     sql_text: str = Field(min_length=1, max_length=SQL_MAX_LEN)
     limit: int = Field(default=20, ge=1, le=100)
+    def_id: int | None = Field(default=None, ge=1, description="已有台账 id（传了就回写试跑结论）")
 
 
 class DynamicColOut(BaseModel):

@@ -95,6 +95,12 @@ class TestApiSweep:
             ("GET", "/api/v1/system/ai-config", 200),
             ("GET", "/api/v1/system/ai-logs", 200),
             ("GET", "/api/v1/system/notify-config", 200),
+            # 动态台账（docs/31 P2）：配置端列表 / 宿主下拉 / 宿主 Tab 栏
+            # ⚠️ `/ledger/delivery/tabs` 排在框架的 `/ledger/delivery/{row_id}` 之前才可能 200，
+            #    这里若变 422 说明路由注册顺序被改坏了（`test_dynamic_ledger_routes.py` 有专项断言）
+            ("GET", "/api/v1/ledger/dynamic/settings", 200),
+            ("GET", "/api/v1/ledger/dynamic/hosts", 200),
+            ("GET", "/api/v1/ledger/delivery/tabs", 200),
         ]
         fails = []
         for method, url, expect in cases:

@@ -116,9 +116,22 @@ def list_ledgers(
 
 # ====================================================================== 各台账路由
 def _mount_all(target: APIRouter) -> list[str]:
-    """把 SPECS 里每张台账的路由挂到 target 上，返回挂载的 code 列表。"""
+    """把 SPECS 里每张台账的路由挂到 target 上，返回挂载的 code 列表。
+
+    ⚠️ **顺序铁律（动态台账引入，docs/31 §7.1 第 3 处坑）**：
+    `build_host_router(spec)` 的 `GET {base}/tabs` 必须先于 `build_router(spec)` 的
+    `GET {base}/{row_id}` 注册。FastAPI 按注册顺序匹配，且 `"tabs"` 转 int 失败时
+    **直接 422、不会继续往后找**——顺序反了，`/ledger/delivery/tabs` 就永远 422。
+    `tests/test_dynamic_ledger_routes.py` 断言全局路由表里的下标关系。
+    """
     mounted: list[str] = []
     for spec in SPECS:
+        try:
+            from app.modules.ledger_dynamic.router_host import build_host_router
+
+            target.include_router(build_host_router(spec))
+        except Exception as exc:  # noqa: BLE001 - 动态台账坏掉不应拖垮台账本身
+            logger.exception("台账 %s 的动态 Tab 路由挂载失败（已跳过）：%s", spec.code, exc)
         try:
             target.include_router(build_router(spec))
             mounted.append(spec.code)
