@@ -8,10 +8,14 @@
  *
  * ## 期望行为（产品要求，逐条对应）
  * - **没编辑过** → 点空白处照常关闭（不要为了防误触就把所有弹窗都锁死）。
- * - **编辑过** → 点空白处**不关闭**，弹出提示：
- *   - 点 **「保存」** → 执行传入的 `onSave`，成功才关；
- *   - 点 **「取消」** → 放弃本次编辑并关闭；
- *   - 点 **右上角 ×** → **保持弹窗打开**，输入原样，用户继续编辑。
+ * - **编辑过** → 点空白处**不关闭**，弹出「「xx」是否放弃未保存的内容？」：
+ *   - 点 **「确定」** → 放弃本次编辑并关闭；
+ *   - 点 **「取消」** → 保持弹窗打开，输入原样，用户继续编辑；
+ *   - 点 **右上角 × / 按 ESC** → 同「取消」，继续编辑。
+ *
+ * ⚠️ **提示框里不再提供「保存」按钮**：保存由表单自己的按钮负责。
+ * 用户想保存就点「取消」回到表单再提交 —— 提示框语义因此单一（只问"丢不丢"），
+ * 不会出现"点了保存却校验不通过"的中间态。
  *
  * ## 为什么用「快照对比」而不是「input 事件计数」
  * 只监听 `input` 会把这些情况误判成"已编辑"：
@@ -24,14 +28,14 @@
  *    否则会把"回填"误判成"用户编辑"——打开编辑弹窗后什么都不动就提示，会很烦人。
  * 2. **程序化关闭不走 `before-close`**：页脚「取消」按钮若直接写 `visible = false`，
  *    会**绕过**脏检查静默丢弃。必须改用 `requestClose()`。
- * 3. **保存失败不能关**：`onSave` 抛错或返回 `false` 时保持弹窗打开，否则输入照样丢。
+ * 3. **提示框自己也不能被空白处关掉**：`closeOnClickModal: false`，
+ *    否则用户"手滑再点一下"就把提示框点没了，等于绕过了保护。
  *
  * ## 用法
  * ```ts
  * const guard = useUnsavedGuard({
  *   label: '新建任务',
  *   snapshot: () => createForm,          // 返回可 JSON 序列化的对象即可
- *   onSave: doCreate,                    // 返回 false / 抛错 = 保存失败，不关
  * })
  *
  * // 打开时
@@ -52,16 +56,11 @@
 import { ElMessageBox } from 'element-plus'
 import { nextTick, ref, type Ref } from 'vue'
 
-/** `onSave` 的返回值约定：返回 `false` 表示"保存未成功，保持弹窗打开"；其它一律视为成功。 */
-export type SaveResult = void | boolean | Promise<void | boolean>
-
 export interface GuardOptions {
   /** 给用户看的对象名，用于提示文案，如「新建运维任务」「编辑用户」 */
   label: string
   /** 采集用于比对的快照（返回一个可 JSON 序列化的对象） */
   snapshot: () => unknown
-  /** 点「保存」时真正执行保存；抛错或返回 false 都视为失败，弹窗不关 */
-  onSave?: () => SaveResult
 }
 
 export interface GuardExposed {
@@ -90,7 +89,7 @@ export interface GuardExposed {
    * 受控组件不要用 `before-close`（会与 `update:model-value` 二次确认打架）。
    */
   confirmClose: () => Promise<boolean>
-  /** 无条件关闭（保存成功后的兜底，跳过脏检查） */
+  /** 无条件关闭（跳过脏检查；用于程序化收尾，如保存成功跳转前） */
   closeSilently: () => void
 }
 
@@ -138,8 +137,13 @@ export function useUnsavedGuard(opts: GuardOptions): GuardExposed {
   /**
    * 判断"是否允许关闭"。返回 `true` = 可以关；`false` = 保持打开继续编辑。
    *
-   * 提示框语义（Element Plus MessageBox 只有两个按钮 + 右上角 ×）：
-   * confirm = 保存 / cancel = 取消（放弃） / close(×, ESC) = 继续编辑。
+   * 提示框语义（只问"是否放弃"，**不提供保存按钮**）：
+   * - **「确定」** → 放弃本次编辑，关闭；
+   * - **「取消」** → 继续编辑，保持打开；
+   * - **右上角 × / ESC** → 同「取消」，继续编辑。
+   *
+   * 保存动作由表单自己的按钮负责：用户想保存就点「取消」回到表单再提交。
+   * 这样提示框的语义单一（只关乎"丢弃"），不会出现"点了保存却校验不通过"的中间态。
    */
   async function confirmIfDirty(): Promise<boolean> {
     if (!isDirtyNow()) return true
@@ -148,12 +152,12 @@ export function useUnsavedGuard(opts: GuardOptions): GuardExposed {
     dirty.value = true
     try {
       await ElMessageBox.confirm(
-        `「${opts.label}」中有尚未保存的内容。\n点「保存」直接提交；点「取消」放弃本次编辑；点右上角 × 可继续编辑。`,
-        '有未保存的编辑',
+        `「${opts.label}」是否放弃未保存的内容？`,
+        '放弃未保存的内容',
         {
-          // cancel 与 close（× / ESC）必须区分：前者放弃，后者继续编辑
+          // cancel 与 close（× / ESC）必须区分：两者都要"继续编辑"，不能当成放弃
           distinguishCancelAndClose: true,
-          confirmButtonText: '保存',
+          confirmButtonText: '确定',
           cancelButtonText: '取消',
           type: 'warning',
           // 点提示框自己的遮罩不关闭，避免"再点一下空白就丢"
@@ -161,24 +165,11 @@ export function useUnsavedGuard(opts: GuardOptions): GuardExposed {
           showClose: true,
         },
       )
-      // 走到这里 = 用户选了「保存」
-      if (opts.onSave) {
-        try {
-          const result = await opts.onSave()
-          if (result === false) return false // 保存失败：保持打开
-        } catch {
-          return false // onSave 抛错：保持打开，让用户能改
-        }
-      }
+      // 走到这里 = 用户点了「确定」→ 放弃本次编辑
       resetDirty()
       return true
-    } catch (action) {
-      // 'cancel' = 点「取消」→ 放弃编辑
-      if (action === 'cancel') {
-        resetDirty()
-        return true
-      }
-      // 'close' = 点 × / ESC → **不关**，继续编辑
+    } catch {
+      // 'cancel'（取消）与 'close'（× / ESC）都**不关**，继续编辑
       return false
     } finally {
       prompting = false

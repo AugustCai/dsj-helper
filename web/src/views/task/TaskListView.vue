@@ -1293,7 +1293,6 @@ function toggleExtraCols() {
 const createGuard = useUnsavedGuard({
   label: '新建任务',
   snapshot: () => createForm,
-  onSave: () => doCreate(),
 })
 /** 兼容既有代码：所有 `createVisible` 读写等价于 `createGuard.visible` */
 const createVisible = createGuard.visible
@@ -2098,7 +2097,6 @@ const batchAssignee = ref<number | undefined>()
 const batchAssignGuard = useUnsavedGuard({
   label: '批量派发',
   snapshot: () => ({ assignee: batchAssignee.value }),
-  onSave: () => confirmBatchAssign(),
 })
 const batchUserOptions = ref<{ id: number; display_name: string }[]>([])
 
@@ -2115,14 +2113,10 @@ async function searchBatchUsers(kw: string) {
   batchUserOptions.value = await fetchUserOptions(kw)
 }
 
-async function confirmBatchAssign(): Promise<boolean> {
-  if (!batchAssignee.value) {
-    ElMessage.warning('请选择处理人')
-    return false
-  }
+async function confirmBatchAssign() {
+  if (!batchAssignee.value) return ElMessage.warning('请选择处理人')
   batchAssignVisible.value = false
   await runBatch('assign', { assignee_id: batchAssignee.value })
-  return true
 }
 
 /* 批量打回：理由是必填 */
@@ -2132,7 +2126,6 @@ const batchRejectReason = ref('')
 const batchRejectGuard = useUnsavedGuard({
   label: '批量打回',
   snapshot: () => ({ reason: batchRejectReason.value }),
-  onSave: () => confirmBatchReject(),
 })
 
 function openBatchReject() {
@@ -2142,15 +2135,11 @@ function openBatchReject() {
   void batchRejectGuard.markClean()
 }
 
-async function confirmBatchReject(): Promise<boolean> {
+async function confirmBatchReject() {
   const reason = batchRejectReason.value.trim()
-  if (!reason) {
-    ElMessage.warning('打回理由必填')
-    return false
-  }
+  if (!reason) return ElMessage.warning('打回理由必填')
   batchRejectVisible.value = false
   await runBatch('reject', { reason })
-  return true
 }
 
 /* ------------------------------------------------ 置顶（需求 1）
@@ -2321,21 +2310,15 @@ type Attachment = AttachmentFile
 const problemAttachments = ref<Attachment[]>([])
 
 
-async function doCreate(): Promise<boolean> {
+async function doCreate() {
   const valid = await formRef.value?.validate().catch(() => false)
   reporterInvalid.value = !valid && !String(createForm.reporter_name || '').trim()
-  if (!valid) return false
+  if (!valid) return
   // 兜底：cascader 只选到一级时 pickCategoryId 为 null，表单校验已拦，这里再防一次
   const categoryId = pickCategoryId(createForm.category_id)
   const cat = findCategory(categoryId)
-  if (!categoryId || !cat) {
-    ElMessage.warning('请选择具体的任务分类（一级只是分组，要选到二级）')
-    return false
-  }
-  if (!cat.enabled) {
-    ElMessage.warning(`分类「${cat.name}」已停用，不能用于新建任务`)
-    return false
-  }
+  if (!categoryId || !cat) return ElMessage.warning('请选择具体的任务分类（一级只是分组，要选到二级）')
+  if (!cat.enabled) return ElMessage.warning(`分类「${cat.name}」已停用，不能用于新建任务`)
   creating.value = true
   try {
     const isOps = createForm.task_type === 'ops'
@@ -2374,10 +2357,8 @@ async function doCreate(): Promise<boolean> {
     if (res?.id) router.push(`/task/${res.id}`)
     else load()
     void loadStats()
-    return true
   } catch {
     /* 拦截器已提示 */
-    return false
   } finally {
     creating.value = false
   }

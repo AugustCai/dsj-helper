@@ -7,15 +7,19 @@
 
 ## 1. 它做什么
 
-用户在弹窗 / 侧边栏里编辑过内容后，**点遮罩、按 ESC、点 ×** 不再静默关闭，而是弹出提示：
+用户在弹窗 / 侧边栏里编辑过内容后，**点遮罩、按 ESC、点 ×** 不再静默关闭，
+而是弹出「「xx」是否放弃未保存的内容？」：
 
 | 用户选择 | 结果 |
 |---|---|
-| **保存** | 调用 `onSave` 真正提交；成功才关闭 |
-| **取消** | 放弃本次编辑并关闭 |
-| **右上角 ×**（或 ESC） | **保持弹窗打开**，输入原样保留，继续编辑 |
+| **确定** | 放弃本次编辑并关闭 |
+| **取消** | **保持弹窗打开**，输入原样保留，继续编辑 |
+| **右上角 ×**（或 ESC） | 同「取消」，继续编辑 |
 
 **没编辑过**时点空白处仍照常关闭——不为了防误触把所有弹窗都锁死。
+
+> 提示框**不提供「保存」按钮**：保存由表单自己的按钮负责。用户想保存就点「取消」
+> 回到表单再提交。这样提示框语义单一（只问"丢不丢"），不会出现"点了保存却校验不通过"的中间态。
 
 ### 为什么用"快照对比"而不是"有 input 事件"
 只统计输入事件会把「打开→点一下输入框→关闭」误判成"编辑过"，一打开就提示。
@@ -33,7 +37,6 @@
 const guard = useUnsavedGuard({
   label: '新建任务',
   snapshot: () => createForm,     // 可 JSON 序列化的对象
-  onSave: () => doCreate(),       // 必须返回 boolean（false/抛错 = 保存失败，不关）
 })
 const createVisible = guard.visible   // 兼容既有代码
 ```
@@ -58,7 +61,7 @@ const createVisible = guard.visible   // 兼容既有代码
 ### 模式 B：受控组件（`:model-value` + `@update:model-value`）
 
 ```ts
-const guard = useUnsavedGuard({ label, snapshot: () => form, onSave: () => submit() })
+const guard = useUnsavedGuard({ label, snapshot: () => form })
 
 async function onModelUpdate(v: boolean) {
   if (v) { emit('update:modelValue', true); await guard.markClean(); return }
@@ -70,18 +73,10 @@ async function onModelUpdate(v: boolean) {
 
 ---
 
-## 3. `onSave` 必须返回布尔
+## 3. 保存动作由表单自己负责
 
-多数保存函数原来在失败时 `return`（undefined），guard 会当成"保存成功"而关闭弹窗。
-**接入时必须改成失败返回 `false`、成功返回 `true`**：
-
-```ts
-async function doCreate(): Promise<boolean> {
-  if (!valid) return false          // 原：return
-  try { await post(...); return true }
-  catch { return false }            // 原：catch {}
-}
-```
+提示框只问「是否放弃」，**不再回调保存**。表单原有的「创建任务 / 确定」按钮逻辑保持不动，
+接入 guard 不需要改动保存函数的签名或返回值。
 
 ---
 
@@ -91,7 +86,8 @@ async function doCreate(): Promise<boolean> {
 |---|---|
 | `views/task/TaskListView.vue` | 新建任务（运维/专项）、批量派发、批量打回 |
 
-已验证（Playwright，9/9）：未编辑点遮罩关闭、编辑后提示、× 继续编辑不丢、取消放弃、保存提交后关闭。
+已验证（Playwright，11/11）：未编辑点遮罩直接关闭、已编辑弹出「取消/确定」、
+点「取消」与右上角 × 均继续编辑且输入不丢、点「确定」放弃并关闭、重开后内容已清空。
 
 ## 5. 待接入（同一套模式，逐个照抄）
 
@@ -118,5 +114,5 @@ async function doCreate(): Promise<boolean> {
 - **`markClean()` 的时机**：必须在回填与模板渲染完成后调用。异步回填（如分类正文模板）
   如果在 `markClean()` 之后才落地，会被判为"用户编辑"，导致打开即提示。
   接入异步回填的表单时，应把 `markClean()` 放在回填的 `await` 之后。
-- **自定义保存校验**：表单校验失败要保持打开——这正是 `onSave` 返回 `false` 的用途，
-  不要改成"无论成败都关"。
+- **提示框不是保存入口**：它只问"是否放弃"。若将来想恢复"保存"按钮，
+  需要同时处理"保存校验失败要保持打开"，否则会出现点了保存却关掉的假成功。
