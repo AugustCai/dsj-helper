@@ -523,6 +523,8 @@
       :title="createForm.task_type === 'project' ? '新建专项任务' : '新建运维任务'"
       width="680px"
       top="5vh"
+      :close-on-click-modal="true"
+      :before-close="createGuard.beforeClose"
       @closed="resetCreate"
     >
       <!--
@@ -805,7 +807,8 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="createVisible = false">取消</el-button>
+        <!-- 取消也要过脏检查：直接 `createVisible = false` 会绕过 before-close 静默丢弃 -->
+        <el-button @click="createGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="creating" @click="doCreate">创建任务</el-button>
       </template>
     </el-dialog>
@@ -825,7 +828,12 @@
     <ImageTaskDialog v-model="imageVisible" @created="load" />
 
     <!-- 批量派发（需求 2）：整批派给同一个处理人 -->
-    <el-dialog v-model="batchAssignVisible" title="批量派发" width="460px">
+    <el-dialog
+      v-model="batchAssignVisible"
+      title="批量派发"
+      width="460px"
+      :before-close="batchAssignGuard.beforeClose"
+    >
       <el-alert type="info" :closable="false" show-icon class="mb-12"
         :title="`将对勾选的 ${selectedIds.length} 条任务指派同一处理人；状态不符的会被跳过并列出原因`" />
       <el-form label-width="76px">
@@ -837,13 +845,18 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="batchAssignVisible = false">取消</el-button>
+        <el-button @click="batchAssignGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="batchBusy === 'assign'" @click="confirmBatchAssign">确认派发</el-button>
       </template>
     </el-dialog>
 
     <!-- 批量打回（需求 2）：理由是必填，同一理由作用于整批 -->
-    <el-dialog v-model="batchRejectVisible" title="批量打回" width="500px">
+    <el-dialog
+      v-model="batchRejectVisible"
+      title="批量打回"
+      width="500px"
+      :before-close="batchRejectGuard.beforeClose"
+    >
       <el-alert type="warning" :closable="false" show-icon class="mb-12"
         :title="`将对勾选的 ${selectedIds.length} 条任务执行打回（退回处理人）；状态不是「待确认」的会被跳过`" />
       <el-form label-width="76px">
@@ -853,7 +866,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="batchRejectVisible = false">取消</el-button>
+        <el-button @click="batchRejectGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="batchBusy === 'reject'" @click="confirmBatchReject">确认打回</el-button>
       </template>
     </el-dialog>
@@ -905,6 +918,7 @@ import {
 import { dueText, fmtDate, fmtTime, isOverdue } from '@/utils/format'
 import { DEFAULT_BRAND_NAME, fetchBrandName } from '@/utils/brand'
 import { copyText } from '@/utils/clipboard'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 interface TaskRow {
   id: number
@@ -1270,7 +1284,19 @@ function toggleExtraCols() {
   localStorage.setItem(EXTRA_COLS_KEY, showExtraCols.value ? '1' : '0')
 }
 
-const createVisible = ref(false)
+/**
+ * 新建任务弹窗的**未保存编辑保护**。
+ * 用户填完内容误点遮罩/取消时不再静默丢弃：提示「保存 / 取消 / ×（继续编辑）」。
+ * 接入顺序：v-model 绑 guard.visible、`:before-close` 绑 guard.beforeClose、
+ * 打开后 `await markClean()` 拍基线、页脚取消改调 `requestClose()`。
+ */
+const createGuard = useUnsavedGuard({
+  label: '新建任务',
+  snapshot: () => createForm,
+  onSave: () => doCreate(),
+})
+/** 兼容既有代码：所有 `createVisible` 读写等价于 `createGuard.visible` */
+const createVisible = createGuard.visible
 const imageVisible = ref(false)
 /* ------------------------------------------------ 专项（需求 4b / 4c）
  * 专项名只用于「下拉 + 标题前缀」两处展示，进页面拉一次缓存（`project_id → name`），
@@ -2068,6 +2094,12 @@ async function runBatch(action: string, extra: Record<string, unknown> = {}) {
 /* 批量派发：选处理人 */
 const batchAssignVisible = ref(false)
 const batchAssignee = ref<number | undefined>()
+/** 批量派发弹窗的未保存保护：选了处理人后误点遮罩不丢 */
+const batchAssignGuard = useUnsavedGuard({
+  label: '批量派发',
+  snapshot: () => ({ assignee: batchAssignee.value }),
+  onSave: () => confirmBatchAssign(),
+})
 const batchUserOptions = ref<{ id: number; display_name: string }[]>([])
 
 function openBatchAssign() {
@@ -2075,6 +2107,7 @@ function openBatchAssign() {
   batchAssignee.value = undefined
   batchUserOptions.value = userOptions.value.slice()
   batchAssignVisible.value = true
+  void batchAssignGuard.markClean()
 }
 
 /** 批量派发的用户搜索（与列表筛选的 searchUsers 分开，避免互相覆盖选项） */
@@ -2082,27 +2115,42 @@ async function searchBatchUsers(kw: string) {
   batchUserOptions.value = await fetchUserOptions(kw)
 }
 
-async function confirmBatchAssign() {
-  if (!batchAssignee.value) return ElMessage.warning('请选择处理人')
+async function confirmBatchAssign(): Promise<boolean> {
+  if (!batchAssignee.value) {
+    ElMessage.warning('请选择处理人')
+    return false
+  }
   batchAssignVisible.value = false
   await runBatch('assign', { assignee_id: batchAssignee.value })
+  return true
 }
 
 /* 批量打回：理由是必填 */
 const batchRejectVisible = ref(false)
 const batchRejectReason = ref('')
+/** 批量打回弹窗的未保存保护：打了理由误点遮罩不丢 */
+const batchRejectGuard = useUnsavedGuard({
+  label: '批量打回',
+  snapshot: () => ({ reason: batchRejectReason.value }),
+  onSave: () => confirmBatchReject(),
+})
 
 function openBatchReject() {
   if (!selectedIds.value.length) return ElMessage.warning('请先勾选任务')
   batchRejectReason.value = ''
   batchRejectVisible.value = true
+  void batchRejectGuard.markClean()
 }
 
-async function confirmBatchReject() {
+async function confirmBatchReject(): Promise<boolean> {
   const reason = batchRejectReason.value.trim()
-  if (!reason) return ElMessage.warning('打回理由必填')
+  if (!reason) {
+    ElMessage.warning('打回理由必填')
+    return false
+  }
   batchRejectVisible.value = false
   await runBatch('reject', { reason })
+  return true
 }
 
 /* ------------------------------------------------ 置顶（需求 1）
@@ -2218,6 +2266,9 @@ function openCreate() {
       setCreateVars([], { keepValues: false })
     }
   }
+  // 回填全部完成后再拍"干净"基线：否则默认分类/截止时间这些自动填值会被当成用户编辑，
+  // 一打开就提示"有未保存内容"。
+  void createGuard.markClean()
 }
 
 /** 默认分类：运维任务下的「其他工作」（code `ops_other`）；找不到就取第一个启用的运维分类 */
@@ -2270,15 +2321,21 @@ type Attachment = AttachmentFile
 const problemAttachments = ref<Attachment[]>([])
 
 
-async function doCreate() {
+async function doCreate(): Promise<boolean> {
   const valid = await formRef.value?.validate().catch(() => false)
   reporterInvalid.value = !valid && !String(createForm.reporter_name || '').trim()
-  if (!valid) return
+  if (!valid) return false
   // 兜底：cascader 只选到一级时 pickCategoryId 为 null，表单校验已拦，这里再防一次
   const categoryId = pickCategoryId(createForm.category_id)
   const cat = findCategory(categoryId)
-  if (!categoryId || !cat) return ElMessage.warning('请选择具体的任务分类（一级只是分组，要选到二级）')
-  if (!cat.enabled) return ElMessage.warning(`分类「${cat.name}」已停用，不能用于新建任务`)
+  if (!categoryId || !cat) {
+    ElMessage.warning('请选择具体的任务分类（一级只是分组，要选到二级）')
+    return false
+  }
+  if (!cat.enabled) {
+    ElMessage.warning(`分类「${cat.name}」已停用，不能用于新建任务`)
+    return false
+  }
   creating.value = true
   try {
     const isOps = createForm.task_type === 'ops'
@@ -2317,8 +2374,10 @@ async function doCreate() {
     if (res?.id) router.push(`/task/${res.id}`)
     else load()
     void loadStats()
+    return true
   } catch {
     /* 拦截器已提示 */
+    return false
   } finally {
     creating.value = false
   }
