@@ -37,3 +37,15 @@ dist.zip
 # 由 `web/scripts/copy-pdfjs-assets.mjs` 在 `npm run dev|build` 前从 node_modules 拷入，
 # **不入库**（升级 pdfjs-dist 后自动重拷，提交进仓库只会制造巨大的无意义 diff）。
 web/public/pdfjs/
+
+# 操作手册的**派生产物**（规则见 AGENTS.md §9.6）：
+# 唯一入库的是 `docs/24-操作手册.md`。Word / PDF / 截图都是它的产物，体积大且可随时重建
+# （约 29MB：docx 12M + pdf 3.7M + 截图 13M），**不入库**。
+# 需要 Word/PDF 时跑 `python scripts/md2docx.py` 临时生成。
+docs/24-操作手册.docx
+docs/24-操作手册.pdf
+# 手册截图（36 张实拍图，需对着运行中的系统重新采集）
+docs/screenshots/
+# 手册生成过程的临时目录
+.tmp-manual/
+

@@ -1261,3 +1261,35 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 3. **`docs/dev/UNIT-*.md`** 记录各开发单元的详细交付与遗留项；单元完成后必须填完。
 4. 本文件保持"**当前事实**"，不写历史过程；变更原因写进提交信息或 `docs/dev/`。
 5. 若发现本文件与实际代码不一致，**以代码为准并立即修正本文件**（不要放着过期）。
+6. **操作手册 `docs/24-操作手册.md`（强制，2026-12-14 立规）**：
+   - **何时更新**：**每次功能更新（一个 docs/NN 方案落地）在同一次提交里同步更新手册对应章节**，
+     不要攒到"发版前统一补"。手册与代码不同批提交，就必然过期。
+     改动到"用户能看到 / 能点到"的能力时必须更新：新增或删除页面、菜单、按钮、流程动作、状态、
+     校验规则、错误提示、字段约束；纯内部重构（性能、日志、SQL 调优）不需要。
+   - **唯一入库的只有 md**：`docs/24-操作手册.md` 进 git；
+     **`24-操作手册.docx`、`24-操作手册.pdf`、`docs/screenshots/` 一律不入库**（`.gitignore` 已忽略）。
+     理由：三者合计约 29MB，且都是 md 的派生产物，每次改手册都重存一份会让仓库无限膨胀。
+   - **需要 Word/PDF 时临时生成**（产物一律不入库）：
+     ```bash
+     python -m pip install python-docx     # 首次；只装一次，不写进 requirements.txt
+     python scripts/md2docx.py             # → docs/24-操作手册.docx（TOC 域 / 中文字体 / 表格 / 图片）
+     ```
+     `python-docx` 是**文档工具链依赖**，不是后端运行时依赖，所以**不进** `backend/requirements.txt`；
+     缺它时脚本会提示安装命令后退出，不会抛堆栈。
+     再拿 docx 转 PDF（任选其一，**本机未预装**，按现场条件选）：
+     - LibreOffice：`soffice --headless --convert-to pdf --outdir docs docs/24-操作手册.docx`
+     - 有 Office 的环境：Word 打开 docx → 另存为 PDF
+     - CI / 智能体环境：用 office 工具把 docx 转 pdf
+     ⚠️ **PDF 版式取决于转 PDF 那台机器的字体**：`md2docx.py` 里 `CN_FONT` 默认 `Hiragino Sans GB`（macOS 自带）。
+     在 Windows 上想要微软雅黑观感，把 `CN_FONT` 改成 `微软雅黑` 再生成；**字体缺失时 Word/PDF 会静默替换**，版面会变。
+   - **截图按需重采**：md 里的 `![...](screenshots/xxx.png)` 是相对 `docs/` 的路径。
+     改动过界面后，对应截图要在**运行中的系统**上重新采集，**文件名与 md 引用保持一致**，否则图会裂。
+     **截图不入库**意味着克隆后 md 里图片不可见 —— 这是**预期行为**，不是坏了。
+   - **写作口径**（沿用 §4.0 F1）：界面上的代号（A/B/C、P1~P3、7 态、`SELF/TEAM/ALL`）必须带
+     中文名 + 一句话说明；**术语措辞以 `web/src/utils/constants.ts` 为准**，不要自创说法。
+   - **手册写法约束**：按「用户旅程」组织，不按菜单罗列；每节三段式「入口 → 步骤 → ⚠️ 注意」；
+     写规则时优先写**用户会遇到的结果**（如"处理人不能确认自己提交的单"），而不是规范条文。
+   - **内容必须对着代码核实**，不能凭印象：状态流转看 `task/service.py` 的 `OPS_ACTIONS`、
+     批量可用状态看 `BATCH_ACTION_FROM_STATUS`、角色默认能力看 `permission_def.ROLE_DEFAULT_CODES`、
+     上限类数字看 `config.py` / `subtask.MAX_FILES`。**凭记忆写出的数字是本手册最易出错的地方**
+     （曾误写"采集频率分档"——该功能在设计稿里有、代码里没有）。

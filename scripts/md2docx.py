@@ -1,5 +1,13 @@
 """Markdown → Word（python-docx）：docs/24-操作手册.md → docs/24-操作手册.docx
 
+用法：
+    python scripts/md2docx.py            # 在仓库根目录（或任意目录）执行均可
+
+依赖：`python-docx`（不在 backend/requirements.txt 里 —— 它是文档工具链依赖，不是运行时依赖）。
+    缺依赖时本脚本会直接给出安装提示并退出，避免抛一串 import 堆栈。
+
+产物 `docs/24-操作手册.docx` **不入库**（.gitignore 已忽略），规则见 AGENTS.md §9.6。
+
 只处理本手册实际用到的 Markdown 子集：
   # ~ ### 标题 / 段落 / **加粗** / `行内代码` / 无序·有序列表 / 引用块 / 代码块
   | 表格 | / 图片 ![alt](src) + 其后的 <p align="center"><sub>图注</sub></p> / --- 分隔线
@@ -10,13 +18,19 @@ import re
 import sys
 from pathlib import Path
 
-from docx import Document
-from docx.enum.section import WD_SECTION
-from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
-from docx.shared import Cm, Pt, RGBColor
+try:
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Cm, Pt, RGBColor
+except ImportError:  # pragma: no cover - 只给友好提示
+    sys.exit(
+        "缺少依赖 python-docx。请先安装：\n"
+        "    python -m pip install python-docx\n"
+        "（或使用已装好该包的 Python 解释器执行；它不属于后端运行时依赖。）"
+    )
 
 ROOT = Path(__file__).resolve().parent.parent  # 仓库根目录
 SRC = ROOT / "docs" / "24-操作手册.md"

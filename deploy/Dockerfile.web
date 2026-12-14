@@ -6,6 +6,18 @@ ARG NPM_REGISTRY=https://registry.npmmirror.com
 RUN npm config set registry "$NPM_REGISTRY" --global
 COPY web/package.json web/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+# rollup / esbuild 的原生二进制是 optionalDependencies，`npm ci` 在跨平台（如 macOS 生成 lock、linux 容器安装）
+# 或容器内 npm 异常（"Exit handler never called!"）时可能漏装，表现为 `npm run build` 报
+# MODULE_NOT_FOUND（rollup/dist/native.js / @esbuild/*）。这里按当前容器的 arch+libc 补一次，
+# 已存在则跳过；registry 强制走官方源，避免国内镜像 TLS 抖动。
+RUN ARCH="$(node -p 'process.arch')"; \
+    if [ -f /etc/alpine-release ]; then LIBC=musl; else LIBC=gnu; fi; \
+    for PKG in "@rollup/rollup-linux-${ARCH}-${LIBC}" "@esbuild/linux-${ARCH}"; do \
+      if ! node -e "require.resolve('${PKG}/package.json')" >/dev/null 2>&1; then \
+        echo "补装缺失的原生依赖：${PKG}"; \
+        npm install --no-save --no-audit --no-fund --registry=https://registry.npmjs.org/ "${PKG}"; \
+      fi; \
+    done
 COPY web/ ./
 # 版本号必须在**构建时**注入前端（侧栏左下角展示的 `__APP_VERSION__`）：
 # `APP_VERSION` 让 vite.config.ts 的 buildAppInfo() 取到发行版本，`APP_COMMIT` 精确到提交，
