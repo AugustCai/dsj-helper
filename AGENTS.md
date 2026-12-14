@@ -21,6 +21,8 @@
 - 部署：Docker Compose，内网 **HTTP（不使用 HTTPS）**，只交付系统自身 4 个容器（web / api / worker / minio）
 - 配置约定：`database_url` 对用户名/密码做 URL 编码（密码含 `@ : # /` 时必须）；worker 不监听端口，健康检查用进程探活（`pgrep app.worker`）
 - 路由约定：**静态子路径必须定义在 `{id}` 动态路由之前**（如 `/resources/export` 必须早于 `/resources/{resource_id}`，否则被当成 id 解析 → 422）
+  - **跨 router 挂载同样适用**：同一前缀下"谁先注册谁赢"，不因为分属两个文件而失效。动态台账的 `GET /ledger/{base}/tabs` 由独立 host router 生成，
+    `ledger/router._mount_all()` 必须**先挂 host router、再 `build_router(spec)`**，否则 `/tabs` 被框架的 `/{row_id}` 抢去按 int 解析 → 422（`test_dynamic_ledger_routes.py` 守）
 - 登录有效期：**access_token 7 天**（`ACCESS_TOKEN_EXPIRE_MINUTES=10080`，refresh 同 7 天）。**前端只保存 access_token、没有静默续期**，原有 120 分钟会让用户每 2 小时被迫重登；调整有效期=只改 `core/config.py` 默认值，不要在前端另写过期逻辑
 - 登录安全：新建用户 / 管理员重置密码后 `must_change_password=true`，前端登录后强制跳 `/profile?tab=pwd&redirect=<原目标>` 改密，**改密成功后自动跳回原目标**；**同一用户名在 `CAPTCHA_WINDOW_SECONDS`（默认 10 分钟）内登录失败累计 ≥ `CAPTCHA_TRIGGER_FAILS`（默认 3）次后登录必须带图形验证码**（`GET /auth/captcha` 发 SVG data URI，一次性消费、180s 过期、只存 sha256），失败 ≥ `LOGIN_MAX_FAIL`（5）次锁定 15 分钟。**验证码门禁窗口与锁定窗口解耦**（`login:gate:*`，短窗口），避免"输错一次就要验证码 15 分钟"
   - **验证码失败必须区分原因**：`core/captcha.consume_reason()` 返回 `MISSING/EXPIRED/MISMATCH`，登录接口据此返回**不同错误码**——`CAPTCHA_MISMATCH`（"验证码填写错误"，400）与 `CAPTCHA_EXPIRED`（"已过期或已使用"，400），`detail` 带 `captcha_reason`，前端**不再按单一 `CAPTCHA_INVALID` 判断**（旧码已废弃）。两者最初统一报"错误或已过期"，用户填错时误以为图片过期，反复刷新永远过不去；`tests/test_auth_captcha.py` 守回归
@@ -41,7 +43,8 @@
   - 契约测试 `tests/test_access_catalog.py`：`require_action/require_page` 引用的 key 必须存在、页面路由必须存在于前端、内置角色默认授权不能漏页面、级联/防锁死/别名/双闸门/R4 均有断言。
   - 过渡开关 `ACCESS_STRICT`（`.env`，默认 `strict`）：设为 `off` 时 `require_page/require_action` 只保留登录校验，用于"先上线再逐个角色确认授权"；`python -m app.cli access-sync --report` 可列出各角色待补授权。
   - **授权入口只有一个**：「权限配置」`/system/access`。「用户与角色 → 角色管理」tab **只做角色 CRUD**，不含权限矩阵——历史上两处都能改授权、且走两套后端逻辑（老的直写 `sys_role_permission` **不带级联**），互相覆盖导致"勾了操作却看不到菜单"。
-  - **「权限配置」菜单在「系统管理」分组内（第 17 轮调整）**：`menu.sys.perm` 的 `group_key="menu.system"`、sort=99（排在「系统偏好」之后）。
+  - **「权限配置」菜单在「系统管理」分组内（第 17 轮调整）**：`menu.sys.perm` 的 `group_key="menu.system"`、**sort=101**（排最后；`sys.log` 98 → `sys.ledger_setting` 99 → `sys.report_template` 100 → `sys.perm` 101）。
+    ⚠️ **新增系统菜单前先看这串号**：文档里曾写"`sys.perm` sort=99"，照抄会与 `sys.ledger_setting` 撞号（docs/31 P5 已修正本节）。
     理由：它与「用户与角色」「组织架构」同属**系统管理员职责**，归在一个分组下符合操作习惯。
     ⚠️ **移动的只是菜单位置，不是授权口径**：可见性仍由**叶子自己的** `menu:sys.perm` 决定
     （`build_nav` 对叶子要求"自己有权限 **且** 页面有码"），因此
@@ -266,7 +269,7 @@
   - 权限码（`permission_def.py`）：`report:view:team`（既有，看/组长看本组）、`report:view:all`、`report:regenerate`、
     `report:edit`（后两个**默认授予 leader+operator**，需求明确"每个人都可以再生成或编辑"）、`report:manage`（**仅管理员**，
     对他人重新生成/补跑）、`report_template:read/write`（**只声明不默认授权**，页面在「系统管理」下）。
-    新页面 `sys.report_template`（`/system/report-template`），菜单 sort=99。
+    新页面 `sys.report_template`（`/system/report-template`），菜单 **sort=100**（后续 `sys.ledger_setting` 取 99、`sys.perm` 取 101）。
   - **页面可见性唯一判定**：`report/access.py`（本人 / 管理员 / `view:all` / 组长看本组）；
     越权一律 **404**，不暴露存在性。
 - **单部门单租户**：只服务一个运维部门，**只有一张部门级运维日历**（管理员与组长维护同一张表，不存在多组口径冲突）
@@ -383,7 +386,7 @@ node devcheck.mjs /src/views/x.vue # 单个页面编译检查
 
 ```bash
 cd backend
-python3 -m pytest tests -q -m "not mysql"                    # 全量（SQLite 内存库），当前 1145 例，其中 2 例失败是 **Windows 平台既有问题**（`test_file_download` 的 chmod，与业务无关，需在 Linux 容器复核，见下方「Linux 一致性验证」）
+python3 -m pytest tests -q -m "not mysql"                    # 全量（SQLite 内存库），当前 2388 例，其中 3 例失败是**既有问题**：`test_api_sweep::test_07_reports_flow`（用例仍传 `report_type`/`scope_type`，被 reports 入参 `extra="forbid"` 拒成 422）+ `test_file_download` 两个 chmod 用例（Windows 不实现 POSIX 权限，与业务无关，需在 Linux 容器复核，见下方「Linux 一致性验证」）
 TEST_DB_NAME=dsj_t_it python3 -m pytest tests -q -m mysql    # 真实 MySQL 用例，当前 27 passed / 1 skipped（条件跳过）
 ```
 
@@ -498,6 +501,17 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 > 两个 pytest 进程同时跑会互相把表删掉，表现为 `OperationalError` / `ProgrammingError` 的假失败。
 > 看到莫名其妙的 SQL 错误时，先确认没有别的 pytest 在后台跑。
 > 前后端联调前先跑 `TEST_DB_NAME=dsj_t_it python3 -m pytest tests/test_api_sweep.py tests/test_ops_api_sweep.py -q`，能覆盖"前端调用了但后端没有 / 后端 500 / 表漏建"这类问题。
+
+**docs/31 动态台账（P0–P4 已实施，2026-12-14 收尾）**——**新增 6 个文件共 156 例 + 1 个攻击用例库扩充**：
+- `test_dynamic_ledger_settings.py`（40）**定义层**：CRUD / 列映射整体替换 / 同宿主内 `code` 唯一 / 静态校验（`visible=0` 必须 `none`、`like` 仅限 `str`、kind 封闭集）/ 上限夹取（`min(max_rows,5000)`）/ 审计 `target_type="ledger_dynamic"` / `mark_verified` / **改 `sql_text` 或 `ds_id` 即清空 `last_verified_*`**
+- `test_dynamic_ledger_query.py`（39）**查询引擎**：筛选值一律参数化（值不进 SQL 文本）/ 列名只从 `alias` 白名单取 / 日期**半开区间** `[from, to+1d)` / `LIKE` 转义字面量按方言 / `_build_final_sql` 是全模块唯一拼 `LIMIT` 处 / `COUNT(*)` 仅在 `with_total` 时执行且失败降级 `count_skipped` / **试跑永不 500**（`200 + ok:false + error_code`）/ 排序与分页边界
+- `test_dynamic_ledger_routes.py`（21）**路由**：`/settings/verify` 先于 `/settings/{def_id}`、宿主 base 下 `/tabs` 先于 `build_router(spec)` 的 `/{row_id}`、跨宿主 `code` 一律 404（不暴露存在性）、`/tabs` 鉴权继承宿主页面码
+- `test_dynamic_ledger_export.py`（18）**导出**：6 种 kind 写格、`str`/`bool` 强制 `number_format='@'`、`datetime` 不换算时区、超 `min(max_rows,10000)` 直接 422（不静默截断）、源码扫描守"不许另写导出 SQL"
+- `test_dynamic_ledger_settings_view.py`（15）**配置页契约**：解析 `buildPayload()` / `colPayload()` 的键与 schema 逐项比对、**未试跑时保存禁用**、端到端 `verify → create → tabs → rows`
+- `test_dynamic_ledger_tabs_view.py`（23）**查看端契约 + 端到端**：Tab 顺序（`items[0]` 恒为宿主）、`?tab=` 同步、空态不渲染 `el-tabs`、`/tabs` 失败只降级附加功能、动态 Tab 无任何写入口、**面板 `:ref` 不许写内联箭头**（每次 patch 新引用 → 死循环）、筛选 JSON 三种形状、数据源停用只坏自己那张 Tab（409）其余照常
+- `test_adapter_readonly.py`（161）**攻击用例库**：31 条必须放行 / 64 条必须拦截，含 docs/31 §4.2 全部实测绕过样本（CTE 套写、`nextval`、引号包裹函数、`/*!` 可执行注释）
+- `test_access_catalog.py::TestLedgerDynamicCatalog` **反向金丝雀**：`PAGES` / `DEFAULT_NAV` 出现任何 `dl_` 前缀即红（守"动态台账没有页面码也没有菜单"）
+
 新增测试请按模块前缀命名，禁止改他人已有断言。
 
 ---
@@ -563,7 +577,7 @@ dsj-helper/
 | `ops` | `ops_calendar/ops_holiday_import/ops_leave_request/ops_duty_shift/category_owner` | `/calendar*`, `/leaves*`, `/duty-shifts*`, `/directory*`, `/categories/{id}/owners`（值班**整天无班次**，无 `/duty-config`）<br>**公共函数**（供 alert 通知链）：`leave_service.is_on_leave(uid, at=None, db=None)`、`duty_service.on_duty_user_ids(day=None, db=None)`、`directory_service.owner_chain(resource_id, *, db=None, day=None)` |
 | `importer` | `import_job` | `/imports*`（异步导入：台账 500MB / 节假日）<br>**按 `biz_type` 分派（`adapters.py`）**：`ImportAdapter` 协议（`biz_type` / `action_code` / `open` / `iter_rows` / `parse_row`）+ `ResourceAdapter`（仅转发 `resource_service`，行为零变化）+ `ADAPTERS` 注册表 + `register_adapter()` / `get_adapter()`。<br>`_run_claimed()` 只做调度（进度/取消/失败明细），解析交给适配器；`create_job` 白名单与鉴权码均由 `ADAPTERS` 驱动。**新增导入业务 = 注册一个适配器，禁止再在 `_run_claimed` 里写 `if biz_type == ...` 分支**；`worker/importer.py` 与 `importer/router.py` 不需要改。 |
 | `ledger` | `ledger_delivery`（下发台账主表）+ `ledger_delivery_task`（1:N 关联表）——**由 `specs/` 各台账自带**，框架本身无表 | `/ledger/meta/{code}`（渲染元数据）、`/ledger/specs`（台账目录），以及**按 `SPECS` 逐台账自动生成**的 `/ledger/<code>` 全套接口（12 个：列表/详情/增改删/template/import/export/task-options/{id}/tasks/bulk-link）。<br>**台账平台化框架（docs/23a，S1+S2 已实施）**：`spec.py`（`FieldDef`/`LedgerSpec`/`TaskLinkSpec`，7 种可编辑 `kind` 封闭集，`link/multilink` 仅作派生列）、`schemas_base.py`（按 spec 动态生成入参模型，**强制 `extra="forbid"`**；`kind=date` 挂 `_date_truncator` **把带时分的入参截断为当日**，不报错）、`service_base.py`（通用 CRUD/筛选/排序/分页/序列化/审计，`coerce_value()` 是建改导入筛选**四入口唯一归一**，时间列一律 `local_day_start_utc()`；`serialize_many()` **自动补** `tasks/task_count/task_dead_count` 与 `{field}_on` 业务自然日）、`router_base.py`（`build_router()` 工厂，**静态路径恒定先于 `{id}`** + `verify_route_order()` 自检）、`excel.py`（spec 驱动导出）、`import_adapter.py` / `import_service.py`（表头乱序匹配、缺必填列整份 422、逐行 savepoint、`parse_row` **只返回 `{ok,error}` 绝不抛异常**）、`task_link.py`（挂接上限取 `spec.task_link.limit`，**不做全局常量**）。`specs/__init__.py` 的 `SPECS` 登记台账；`ledger/router.py` 的 `_register_adapters()` 自动把 `SPECS` 批量注册进 `importer.ADAPTERS`（注册点必须在 router，放 `import_adapter.py` 顶部会循环导入）**⚠️ worker 进程不加载 router，必须自己补注册**：`app/worker/__main__.py` 的 `_register_import_adapters()` 会 `import app.modules.ledger.router` 触发模块级注册；漏了这一步时 api 提交导入返回 202、worker 却报「暂不支持的导入类型：ledger_delivery」，作业全部 failed（v1.0.14 踩过）。**新增任何"注册点在 router 模块级"的适配器都要同样检查 worker 侧。**。<br>**已装台账**：`ledger_delivery`（下发台账，docs/23，迁移 `0015`）。<br>**前端**：唯一通用页 `web/src/views/ledger/LedgerPage.vue`（`props: { code }`，列/表单/筛选全部由 `GET /ledger/meta/{code}` 驱动）+ `LedgerFilterBar` / `LedgerFormDrawer` / `LedgerTaskPicker` / `LedgerImportDialog` + `api/ledger.ts`。**后续新增台账只需一行路由复用 `LedgerPage`，不要写包装组件**。 |
-| `ledger_dynamic` | `ledger_dynamic_def`（台账定义，含 `host_ledger_code`）+ `ledger_dynamic_col`（列映射）——迁移 `0021` | `/ledger/dynamic/settings*`（配置端：列表 / 详情 / 新建 / 更新 / 删除 / `verify` 试跑 / `hosts`）+ **每个宿主 base 下** `/ledger/{base}/tabs`、`/ledger/{base}/dynamic/{code}/rows`、`/ledger/{base}/dynamic/{code}/export`<br>**动态台账（docs/31：管理员配一条只读 SQL → 变成某个已有台账页面里的一个 Tab）**：<br>🔴 **它不是"又一张台账"，绝不进 `ledger.spec.SPECS`**：无物理表、无导入/编辑/删除、无菜单、无页面码；塞进 SPECS 会凭空多出一整套 CRUD 接口与菜单项（D1/D3）。<br>⚠️ **可见性完全继承宿主台账页面**：`host_ledger_code` 的值域是 `REGISTRY` 里的 `LedgerSpec.code`（**不是一张表、不能做外键**），查看端鉴权用 `require_page(host.page_key)`、导出用宿主的 `<spec>:export`；路径里的 `{base}` 决定鉴权常量，`code` 再校验 `def.host_ledger_code == 当前宿主`，不匹配一律 404（不暴露存在性）。<br>⚠️ **只读硬承诺**：保存与执行都过 `adapters.base.assert_readonly_sql()`（P0 已补 CTE 放行 / 函数黑名单 / `/*!` / 引号包裹），只允许 `SELECT` / `WITH` 开头（**不认 SHOW/DESC**）；值一律驱动参数化，列名只从白名单 `alias` 取并 `quote_ident`。<br>⚠️ **两处口径钉死**：`visible=0` 的列 `filter_mode` 必须 `none`（否则出现"看不见的筛选条件"，422 `DYNAMIC_LEDGER_HIDDEN_FILTER`）；`like` 只能配在 `str` 列。行数上限：列表生效 `min(max_rows, 5000)`、导出 `min(max_rows, 10000)`（**不复用** `ledger.EXPORT_MAX_ROWS=50000`）。<br>⚠️ 数据源被引用时**删除拦截** 409 `DATASOURCE_IN_USE_BY_LEDGER`（无物理外键，服务层查）。<br>⚠️ 路由顺序：`/settings/verify` 必须早于 `/settings/{def_id}`；宿主 base 下的 `/tabs` 必须**先于** `build_router(spec)` 的 `/{row_id}` 注册，否则 `GET /ledger/delivery/tabs` 被当 int 解析 → 422。<br>**前端**：配置页 `views/system/LedgerSettingView.vue`（`/system/ledger-settings`，P1 仅占位）；查看端**不新增路由**，动态台账是既有台账页里的 Tab（P4 改 `LedgerPage.vue`）。<br>**模块文件**：`models.py` / `schemas.py`（全部 `extra="forbid"`）/ `constants.py`（kind 6 种封闭集、上限、编码规则）/ `config_service.py`（定义 CRUD + 列整体替换 + 校验 + 审计 `target_type="ledger_dynamic"`）；`query_service.py`（P2：`_build_final_sql` 唯一拼 LIMIT / 参数化筛选 / 半开日期区间 / LIKE 转义 / 错误分类 / 试跑永不 500）/ `export_service.py`（6 kind 写格，`str`·`bool` 强制 `number_format='@'`，`datetime` **不换算时区**）/ `router_settings.py`（7 接口）/ `router_host.py`（`build_host_router(spec)`）。<br>**P2 硬约束**：`COUNT(*)` 只在 `with_total=true` 时执行、失败降级 `count_skipped`；`LIMIT` 参数一律 `min(page_size, effective_max_rows)`，导出一律 `min(max_rows, 10000)` 且超限 422 **不静默截断**。 |
+| `ledger_dynamic` | `ledger_dynamic_def`（台账定义，含 `host_ledger_code`）+ `ledger_dynamic_col`（列映射）——迁移 `0021` | `/ledger/dynamic/settings*`（配置端：列表 / 详情 / 新建 / 更新 / 删除 / `verify` 试跑 / `hosts`）+ **每个宿主 base 下** `/ledger/{base}/tabs`、`/ledger/{base}/dynamic/{code}/rows`、`/ledger/{base}/dynamic/{code}/export`<br>**动态台账（docs/31：管理员配一条只读 SQL → 变成某个已有台账页面里的一个 Tab）**：<br>🔴 **它不是"又一张台账"，绝不进 `ledger.spec.SPECS`**：无物理表、无导入/编辑/删除、无菜单、无页面码；塞进 SPECS 会凭空多出一整套 CRUD 接口与菜单项（D1/D3）。<br>⚠️ **可见性完全继承宿主台账页面**：`host_ledger_code` 的值域是 `REGISTRY` 里的 `LedgerSpec.code`（**不是一张表、不能做外键**），查看端鉴权用 `require_page(host.page_key)`、导出用宿主的 `<spec>:export`；路径里的 `{base}` 决定鉴权常量，`code` 再校验 `def.host_ledger_code == 当前宿主`，不匹配一律 404（不暴露存在性）。<br>⚠️ **只读硬承诺**：保存与执行都过 `adapters.base.assert_readonly_sql()`（P0 已补 CTE 放行 / 函数黑名单 / `/*!` / 引号包裹），只允许 `SELECT` / `WITH` 开头（**不认 SHOW/DESC**）；值一律驱动参数化，列名只从白名单 `alias` 取并 `quote_ident`。<br>⚠️ **两处口径钉死**：`visible=0` 的列 `filter_mode` 必须 `none`（否则出现"看不见的筛选条件"，422 `DYNAMIC_LEDGER_HIDDEN_FILTER`）；`like` 只能配在 `str` 列。行数上限：列表生效 `min(max_rows, 5000)`、导出 `min(max_rows, 10000)`（**不复用** `ledger.EXPORT_MAX_ROWS=50000`）。<br>⚠️ 数据源被引用时**删除拦截** 409 `DATASOURCE_IN_USE_BY_LEDGER`（无物理外键，服务层查）。<br>⚠️ 路由顺序：`/settings/verify` 必须早于 `/settings/{def_id}`；宿主 base 下的 `/tabs` 必须**先于** `build_router(spec)` 的 `/{row_id}` 注册，否则 `GET /ledger/delivery/tabs` 被当 int 解析 → 422。<br>**前端**：配置页 `views/system/LedgerSettingView.vue`（`/system/ledger-settings`：左树按宿主分组 + 基本信息 / 查询语句与试跑 / 列映射三卡片，**未试跑不许保存**）；查看端**不新增路由**，动态台账是既有台账页里的 Tab：`views/ledger/LedgerPage.vue` 只做 Tab 容器（`?tab=` 同步、`/tabs` 失败只降级附加功能），内置台账原内容原样在 `components/LedgerBuiltinPane.vue`，动态 Tab 是 `components/DynamicLedgerTable.vue`（只读：查询/重置/刷新/导出，列与筛选全由 `/tabs` 下发）；查看端接口在 `api/ledgerTabs.ts`（**与配置端 `api/ledgerDynamic.ts` 分文件**，防业务页 import 到写方法）。<br>**模块文件**：`models.py` / `schemas.py`（全部 `extra="forbid"`）/ `constants.py`（kind 6 种封闭集、上限、编码规则）/ `config_service.py`（定义 CRUD + 列整体替换 + 校验 + 审计 `target_type="ledger_dynamic"`）；`query_service.py`（`_build_final_sql` 唯一拼 LIMIT / 参数化筛选 / 半开日期区间 / LIKE 转义 / 错误分类 / 试跑永不 500）/ `export_service.py`（6 kind 写格，`str`·`bool` 强制 `number_format='@'`，`datetime` **不换算时区**）/ `router_settings.py`（7 接口）/ `router_host.py`（`build_host_router(spec)`）。<br>**查询硬约束**：`COUNT(*)` 只在 `with_total=true` 时执行、失败降级 `count_skipped`；`LIMIT` 参数一律 `min(page_size, effective_max_rows)`，导出一律 `min(max_rows, 10000)` 且超限 422 **不静默截断**。 |
 | `task` | `task/task_alert/task_version/task_member/task_edit_lock/task_edit_log/task_comment/task_activity/task_share/task_progress/**task_subtask**/**task_problem_review**/**task_category**`（旧 `task_template` 已删除） | `/tasks*`（含 `/tasks/recognize-image`、`/tasks/from-image`、`/tasks/flow-meta`、`/tasks/ai-draft`）, `/shares/{id}`, `/public/shares/*`<br>**任务分类（docs/22，第 10 轮）**：`GET/POST /task-categories`、`GET/PUT/PATCH/DELETE /task-categories/{id}`、`GET /task-categories/{id}/render`、`POST /task-categories/{id}/reset`、`GET /task-categories/stats`、`POST /task-categories/ai-draft`（**静态子路径 `stats`/`ai-draft` 必须排在 `/{id}` 之前**）；`POST /tasks/ai-draft`（建单弹窗一句话起稿，**必须排在 `/tasks/{id}` 之前**）；`POST /tasks/{id}/category`（变更分类，权限 `task.meta_edit`）；列表支持 `?category_id=`、`?category_type=ops|project`（**旧参数 `?category=` 已不再受理，传了也忽略，见 §5.21**）<br>**运维流程 8 个动作**：`POST /tasks/{id}/receive|assign|start|submit|confirm|reject|reopen|cancel`，另加 `POST /tasks/{id}/progress`（补记）、`PATCH /tasks/{id}/problem`（改问题描述+附件）、`GET /tasks/{id}/flow`、`GET /tasks/{id}/progress`；**实施步骤（docs/19）**：`GET/POST /tasks/{id}/subtasks`、`POST /tasks/{id}/subtasks/ai-split`、`PATCH/DELETE /tasks/{id}/subtasks/{sid}`；**AI 评审问题描述（docs/19 §3.7.1）**：`POST /tasks/{id}/problem-ai/review/start|answer|apply`、`DELETE /tasks/{id}/problem-ai/review/{sid}`<br>**模块文件**：`service.py`（`OPS_TRANSITIONS` 7 态 / `LEGACY_TRANSITIONS` 旧 6 态 / `_ACTION_BY_PAIR` / `build_flow()` / `list_progress()`）、`flow.py`（`flow_receive/assign/start/submit/confirm/reject/reopen/cancel/add_progress`）、`problem_review.py`（AI 评审：`start/answer/apply/cancel`）、**`map_service.py`（任务导图：`build_map()` / `can_see_all_tasks()`，只读聚合不写库）**<br>**任务导图（docs/21）**：`GET /tasks/map?scope=mine|all&range=active|month|quarter|custom&start=&end=&task_type=all|ops|project&leaf_limit=30&max_tasks=500`（**必须排在 `/tasks/{task_id}` 之前**）；返回五层树（`type:→cat:→prio:→status:→task:`）+ `kpi` + 两种截断标记 |
 | `ai` | `ai_call_log` | `/system/ai-config`（GET/PUT/`POST test`）、`/system/ai-logs`（含 `/stats`、`/scenes`、`/{id}` 详情）、**`/system/ai-prompts`（docs/26：GET 列表/`{key}` 详情、PUT 保存、`POST {key}/reset`、`POST /reset-all`）**、`/tasks/{id}/ai/*`；提示词见 `prompt_registry.py`（**占位符是 `${var}`**，值存 `system_config` 的 `prompt.<key>`，**空文本=恢复默认**；界面在「AI 配置 → 提示词」tab） |
 | `file` | `file_object` | `/files*` |
@@ -979,7 +993,16 @@ dsj-helper/
       **新台账漏了会红**。
     - **验收闸门 G1–G7**（docs/23a §14）：其中 **G1「一张台账不写任何业务代码也能跑通全流程」** 是约定成立的核心证明，
       G1 不过说明抽象不到位，不许合入。
-
+    - **显式例外：动态台账（docs/31）不是"又一张台账"**（风险 R9 正式登记，2026-12-14 随 docs/31 v1.4 定稿）。
+      它**不进 `ledger.spec.SPECS`**：没有物理表、没有导入/编辑/删除/审批、没有自己的页面码与菜单。
+      `ledger_dynamic_def` 只存"一条只读 SQL + 列映射 + 挂到哪个宿主"；查看端鉴权完全由宿主派生
+      （`require_page(host.page_key)` + 宿主的 `<spec>:export`），路由挂在宿主 base 下
+      （`/ledger/{base}/tabs`、`/ledger/{base}/dynamic/{code}/rows`、`/ledger/{base}/dynamic/{code}/export`）。
+      **理由是框架的前提不成立**：7 步 SOP 假设"一张台账 = 一张有 CRUD 能力的业务表"，而动态台账是**只读投影**，
+      套进框架会凭空多出一整套写接口与菜单项（D1/D3 直接破功）。
+      **边界（越界就转正）**：某张动态台账一旦需要新建/编辑/导入/挂接任务/审批，它就**不再是**动态台账，
+      必须按上面 7 步装成真 `LedgerSpec`；**禁止**给动态台账补写能力、也**禁止**用"动态台账"承载需要写库的业务。
+    
 24. **浏览器桌面通知（第 12 轮，无迁移）**：站内信只有顶栏铃铛红点、且未读数轮询**在页面隐藏时暂停** →
     人不在这个标签页就完全收不到预警/派单。现补一层 **Web Notifications**，前端实现 `web/src/utils/browserNotify.ts` + `DefaultLayout.vue`。
     - **纯前端能力，后端零改动**：数据源就是已有的 `GET /notifications?unread_only=true`，**不新增表、不加推送通道**（内网 HTTP 无 Service Worker 推送条件）。
