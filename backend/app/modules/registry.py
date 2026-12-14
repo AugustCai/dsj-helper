@@ -38,6 +38,11 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     # 每张台账的全部 12 个接口 + `GET /ledger/meta/{code}` 都由工厂生成，
     # **静态子路径（template/import/export/task-options/bulk-link）由工厂保证先于 `{id}`**，
     # 因此新增台账**无需改本文件**（AGENTS.md 路由约定在框架层一次性解决）。
+    # ---- 动态台账配置端（docs/31 §7.1 A 组）----
+    # 必须排在 `ledger.router` **之前**：`/ledger/dynamic/settings/verify` 是静态路径，
+    # 同前缀下"静态在前"是本项目的固定写法（查看端的 `/tabs` 与 `rows/export` 挂在各宿主
+    # base 下，由 `ledger.router._mount_all()` 保证先于框架的 `/{row_id}`）。
+    ("app.modules.ledger_dynamic.router_settings", "router", "/api/v1", "ledger-dynamic"),
     ("app.modules.ledger.router", "router", "/api/v1", "ledger"),
     # ---- 告警事件（批次层，docs/06 §4.0）----
     ("app.modules.alert.event_router", "router", "/api/v1", "alert-event"),

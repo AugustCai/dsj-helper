@@ -9,6 +9,12 @@
 1. 合法巡检 SQL / 系统表查询 / SHOW 必须放行（不能误伤）；
 2. 一切写数据、改结构、写文件、加锁、多语句必须拒绝；
 3. 适配器在真正执行前对每条 SQL 再生效一次（不依赖子类自觉调用）。
+
+**v1.13（docs/31 P0）新增 4 类实测绕过**，本文件同时是它们的"攻击用例库"：
+- T1：CTE（`WITH`）合法只读被误杀 → 现放行；`WITH ... DELETE/INSERT` 仍拦；
+- T2：写副作用函数（`nextval/setval/pg_terminate_backend/...`）曾整类漏网 → 现补函数黑名单；
+- T2'：引号包裹函数名 `"nextval"('s')` / `` `nextval`('s') `` 曾绕过黑名单 → 现两阶段扫描；
+- T5：MySQL 可执行注释 `/*!...*/` 曾因"剔完注释 body 为空 → 直接放行"漏网 → 现剔注释前就拒绝。
 """
 from __future__ import annotations
 
@@ -41,6 +47,24 @@ ALLOWED = [
     "SELECT 1 /* update 一下 */ FROM t",
     # 子查询起步
     "(SELECT MAX(id) FROM t)",
+    # ---- CTE（docs/31 D2：用户已拍板支持）----
+    "WITH t AS (SELECT 1) SELECT * FROM t",
+    "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT n FROM t",
+    "WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT * FROM b",
+    "WITH a AS (SELECT * FROM (SELECT 1 AS x) y) SELECT * FROM a WHERE x IN (SELECT 1)",
+    "with lower_case as (select 1) select * from lower_case",
+    # 集合运算：顶层第二个 SELECT 只允许跟在 UNION/INTERSECT/EXCEPT 之后
+    "WITH x AS (SELECT 1) SELECT 1 AS v UNION ALL SELECT 2",
+    "WITH t AS MATERIALIZED (SELECT 1) SELECT * FROM t",
+    # 嵌套两层的 CTE
+    "WITH outer_cte AS (WITH inner_cte AS (SELECT 1 AS x) SELECT * FROM inner_cte) SELECT * FROM outer_cte",
+    # 业务表里真有叫 search_path / sleep_seconds 的列，不能误拦
+    "SELECT * FROM search_path",
+    "SELECT sleep_seconds FROM t",
+    # 引号标识符里的词不是关键字（PG 双引号 = 标识符）
+    'SELECT "delete", "update", "create" FROM t',
+    # 字符串字面量里出现函数名不算调用
+    "SELECT 1 FROM t WHERE note = 'nextval('",
 ]
 
 # ---------------------------------------------------------------- 写：必须拒绝
@@ -77,7 +101,52 @@ BLOCKED = [
     # 首关键字不是读
     "WITH x AS (SELECT 1) DELETE FROM t",
     "EXPLAIN ANALYZE DELETE FROM t",
+    # ---- CTE 之后挂写语句（T1 不能放过头）----
+    "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+    "WITH x AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x",
+    "WITH x AS (SELECT 1) UPDATE t SET a = 1",
+    "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+    "WITH x AS (SELECT 1) SELECT 1; DROP TABLE t",
+    "WITH x AS (SELECT 1) SELECT 1 SELECT 2",
+    "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE",
+    # ---- T5：MySQL 可执行注释（源库会执行注释里的语句）----
+    "/*!50000 UPDATE t SET a = 1*/",
+    "/*!40101 SET @a = 1*/",
+    "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x'*/",
+    "SELECT /*!50000 SLEEP(5)*/ 1",
+    # 原文非空但剔完注释为空 → 拒绝（旧实现直接 return，是上面绕过的成因）
+    "-- 只是一行注释",
+    "/* 没有任何语句 */",
+    "  \n -- x\n",
+    # ---- T2：写副作用 / 读服务器文件 / 拖死连接的函数 ----
+    "SELECT nextval('s')",
+    "SELECT setval('s', 100)",
+    "SELECT pg_terminate_backend(123)",
+    "SELECT pg_cancel_backend(123)",
+    "SELECT pg_reload_conf()",
+    "SELECT pg_rotate_logfile()",
+    "SELECT pg_read_file('/etc/passwd')",
+    "SELECT pg_read_binary_file('/etc/passwd')",
+    "SELECT pg_ls_dir('.')",
+    "SELECT pg_sleep(10)",
+    "SELECT lo_import('/etc/passwd')",
+    "SELECT lo_export(1, '/tmp/x')",
+    "SELECT lo_unlink(1)",
+    "SELECT * FROM dblink('dbname=x', 'SELECT 1') AS t(a int)",
+    "SELECT dblink_exec('dbname=x', 'DROP TABLE t')",
+    "SELECT LOAD_FILE('/etc/passwd')",
+    "SELECT BENCHMARK(1000000, MD5('x'))",
+    "SELECT SLEEP(10)",
+    # schema 限定同样要拦
+    "SELECT pg_catalog.nextval('s')",
+    # ---- T2'：引号包裹函数名 ----
+    'SELECT "nextval"(\'s\')',
+    "SELECT `nextval`('s')",
+    'SELECT pg_catalog."nextval"(\'s\')',
+    "SELECT `load_file`('/etc/passwd')",
+    'SELECT "pg_terminate_backend"(123)',
 ]
+
 
 
 class TestReadonlyGate:
@@ -150,6 +219,185 @@ class TestProbeGuardsEvenIfSubclassForgets:
         adapter.templates = lambda ds: {"estimate_sql": "SELECT 1 FROM {evil_field}"}
         with pytest.raises(ValueError):
             adapter._validate(_req({"templates": {"estimate_sql": "SELECT 1 FROM {evil_field}"}}))
+
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            # T5：整条都是可执行注释（旧实现剔完注释 body 为空 → 直接放行）
+            "/*!50000 UPDATE `s`.`t` SET a = 1*/",
+            # T1 不能放过头：CTE 之后挂写语句
+            "WITH x AS (DELETE FROM `s`.`t` RETURNING *) SELECT * FROM x",
+            # T2'：引号包裹函数名
+            'SELECT "nextval"(\'seq\')',
+        ],
+    )
+    def test_dangerous_sql_never_reaches_source(self, sql):
+        adapter = _RecordingAdapter()
+        adapter.build_queries = lambda req: ([sql], {"result_keys": ["value"]})
+        res = adapter.probe(_req())
+        assert res.ok is False
+        assert res.error_type == "unsupported"
+        assert adapter.executed == [], "被拦下的 SQL 绝不能到达源库"
+
+
+# ====================================================================== docs/31 P0 · 闸门加固
+class TestT1CteReadonly:
+    """D2：`WITH`（CTE）是合法只读语句，**必须放行**——旧实现按首关键字直接误杀。
+
+    边界靠**括号深度**判"顶层查询主干"，不能靠正则数 SELECT（CTE 体里的 SELECT 也是 SELECT）。
+    """
+
+    def test_cte_was_false_positive(self):
+        assert_readonly_sql("WITH t AS (SELECT 1) SELECT * FROM t")
+        assert_readonly_sql("WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT * FROM b")
+
+    def test_top_level_select_count_ignores_cte_body(self):
+        from app.adapters.base import _top_level_tokens
+
+        assert _top_level_tokens("WITH a AS (SELECT 1) SELECT * FROM a").count("select") == 1
+        # 三层嵌套：内层 SELECT 全在括号里，不计入顶层
+        deep = "WITH a AS (SELECT * FROM (SELECT 1 FROM (SELECT 2) x) y) SELECT 1"
+        assert _top_level_tokens(deep).count("select") == 1
+        # 反例：`WITH ... DELETE` 没有查询主干
+        assert "select" not in _top_level_tokens("WITH a AS (SELECT 1) DELETE FROM t")
+
+    def test_unbalanced_parens_rejected(self):
+        with pytest.raises(AdapterError):
+            assert_readonly_sql("WITH a AS (SELECT 1 SELECT * FROM a")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+            "WITH x AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x",
+            "WITH x AS (SELECT 1) DELETE FROM t",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "WITH x AS (SELECT 1) SELECT 1 SELECT 2",  # 拼接第二条主干
+        ],
+    )
+    def test_write_or_second_statement_blocked(self, sql):
+        with pytest.raises(AdapterError) as ei:
+            assert_readonly_sql(sql)
+        assert "只读保护" in ei.value.message
+
+
+class TestT2UnsafeFunctions:
+    """写副作用 / 读服务器文件 / 拖死连接的函数：**函数名**不在关键字清单里，旧实现整类漏网。"""
+
+    @pytest.mark.parametrize(
+        "name,call",
+        [
+            ("nextval（PG 序列自增，事务外持久副作用）", "nextval('s')"),
+            ("setval（PG 序列赋值）", "setval('s', 100)"),
+            ("pg_terminate_backend（杀会话）", "pg_terminate_backend(123)"),
+            ("pg_cancel_backend（取消查询）", "pg_cancel_backend(123)"),
+            ("pg_reload_conf（改配置）", "pg_reload_conf()"),
+            ("pg_rotate_logfile（转日志）", "pg_rotate_logfile()"),
+            ("pg_read_file（读服务器文件）", "pg_read_file('/etc/passwd')"),
+            ("pg_ls_dir（列服务器目录）", "pg_ls_dir('.')"),
+            ("pg_sleep（拖死连接）", "pg_sleep(10)"),
+            ("lo_import（大对象写文件）", "lo_import('/etc/passwd')"),
+            ("dblink（外部连接可写别的库）", "dblink('dbname=x', 'SELECT 1')"),
+            ("load_file（MySQL 读服务器文件）", "LOAD_FILE('/etc/passwd')"),
+            ("benchmark（压测）", "BENCHMARK(1000000, MD5('x'))"),
+            ("sleep（拖死连接）", "SLEEP(10)"),
+        ],
+    )
+    def test_blocked(self, name, call):
+        with pytest.raises(AdapterError) as ei:
+            assert_readonly_sql(f"SELECT {call}")
+        assert "只读保护" in ei.value.message, name
+
+    def test_schema_qualified_still_blocked(self):
+        with pytest.raises(AdapterError):
+            assert_readonly_sql("SELECT pg_catalog.nextval('s')")
+
+    def test_non_call_column_names_not_blocked(self):
+        # 列名里含函数名但不构成调用
+        assert_readonly_sql("SELECT sleep_seconds, last_benchmark_id FROM t")
+        assert_readonly_sql("SELECT 1 FROM t WHERE note = 'nextval('")
+
+
+class TestT2QuotedFunctionName:
+    """T2'：`"nextval"('s')` / `` `nextval`('s') `` ——旧实现一处被当字符串剔除、一处被反引号隔断黑名单。"""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT "nextval"(\'s\')',
+            "SELECT `nextval`('s')",
+            'SELECT pg_catalog."nextval"(\'s\')',
+            'SELECT "pg_terminate_backend"(123)',
+            "SELECT `load_file`('/etc/passwd')",
+        ],
+    )
+    def test_blocked(self, sql):
+        with pytest.raises(AdapterError):
+            assert_readonly_sql(sql)
+
+    def test_quoted_identifier_that_is_keyword_word_allowed(self):
+        """反向用例：双引号里是**列名**时不能一律当危险（`SELECT "delete" FROM t` 必须放行）。"""
+        assert_readonly_sql('SELECT "delete" FROM t')
+        assert_readonly_sql('SELECT "update", "create" FROM t')
+
+
+class TestT5ExecutableComment:
+    """T5：MySQL 可执行注释 `/*!...*/` —— 源库会执行注释里的语句。"""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "/*!50000 UPDATE t SET a = 1*/",
+            "/*!40101 SET @a = 1*/",
+            "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x'*/",
+            "SELECT /*!50000 SLEEP(5)*/ 1",
+        ],
+    )
+    def test_executable_comment_blocked(self, sql):
+        with pytest.raises(AdapterError) as ei:
+            assert_readonly_sql(sql)
+        assert "/*!" in ei.value.message
+
+    @pytest.mark.parametrize("sql", ["-- 只是一行注释", "/* 没有任何语句 */", "  \n -- x\n"])
+    def test_comment_only_statement_blocked(self, sql):
+        """原文非空、剔完注释为空 → 拒绝（旧实现 `if not body: return` 是绕过的成因）。"""
+        with pytest.raises(AdapterError) as ei:
+            assert_readonly_sql(sql)
+        assert "只读保护" in ei.value.message
+
+    def test_blank_sql_still_allowed(self):
+        """真空语句（不会发给源库）保持静默放行，不要误伤。"""
+        assert_readonly_sql("")
+        assert_readonly_sql("   \n\t ")
+
+    def test_comment_containing_exec_marker_in_string_is_fine(self):
+        assert_readonly_sql("SELECT 1 FROM t WHERE note = '/*!'")
+
+
+class TestDocs31AcceptanceBypasses:
+    """docs/31 §4.2 实测的绕过样本（A4 验收）——一条都不能回退。"""
+
+    @pytest.mark.parametrize(
+        "label,sql,allowed",
+        [
+            ("T1 合法 CTE 曾被误杀（D2）", "WITH t AS (SELECT 1) SELECT * FROM t", True),
+            ("T2 PG 序列自增", "SELECT nextval('s')", False),
+            ("T2 PG 序列赋值", "SELECT setval('s', 100)", False),
+            ("T2 杀会话", "SELECT pg_terminate_backend(123)", False),
+            ("T5 整条可执行注释", "/*!50000 UPDATE t SET a=1*/", False),
+            ("T5 尾部可执行注释写文件", "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x'*/", False),
+            ("T2' 双引号包裹函数", 'SELECT "nextval"(\'s\')', False),
+            ("T2' 反引号包裹函数", "SELECT `nextval`('s')", False),
+        ],
+    )
+    def test_docs_31_sample(self, label, sql, allowed):
+        if allowed:
+            assert_readonly_sql(sql)
+            return
+        with pytest.raises(AdapterError) as ei:
+            assert_readonly_sql(sql)
+        assert "只读保护" in ei.value.message, label
 
 
 class TestAdaptersShareGate:

@@ -215,6 +215,17 @@ PAGES: list[PageDef] = [
     # 运行日志（docs/25 P3）：按 trace_id 查后端运行日志/异常堆栈，**默认只 admin**
     # （含内部堆栈与库表名，给组长等于把生产内部结构摊开）
     PageDef("sys.log", "系统日志", "system", "/system/logs", "sys-logs", "系统管理", "Document"),
+    # 台账设置（docs/31）：动态台账的**配置端**页面（`/system/ledger-settings`）。
+    # ⚠️ 它只管"配不配得出台账"，**不是动态台账的查看入口**：查看端没有页面/菜单/页面码，
+    #    可见性完全继承宿主台账页面（`LedgerSpec.page_key`）——这是用户定案 D3，
+    #    `tests/test_access_catalog.py::TestLedgerDynamicCatalog::test_dynamic_ledger_has_no_page_or_menu`
+    #    是这条口径的反向金丝雀（将来有人"顺手"给动态台账加页面码，它必须红）。
+    # ⚠️ **`module` 必须是 `"system"`（不是 docs/31 §6.2 草案里的 `ledger_dynamic`）**：
+    #    `_is_sys_menu_code()` 与 `test_default_grants_cover_expected_pages` 都按 `module == "system"`
+    #    判"这是系统页"。写成 `ledger_dynamic` 会同时出现两个错误：
+    #    ① 菜单码 `menu:sys.ledger_setting` 被当成业务码**默认授给 leader/operator**（越权门禁被绕过）；
+    #    ② 页面被要求出现在内置角色默认授权里（契约测试红），但它是管理员专属页。
+    PageDef("sys.ledger_setting", "台账设置", "system", "/system/ledger-settings", "sys-ledger-settings", "系统管理", "Tickets"),
     # ---- 权限配置（docs: 权限重构方案 §4.4）----
     # 第 17 轮：**菜单**位置移入「系统管理」分组（见 DEFAULT_NAV 的 `_leaf("sys.perm", ...)`），
     # 但**页面分组 `group` 保持 main 上的「权限配置」不变** —— 它是权限矩阵里的展示分组，
@@ -486,6 +497,14 @@ ACTIONS: list[ActionDef] = [
     _a("sys.backup.download", "下载备份", "backup:download", "sys.backup", "整库快照，含敏感数据"),
     _a("sys.backup.delete", "删除备份", "backup:delete", "sys.backup"),
     _a("sys.backup.config", "定时备份设置", "backup:config", "sys.backup"),
+    # ------------------------------------------------------------------ 台账设置（docs/31，动态台账）
+    # **只声明不授权**：4 个码全部进 `SYS_ONLY_CODES`（默认只给 admin），内置角色一个都不给。
+    # 为什么 write 必须最严：动态台账的 SQL 由管理员手写，等于"把源库任意表搬到页面上"（R6）。
+    # 查看端（业务读者）**没有**任何新码：继承宿主台账的页面码与 `<spec>:export`（D3）。
+    _a("sys.ledger_setting.read", "查看台账配置", "ledger_dynamic:read", "sys.ledger_setting", "只读", readonly=True),
+    _a("sys.ledger_setting.write", "新建 / 编辑 / 停用台账", "ledger_dynamic:write", "sys.ledger_setting", "决定源库数据能否被搬到页面上", no_default=True),
+    _a("sys.ledger_setting.delete", "删除台账定义", "ledger_dynamic:delete", "sys.ledger_setting", "列映射一并删除", no_default=True),
+    _a("sys.ledger_setting.verify", "试跑台账 SQL", "ledger_dynamic:verify", "sys.ledger_setting", "在只读闸门下执行一次 SELECT", no_default=True),
     # ------------------------------------------------------------------ 权限配置
     _a("sys.perm.grant", "角色授权编辑", "role:manage", "sys.perm", "保存后立即生效"),
     _a("sys.perm.menu_edit", "维护菜单树", "access:menu_manage", "sys.perm", "受「最后一个不可剥夺」保护"),
@@ -624,6 +643,12 @@ DEFAULT_NAV: list[MenuDef] = [
     # sort 97 由此空出，保持 98 起不动，避免影响管理员已调整过的顺序。
     # 系统日志（docs/25 P3）：「系统管理」下，紧跟 AI 配置。
     _leaf("sys.log", sort=98, group_key="menu.system"),
+    # 台账设置（docs/31）：动态台账的配置端。sort 99 = 系统日志(98) 之后、周报模板(100) 之前。
+    # ⚠️ AGENTS.md 里曾写"`menu.sys.perm` sort=99"——那是过时口径（实际是 101）。
+    #    本行取 99 时已确认无冲突；后来者不要再往 99 塞第二项。
+    # ⚠️ 可见性只看叶子自己的 `menu:sys.ledger_setting`（`build_nav` 对叶子要求"自己有权限且页面有码"），
+    #    与 `menu.system` 分组码无关；但配置端 4 个码默认只给 admin，所以侧栏只有管理员看得到。
+    _leaf("sys.ledger_setting", sort=99, group_key="menu.system"),
     # 「系统偏好」不再有独立菜单项（第 17 轮：已并入「系统设置」的第三个 Tag）。
     # 页面 `sys.pref` 仍是 `TabHiddenPageDef`（无页面码、跟随 `sys.settings`），
     # 它的操作码 `system:config`（`sys.pref.write`）继续有效。
@@ -1014,6 +1039,8 @@ _SYS_PAGE_KEYS = {
     "sys.perm",
     "sys.report_template",
     "sys.settings",
+    # 台账设置（docs/31）：动态台账配置端页面，跟其余系统页一样默认只给 admin
+    "sys.ledger_setting",
     # 数据备份（docs/29）：Tab 页，跟随 sys.settings 的宿主关系，但操作码默认只给 admin
     "sys.backup",
 }
@@ -1053,6 +1080,13 @@ SYS_ONLY_CODES: set[str] = {
     "backup:download",
     "backup:delete",
     "backup:config",
+    # 动态台账（docs/31）：配置端 4 个码**默认只给 admin**。
+    # `ledger_dynamic:write` 等于"能写一段任意只读 SQL 并从源库取数"，是数据出口的开关（R6）；
+    # 查看端不新增任何码（继承宿主台账页面），所以这 4 个码全在这张表里就够。
+    "ledger_dynamic:read",
+    "ledger_dynamic:write",
+    "ledger_dynamic:delete",
+    "ledger_dynamic:verify",
 }
 
 # 页面码默认授权（leader / operator 共同的部分）

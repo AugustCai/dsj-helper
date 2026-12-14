@@ -173,6 +173,26 @@ def delete_ds(db: Session, ds_id: int) -> None:
                 f"该数据源下还有 {used} 个资源，请先迁移或删除相关资源",
                 {"resource_count": int(used)},
             )
+    # 动态台账（docs/31 §5.1 / R5）：被引用时**拦住删除**，不留给"Tab 静默消失"。
+    # 无物理外键 → 只能服务层查；台账定义本身保留 sql_text，删了数据源就再也跑不通了。
+    try:
+        from app.modules.ledger_dynamic.models import LedgerDynamicDef
+    except ImportError:  # pragma: no cover - 未装动态台账模块时不影响数据源删除
+        LedgerDynamicDef = None  # type: ignore[assignment]
+    if LedgerDynamicDef is not None:
+        refs = (
+            db.execute(
+                select(LedgerDynamicDef.name, LedgerDynamicDef.code).where(LedgerDynamicDef.ds_id == ds_id)
+            )
+            .all()
+        )
+        if refs:
+            names = [str(r[0]) for r in refs]
+            raise conflict(
+                "DATASOURCE_IN_USE_BY_LEDGER",
+                f"该数据源还被 {len(refs)} 个动态台账使用（{'、'.join(names)}），请先改绑或删除这些台账",
+                {"ledger_count": len(refs), "ledger_names": names, "ledger_codes": [str(r[1]) for r in refs]},
+            )
     db.delete(ds)
     db.flush()
 

@@ -3,8 +3,9 @@
 设计要点：
 - **只读（硬承诺：本系统绝不写任何数据源）**：三重保证
   ① SQL 只由模板 + 标识符白名单转义生成，不拼接任意用户 SQL；
-  ② 每条要执行的语句都过 `assert_readonly_sql()`（首关键字 SELECT/SHOW/DESC、禁止 `;`、
-     禁止任何写/锁/DDL/文件/会话关键字；模板被 `dialect_json.templates` 覆盖时同样校验）；
+  ② 每条要执行的语句都过 `assert_readonly_sql()`（首关键字 SELECT/SHOW/DESC 或只读 CTE（`WITH`）、
+     禁止 `;`、禁止任何写/锁/DDL/文件/会话关键字、禁止写副作用函数、禁止 MySQL 可执行注释 `/*!`；
+     模板被 `dialect_json.templates` 覆盖时同样校验）；
   ③ 会话层强制只读（PG: `default_transaction_read_only=on` / `SET TRANSACTION READ ONLY`；
      MySQL: `SET SESSION TRANSACTION READ ONLY`），源库侧兜底拒绝写。
 - **轻**：默认用估算 + MAX(col)，尽量命中索引；COUNT(*) 仅在策略允许时执行。
@@ -369,14 +370,28 @@ def classify_error(exc: BaseException) -> str:
 # 但 SELECT 尾部可以挂写操作——`SELECT ... INTO OUTFILE/DUMPFILE`（MySQL，写服务器文件）、
 # `SELECT ... INTO 新表`（PG，建表）、`SELECT ... FOR UPDATE`（加锁）；`SHOW` 与多语句 `;` 同样可被利用。
 # 本系统承诺**绝不写数据源**，因此发往源库的每条语句都必须：
-#   ① 整条语句首关键字是 SELECT/SHOW/DESC（不允许以括号/额外语句开头）；
+#   ① 整条语句首关键字是 SELECT/SHOW/DESC（允许以括号起步的子查询），
+#      或首关键字是 `WITH`（CTE）且**顶层只有一条** SELECT/VALUES 查询主干；
 #   ② 不含 `;`（杜绝多语句）与任何写/锁/DDL/文件关键字（字符串字面量与注释先剔除再判定）；
-#   ③ 不在 MySQL 8.0 语法上依赖尾部只读子句之外的写法。
+#   ③ 不含"有写副作用 / 读服务器文件 / 拖死连接"的函数（`nextval` `pg_terminate_backend` …），
+#      **含引号包裹函数名**的写法（`"nextval"('s')` / `` `nextval`('s') ``）；
+#   ④ 不含 MySQL 可执行注释 `/*!...*/`（源库会执行注释里的语句）。
 # 这是与"会话只读（PG default_transaction_read_only / MySQL TRANSACTION READ ONLY）"并列的第二道闸，
 # 任一失效另一道仍在；**不得**为了兼容个别模板而放宽本闸门。
+#
+# v1.13（docs/31 P0，动态台账的前置硬依赖）补齐 4 类**实测绕过**，均为"闸门本身的结构性缺口"：
+# - T1 CTE：`WITH t AS (SELECT 1) SELECT * FROM t` 曾被首关键字规则**误杀**（合法只读被拦）；
+#   现按**括号深度**判"顶层查询主干"，`WITH ... DELETE/INSERT` 仍拦（关键字黑名单 + 顶层结构双保险）。
+# - T2 写副作用函数：`nextval/setval/pg_terminate_backend/...` 是**函数名**，不在关键字清单里 → 补函数黑名单。
+# - T2' 引号包裹函数名：`_sql_for_check()` 把 `"nextval"` 当字符串剔除、反引号隔断 `nextval\s*\(`
+#   → 改为**两阶段扫描**（先只剔注释与单引号字面量，保留引号标识符，跑函数黑名单）。
+# - T5 可执行注释：`/*!50000 UPDATE t SET a=1*/` 整条时剔完注释 `body` 为空 → 旧实现 `if not body: return`
+#   **直接放行**，源库却会执行注释内的 UPDATE/OUTFILE → 现在剔注释**之前**就拒绝，并收紧"空 body"口径。
 
 # 首关键字：允许 `(SELECT ...)` 这种从子查询起步的只读写法
 _READONLY_HEAD_RE = re.compile(r"^\s*\(*\s*(select|show|desc|describe)\b", re.IGNORECASE)
+# CTE 头（docs/31 D2 要求支持）：`WITH ... SELECT` 只读；`WITH ... DELETE/INSERT` 由下方结构校验 + 关键字黑名单拦
+_CTE_HEAD_RE = re.compile(r"^\s*with\b", re.IGNORECASE)
 
 _UNSAFE_SQL_WORDS = (
     # 写数据
@@ -404,27 +419,152 @@ _UNSAFE_SQL_WORDS = (
 )
 _UNSAFE_SQL_RE = re.compile("(" + "|".join(_UNSAFE_SQL_WORDS) + ")", re.IGNORECASE)
 
+# 写副作用 / 读服务器文件 / 拖死连接的函数（docs/31 T2；`_UNSAFE_SQL_WORDS` 只匹配关键字，覆盖不到函数名）。
+# 这些调用在只读事务里**通常**会失败（PG 的 nextval 在只读事务报错），但会话只读只是兜底、
+# 且数据源的 `readonly` 开关可以被管理员关掉，因此必须在语句层拦住。
+_UNSAFE_SQL_FUNCS = (
+    # PG：序列推进 / 杀会话 / 读改配置 / 读写服务器文件 / 大对象 / 外部连接 / 拖时间
+    "nextval", "setval", "pg_terminate_backend", "pg_cancel_backend",
+    "pg_reload_conf", "pg_rotate_logfile", "pg_read_file", "pg_read_binary_file",
+    "pg_ls_dir", "pg_sleep", "lo_import", "lo_export", "lo_unlink",
+    "dblink(?:\\w+)?",
+    # MySQL：读服务器文件 / 压测 / 拖时间
+    "load_file", "benchmark", "sleep",
+)
+# 引号包裹也算（T2'）：`"nextval"('s')` / `` `nextval`('s') `` 在 PG/MySQL 里都是函数调用
+_UNSAFE_SQL_FUNC_RE = re.compile(
+    r'(?<![\w$])(?:["`])?(' + "|".join(_UNSAFE_SQL_FUNCS) + r')(?:["`])?\s*\(',
+    re.IGNORECASE,
+)
+
 _COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\n]*|#[^\n]*", re.S)
 _STRING_RE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
+# 单引号字面量（T2' 第一阶段：只剔它，保留 `"` / 反引号标识符，才能识别 `"nextval"(`
+_SQ_STRING_RE = re.compile(r"'(?:[^']|'')*'")
+# 反引号标识符（仅用于结构扫描：标识符不参与"顶层查询主干"判定）
+_TICK_IDENT_RE = re.compile(r"`(?:[^`]|``)*`")
+# 结构扫描词元：单词 或 括号（其它字符忽略）
+_STRUCT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*|[()]")
+# 集合运算词（顶层出现第二个 SELECT 的唯一合法来源）
+_SET_OP_WORDS = frozenset({"union", "intersect", "except", "all", "distinct"})
+
+
+def _assert_no_exec_comment(raw: str) -> None:
+    """拒绝 MySQL 可执行注释 `/*! ... */`（T5）。
+
+    源库会把注释内容当作 SQL **执行**（`/*!50000 UPDATE t SET a=1*/` 就是一条 UPDATE）；
+    而旧实现剔注释后 `body` 为空、`assert_readonly_sql()` 直接 return，等于放行。
+    单引号字面量里的 `/*!` 无害，先剔掉再判。
+    """
+    if "/*!" in _SQ_STRING_RE.sub("''", raw or ""):
+        raise AdapterError(
+            ErrorType.UNSUPPORTED.value,
+            "只读保护：不允许 MySQL 可执行注释（`/*!`），其内容会被源库执行",
+        )
 
 
 def _sql_for_check(sql: str) -> str:
-    """剔除注释与字符串字面量（`WHERE type='delete'` 不应误判），并折叠空白。"""
-    text = _COMMENT_RE.sub(" ", sql or "")
+    """剔除注释与字符串字面量（`WHERE type='delete'` 不应误判），并折叠空白。
+
+    ⚠️ 本函数**会抛 `AdapterError`**（`/*!` 可执行注释，见 T5）——它不只是格式化工具。
+    """
+    raw = sql or ""
+    _assert_no_exec_comment(raw)
+    text = _COMMENT_RE.sub(" ", raw)
     text = _STRING_RE.sub("''", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _assert_no_unsafe_function(sql: str) -> None:
+    """拒绝写副作用 / 读服务器文件 / 拖死连接的函数调用（T2 + T2'）。
+
+    两阶段扫描：只剔注释与**单引号**字面量（保留 `"` / 反引号），否则
+    `SELECT "nextval"('s')` 会被当成字符串剔除、反引号又会隔断 `nextval\\s*\\(` 而漏网。
+    """
+    text = _COMMENT_RE.sub(" ", sql or "")
+    text = _SQ_STRING_RE.sub("''", text)
+    m = _UNSAFE_SQL_FUNC_RE.search(text)
+    if m:
+        name = " ".join(m.group(1).split()).upper()
+        raise AdapterError(
+            ErrorType.UNSUPPORTED.value,
+            f"只读保护：语句调用了非只读函数 `{name}`，本系统不允许写数据源/读服务器文件",
+        )
+
+
+def _top_level_tokens(body: str) -> list[str] | None:
+    """按**括号深度**取顶层词元（小写）；括号不配平返回 None。
+
+    不能用正则数 SELECT —— CTE 体内部的 SELECT 也是 SELECT，只有括号深度能区分"顶层查询主干"。
+    """
+    scan = _TICK_IDENT_RE.sub("_ident_", body)
+    tokens: list[str] = []
+    depth = 0
+    for m in _STRUCT_TOKEN_RE.finditer(scan):
+        tok = m.group(0)
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 0:
+            tokens.append(tok.lower())
+    if depth != 0:
+        return None
+    return tokens
+
+
+def _assert_cte_readonly(body: str) -> None:
+    """CTE（`WITH ...`）只允许"一条只读查询主干"（T1，docs/31 D2）。
+
+    - 顶层必须出现 SELECT 或 VALUES（`WITH ... DELETE/INSERT/UPDATE` 没有查询主干 → 拦）；
+    - 顶层出现第二个 SELECT 时，只允许它跟随 `UNION/INTERSECT/EXCEPT [ALL|DISTINCT]`
+      （否则是拼进去的第二条语句）。
+    写子句本身另有 `_UNSAFE_SQL_RE` 兜底（`delete from` / `insert into` / `update ... set` 等）。
+    """
+    tokens = _top_level_tokens(body)
+    if tokens is None:
+        raise AdapterError(ErrorType.UNSUPPORTED.value, "只读保护：语句括号不配平，拒绝执行")
+    seen_main = False
+    prev: str | None = None
+    for tok in tokens:
+        if tok in ("select", "values"):
+            if prev is not None and prev in _SET_OP_WORDS:
+                pass  # 集合运算后的第二个查询主干（UNION ALL SELECT …）
+            elif seen_main:
+                raise AdapterError(
+                    ErrorType.UNSUPPORTED.value,
+                    "只读保护：`WITH` 之后只允许一条查询主干（不允许拼接第二条语句）",
+                )
+            else:
+                seen_main = True
+        prev = tok
+    if not seen_main:
+        raise AdapterError(
+            ErrorType.UNSUPPORTED.value,
+            "只读保护：`WITH` 之后必须是 SELECT/VALUES 查询，不允许写语句",
+        )
+
+
 def assert_readonly_sql(sql: str) -> None:
-    """**唯一**的只读校验入口（MySQL/PG/Doris/Libra 共用）。不合法抛 AdapterError(unsupported)。"""
-    body = _sql_for_check(sql)
+    """**唯一**的只读校验入口（MySQL/PG/Doris/Libra/动态台账共用）。不合法抛 AdapterError(unsupported)。"""
+    raw = sql or ""
+    if not raw.strip():
+        return  # 空语句不会发给源库，静默放行（**仅限原文全为空白**，见下）
+    body = _sql_for_check(raw)
     if not body:
-        return  # 空语句不会发给源库，静默放行
+        # 原文非空、剔完注释/字面量为空（如"整条都是注释"）：旧实现 return 直接放行，正是 `/*!` 绕过的成因
+        raise AdapterError(
+            ErrorType.UNSUPPORTED.value, "只读保护：语句除注释外没有任何内容，拒绝执行"
+        )
     if ";" in body:
         raise AdapterError(ErrorType.UNSUPPORTED.value, "只读保护：不允许一次执行多条语句（包含 `;`）")
-    if not _READONLY_HEAD_RE.match(body):
+    if _CTE_HEAD_RE.match(body):
+        _assert_cte_readonly(body)
+    elif not _READONLY_HEAD_RE.match(body):
         raise AdapterError(
-            ErrorType.UNSUPPORTED.value, "只读保护：适配器只允许 SELECT / SHOW / DESC 只读语句"
+            ErrorType.UNSUPPORTED.value, "只读保护：适配器只允许 SELECT / SHOW / DESC / WITH 只读语句"
         )
     # SHOW CREATE TABLE / SHOW CREATE VIEW 是读元数据：先剥掉 "SHOW CREATE <obj>" 的 CREATE 前缀再判定
     body_for_words = re.sub(r"^(\s*\(*\s*show\s+)create\s+", r"\1", body, flags=re.IGNORECASE)
@@ -435,6 +575,7 @@ def assert_readonly_sql(sql: str) -> None:
             ErrorType.UNSUPPORTED.value,
             f"只读保护：语句包含非只读关键字 `{word}`，本系统不允许写数据源",
         )
+    _assert_no_unsafe_function(raw)
 
 
 # 兼容旧名（外部可能有引用）
