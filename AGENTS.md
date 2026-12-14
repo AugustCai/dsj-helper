@@ -66,6 +66,15 @@
     - **`LIMIT` / `OFFSET` 只允许在 `_build_final_sql()` 里拼一次**（也参数化），列表 / `COUNT(*)` / 导出 / 试跑四条路径共用它；`tests/test_dynamic_ledger_export.py` 用**源码扫描**守（另写一条导出 SQL 会让页大小与导出行数上限形同虚设）。
     - **只读闸门不新写一份**：执行走 `datasource.service._readonly_execute()` → `assert_readonly_sql()`（与巡检适配器同一把尺子）。"有人直接改库里的 `sql_text` 成 UPDATE"就靠这道**执行路径二次校验**拦（422 `DYNAMIC_LEDGER_SQL_NOT_READONLY`，且危险 SQL 不到达源库）。
     - **日期区间是半开区间**：`to` 取**次日 00:00:00 + `<`**（`int/decimal` 仍闭区间）；`LIKE` 的 `ESCAPE` 字面量**方言不同**——MySQL `'\\'`、PG `'\'`（写反了 PG 报 "invalid escape string"），见 `_like_escape_clause()`。
+  - **动态台账的配置页（docs/31 P3，`web/src/views/system/LedgerSettingView.vue`）四条约定**：
+    ① **未试跑成功前不能保存**：`canSave` 依赖「`verifiedKey` 等于当前的 `数据源 id::SQL 文本`」，改数据源或 SQL 立刻作废；
+    后端 `update_def()` 在 `sql_text`/`ds_id` 变化时同样清空 `last_verified_*` —— **两边同口径**，
+    不能只靠前端拦（接口可被直接调用）；
+    ② **试跑只走 `POST /ledger/dynamic/settings/verify`**（入参 `ds_id + sql_text`，前端不持有任何连接信息）；
+    ③ **提交体只能是 `DynamicDefUpdateIn` 的字段**（`extra="forbid"`），`code` 只在创建时单独传；
+    `tests/test_dynamic_ledger_settings_view.py` 直接解析 `buildPayload()` / `colPayload()` 的键与 schema 比对
+    （历史坑：`def_payload()` 的返回体含 `id`/`code`/`filterable`，直接回灌 PUT 就 422）；
+    ④ **改「挂到哪个台账页面」= 改可见性**，保存前必须二次确认。
   - **动态台账的路由顺序（两处，都有专项断言 `tests/test_dynamic_ledger_routes.py`）**：
     ① `GET {base}/tabs` 必须在 `ledger/router.py::_mount_all()` 里 `include_router(build_host_router(spec))` **早于** `build_router(spec)` 的 `GET {base}/{row_id}`——`"tabs"` 转 int 失败会**直接 422**、不会继续匹配；
     ② `POST /ledger/dynamic/settings/verify` 必须早于 `/settings/{def_id}`，且 `router_settings` 在 `app/modules/registry.py` 里排在 `ledger.router` **之前**。
