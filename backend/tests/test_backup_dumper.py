@@ -53,6 +53,72 @@ class TestSecurity:
         assert "--no-tablespaces" in dumper.build_args()
 
 
+class TestClientFlavor:
+    """🔴 回归：`--set-gtid-purged` 是 MySQL 官方独有参数，**MariaDB 客户端不认**。
+
+    真实故障（v1.0.16）：`deploy/Dockerfile.api` 装的 `default-mysql-client` 在 Debian 上是
+    MariaDB 客户端，它直接报 `mysqldump: unknown variable 'set-gtid-purged=OFF'`，备份 100% 失败。
+    修法是运行时探测客户端类型，只在官方客户端时追加该参数。
+    """
+
+    def test_mariadb_client_does_not_get_gtid_flag(self):
+        """MariaDB 客户端**不能**带 --set-gtid-purged，否则备份必定失败。"""
+        args = dumper.build_args(client_flavor="mariadb")
+        assert not any("set-gtid-purged" in a for a in args)
+
+    def test_mysql_client_gets_gtid_flag(self):
+        """MySQL 官方客户端保留该参数（恢复到非 GTID 环境时避免导入失败）。"""
+        assert "--set-gtid-purged=OFF" in dumper.build_args(client_flavor="mysql")
+
+    def test_common_args_survive_both_flavors(self):
+        """无论哪种客户端，一致性快照等必需参数都不能丢。"""
+        for flavor in ("mysql", "mariadb"):
+            args = dumper.build_args(client_flavor=flavor)
+            for required in ("--single-transaction", "--quick", "--routines", "--triggers", "--no-tablespaces", "--databases"):
+                assert required in args, f"{flavor} 缺少 {required}"
+
+    @pytest.mark.parametrize(
+        ("version_output", "expected"),
+        [
+            # MariaDB 真实输出
+            ("mysqldump from 11.8.9-MariaDB, client 10.20 for debian-linux-gnu (x86_64)", "mariadb"),
+            # MySQL 官方真实输出
+            ("mysqldump  Ver 8.4.13 for Linux on aarch64 (MySQL Community Server - GPL)", "mysql"),
+            # 大小写/措辞变体也要能认出来
+            ("mysqldump  Ver 8.0.36 Distrib 8.0.36, for Linux (x86_64) on MariaDB server", "mariadb"),
+        ],
+    )
+    def test_detect_flavor_from_version_output(self, monkeypatch, version_output, expected):
+        """识别依据只有一条：`--version` 输出里是否含 MariaDB。"""
+        monkeypatch.setattr(dumper, "_CLIENT_FLAVOR", None, raising=False)
+
+        def fake_run(args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, stdout=version_output.encode(), stderr=b"")
+
+        monkeypatch.setattr(dumper.subprocess, "run", fake_run)
+        assert dumper.detect_client_flavor(refresh=True) == expected
+
+    def test_detect_failure_falls_back_to_mariadb(self, monkeypatch):
+        """探测失败（命令不存在等）**必须降级为 mariadb**：少个参数可以，备份挂掉不行。"""
+        monkeypatch.setattr(dumper, "_CLIENT_FLAVOR", None, raising=False)
+
+        def boom(*args, **kwargs):
+            raise FileNotFoundError("mysqldump")
+
+        monkeypatch.setattr(dumper.subprocess, "run", boom)
+        assert dumper.detect_client_flavor(refresh=True) == "mariadb"
+
+    def test_missing_dump_does_not_raise_in_detect(self, monkeypatch):
+        """探测阶段不抛错 —— 真正的"找不到命令"由 run() 给出可读提示。"""
+        monkeypatch.setattr(dumper, "_CLIENT_FLAVOR", None, raising=False)
+
+        def boom(*args, **kwargs):
+            raise FileNotFoundError("mysqldump")
+
+        monkeypatch.setattr(dumper.subprocess, "run", boom)
+        dumper.detect_client_flavor(refresh=True)  # 不抛异常即通过
+
+
 class TestFilenameSafety:
     def test_reject_path_traversal(self):
         """🔴 库里被写进 ../ 时不能变成任意文件读写。"""

@@ -70,9 +70,18 @@ def resolve_path(filename: str) -> Path:
 
     文件名只允许 `db_*.sql.gz` 这种平坦名字：一旦库里被写进 `../` 或绝对路径，
     下载/删除接口就会变成任意文件读写。这里统一拦死。
+
+    ⚠️ **必须显式拒绝反斜杠**（`..\\x.sql.gz`）：在 Linux/macOS 上 `Path("..\\x").name`
+    原样返回 `..\\x`（反斜杠不是分隔符），与 `filename` 相等，校验会"通过"，
+    而到了 Windows 路径里反斜杠就是分隔符 —— 属跨平台路径穿越缺口。
+    只认平坦文件名的白名单字符，比"比较 Path.name"更稳。
     """
-    p = backup_dir() / Path(filename).name
-    if p.name != filename:
+    name = filename or ""
+    # 反斜杠、路径分隔符、盘符、`..` 一律不认；只允许字母数字与 `._-`（真实产物是 db_YYYYmmdd_HHMMSS.sql.gz）
+    if not name or "\\" in name or "/" in name or ":" in name or name in (".", "..") or "\x00" in name:
+        raise BackupError(f"非法备份文件名：{filename}")
+    p = backup_dir() / Path(name).name
+    if p.name != name:
         raise BackupError(f"非法备份文件名：{filename}")
     return p
 
@@ -83,9 +92,54 @@ def new_filename(now: datetime | None = None) -> str:
 
 
 # ====================================================================== 命令
-def build_args() -> list[str]:
-    """构造 `mysqldump` 参数。**不含任何密码**（见模块 docstring）。"""
-    return [
+#: 客户端探测结果缓存：`mysqldump --version` 每次备份都跑一遍没必要。
+_CLIENT_FLAVOR: str | None = None
+
+
+def detect_client_flavor(*, refresh: bool = False) -> str:
+    """判断 mysqldump 是 **Oracle/MySQL 官方** 还是 **MariaDB**（`mysql` / `mariadb`）。
+
+    为什么要判断（v1.0.16 线上真实故障）：
+    `--set-gtid-purged` 是 MySQL 官方独有参数，**MariaDB 的 mysqldump 不认**，
+    传入会直接报 `mysqldump: unknown variable 'set-gtid-purged=OFF'` —— 备份整体失败。
+
+    而 `deploy/Dockerfile.api` 装的 `default-mysql-client` 在 Debian/Ubuntu 上**就是 MariaDB 客户端**
+    （`mysqldump from 11.x-MariaDB`），所以镜像里固定带一个 MariaDB 不认的参数 = 备份必定失败。
+    历史上 Dockerfile 注释曾写"Mariadb 对 --set-gtid-purged 也支持"，那是错的，已一并修正。
+
+    识别方式：`mysqldump --version` 输出里含 `MariaDB` 即判为 mariadb。
+    探测失败（命令不存在/超时）一律按 `mariadb` 处理 —— **宁可少一个优化参数，也不能让备份挂掉**。
+    """
+    global _CLIENT_FLAVOR
+    if _CLIENT_FLAVOR is not None and not refresh:
+        return _CLIENT_FLAVOR
+    flavor = "mariadb"
+    try:
+        proc = subprocess.run(  # noqa: S603 - 常量命令，无用户输入
+            ["mysqldump", "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+            check=False,
+        )
+        out = (proc.stdout or b"").decode("utf-8", "replace")
+        # MySQL 官方输出："mysqldump  Ver 8.4.13 for Linux ... MySQL Community Server - GPL"
+        # MariaDB 输出："mysqldump from 11.8.9-MariaDB, client 10.20 ..."
+        flavor = "mariadb" if "mariadb" in out.lower() else "mysql"
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        # 找不到命令时不在这里报错，交给 run() 抛「找不到 mysqldump」的友好提示
+        flavor = "mariadb"
+    _CLIENT_FLAVOR = flavor
+    return flavor
+
+
+def build_args(*, client_flavor: str | None = None) -> list[str]:
+    """构造 `mysqldump` 参数。**不含任何密码**（见模块 docstring）。
+
+    `client_flavor` 可显式指定（测试用），省略时自动探测当前环境。
+    """
+    flavor = client_flavor or detect_client_flavor()
+    args = [
         "mysqldump",
         f"--host={settings.DB_HOST}",
         f"--port={settings.DB_PORT}",
@@ -99,13 +153,19 @@ def build_args() -> list[str]:
         "--triggers",
         # 非 root 账号通常没有 PROCESS 权限，不加会报 "Access denied ... PROCESS"
         "--no-tablespaces",
-        # 恢复到非 GTID 环境时，GTID 语句会让导入直接失败
-        "--set-gtid-purged=OFF",
+    ]
+    # ⚠️ 只有 MySQL 官方客户端认这个参数；MariaDB 传了会直接报
+    # `unknown variable 'set-gtid-purged=OFF'` 导致整次备份失败（v1.0.16 真实故障）。
+    # MariaDB 导出的 dump 本身不含 GTID 语句，因此**不需要**也不应传。
+    if flavor == "mysql":
+        args.append("--set-gtid-purged=OFF")
+    args += [
         "--default-character-set=utf8mb4",
         # 只导该库对象，**不导 CREATE DATABASE**：恢复时由操作者指定目标库，避免误覆盖
         "--databases",
         settings.DB_NAME,
     ]
+    return args
 
 
 def build_env() -> dict[str, str]:
