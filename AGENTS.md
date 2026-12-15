@@ -61,6 +61,10 @@
     前端用户弹窗只能展示、不能编辑（要改去「角色管理」）。
   - **组织表没有 `code` 列**（`sys_organization`），前端不应有"编码"输入框；需要编码用「资源分类」。
   - **写授权必须收敛到 `access_service.set_role_permissions`**：`PUT /access/roles/{id}/permissions`、`PUT /roles/{id}/permissions`、`PUT /roles/{id}`（带 `permission_codes`）、`POST /roles`（带 `permission_codes`）全部转调它，保证级联与防锁死一致；`tests/test_access_catalog.py::TestLegacyGrantEndpointsUseCascade` 锁死该契约。
+  - **管理员显式撤销的默认授权不能被 `seed` 补回（迁移 `0023`，墓碑表 `sys_role_permission_revoked`）**：api 每次启动都会跑 `python -m app.cli seed`，而 `seed_roles()` 按 `ROLE_DEFAULT_CODES` 给内置角色补齐缺失的默认码（`want - current`）。为避免"管理员在「权限配置」取消的默认菜单/操作下次部署又被加回来"：
+    - `set_role_permissions()`（含空授权/清空分支）把 `previous - pruned` 写入 `sys_role_permission_revoked(role_id, permission_code)`；重新勾选的码删除墓碑；
+    - `seed_roles()` 补齐时 `add = want - current - 墓碑里的码`；**新版本新增的默认码不在墓碑里 → 仍自动下发**（F3 不破）；`reset_role_perms=True` 清空墓碑并恢复出厂默认；删除自定义角色时同步清墓碑；
+    - `tests/test_access_catalog.py::TestRevocationTombstone` 守回归（取消默认动作/整组菜单后重跑 `seed_roles` 不被补回、重勾清墓碑、新默认码仍自动补、清空授权与 reset 语义）。**历史撤销无法追溯，从 0023 起生效**。
   - **动态台账的权限口径（docs/31，D3）= 查看端零新增**：动态台账**没有**自己的页面码/菜单/白名单，能被谁看见完全取决于它挂到哪个台账页面（`ledger_dynamic_def.host_ledger_code` → 宿主 `LedgerSpec.page_key`），导出沿用宿主的 `<spec>:export`。配置端只有 **1 个系统页面** `sys.ledger_setting`（`/system/ledger-settings`，「系统管理」分组、`sort=99`）+ **4 个操作码** `ledger_dynamic:read/write/delete/verify`，**全部进 `SYS_ONLY_CODES`（默认只给 admin）**；`ledger_dynamic:write` 等于"能不能从源库搬数"，不要默认授给任何内置角色。
     - **`PageDef("sys.ledger_setting", ..., module="system")` 的 `module` 必须是 `system`**（不能写成 `ledger_dynamic`）：`_is_sys_menu_code()` 与 `test_default_grants_cover_expected_pages` 都按 `module == "system"` 判"系统页"——填错会让菜单码 `menu:sys.ledger_setting` 被当业务码**默认授给 leader/operator**，同时契约测试红。
     - **反向金丝雀** `test_access_catalog.py::TestLedgerDynamicCatalog::test_dynamic_ledger_has_no_page_or_menu`：`PAGES` / `DEFAULT_NAV` 里出现任何 `dl_` 前缀的页面或菜单 → 必须红（守 D3）。
@@ -1220,12 +1224,12 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
   **少了 `seed` 这一步，`sys_permission` / `sys_role` / `sys_role_permission` 会全空**（只剩表结构）：
   权限矩阵里勾选保存报"未知权限点"422、所有非管理员没有任何权限、可能连管理员都进不去。
   **只执行 alembic 迁移 ≠ 数据就绪**——迁移只建表，内置数据（权限点/内置角色/角色权限矩阵/管理员/模板/节假日）全部来自 `seed`。
-  `seed` 幂等且**只增不删**，重复启动 / 升级重跑都安全，不会覆盖页面上手工调过的授权。改启动命令时必须同步本条。
+  `seed` 幂等且**只增不删**，重复启动 / 升级重跑都安全；管理员**显式取消**的内置默认授权记在 `sys_role_permission_revoked`（迁移 `0023`），`seed_roles()` 补齐时跳过墓碑，不会再被覆盖/加回——重新勾选即清墓碑，新版本新增的默认码仍自动下发。改启动命令时必须同步本条。
 - **升级后必核**：`docker compose -f deploy/compose.yaml exec -T api python -c "...count sys_permission/sys_menu/sys_role..."` ——
   `sys_permission` 应为 **138**（三层权限码：菜单 33 + 页面码 + 操作码 78）、`sys_menu` **33**、`sys_page` **30**、`sys_action` **78**、`sys_role` **3**；
   若是低版本（无自动 seed）升级上来的空库，手工补一次 `docker compose exec -T api python -m app.cli seed`（可重跑）。
 - **权限模型升级（第 6 轮）**：`alembic upgrade head` 自动建 `sys_menu/sys_page/sys_action` 三张表并给 `sys_permission` 加 `perm_type/deprecated/sort` 三列；
-  **菜单树/页面/操作/内置角色默认授权由 `seed` 写入**（只增不删、不覆盖管理员改过的项）。
+  **菜单树/页面/操作/内置角色默认授权由 `seed` 写入**（只增不删、不覆盖管理员改过的项；管理员显式取消的默认码由墓碑 `sys_role_permission_revoked` 记住，seed 不再补回，见 §1 权限模型）。
   升级后建议跑一次 `docker compose exec -T api python -m app.cli access-sync --report` 查看各角色授权差异；
   若希望"先上线再逐个角色确认授权"，可在 `.env` 设 `ACCESS_STRICT=off`（过渡期放行，仅保留登录校验），确认完成后改回 `strict`（默认）。
 - 外部依赖：**已有 MySQL 8.0/8.4**（DBA 预建库 `dsj_helper` 与账号）；Redis 可选（不配置自动降级）

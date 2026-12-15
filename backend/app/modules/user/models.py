@@ -6,6 +6,7 @@
 - sys_role          角色（admin/leader/operator，data_scope = ALL/TEAM/SELF）
 - sys_permission    权限点（代码常量，见 permissions_def.py）
 - sys_role_permission / sys_user_role   关联
+- sys_role_permission_revoked            管理员显式撤销的默认授权（seed 不再补回，迁移 0023）
 - sys_refresh_token 刷新令牌（支持旋转与吊销）
 
 注意：`app/core/permissions.py` 直接 import 这些类名，**类名不可改**。
@@ -174,6 +175,25 @@ class SysRolePermission(Base):
 
     role_id: Mapped[int] = mapped_column(PK_TYPE, primary_key=True, comment="角色 id")
     permission_id: Mapped[int] = mapped_column(PK_TYPE, primary_key=True, comment="权限点 id")
+
+
+class SysRolePermissionRevoked(Base):
+    """管理员显式撤销的内置默认授权（seed 的「墓碑」）。
+
+    背景：`seed_roles()` 每次部署都会把内置角色缺失的 `ROLE_DEFAULT_CODES` 补回去，
+    导致管理员在「权限配置」取消掉的默认菜单/页面/操作下次启动又被授予。
+    这里按 `(role_id, permission_code)` 记录**经 `set_role_permissions` 显式取消**的码：
+    - `seed_roles()` 补齐时跳过墓碑里的码；
+    - 管理员重新勾选 → 删除对应墓碑；
+    - 新增版本的新权限码不在墓碑里 → 仍会自动下发给内置角色；
+    - `seed_roles(reset_role_perms=True)` 会清空墓碑（恢复出厂默认）。
+    """
+
+    __tablename__ = "sys_role_permission_revoked"
+    __table_args__ = (Index("idx_sys_rpr_role", "role_id"),)
+
+    role_id: Mapped[int] = mapped_column(PK_TYPE, primary_key=True, comment="角色 id")
+    permission_code: Mapped[str] = mapped_column(String(64), primary_key=True, comment="被管理员显式撤销的权限码")
 
 
 class SysUserRole(Base):
