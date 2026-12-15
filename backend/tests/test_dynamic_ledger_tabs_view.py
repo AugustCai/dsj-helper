@@ -209,6 +209,14 @@ class TestDynamicPaneSource:
             src = _src(path)
             assert "from 'axios'" not in src and 'from "axios"' not in src, f"{path.name} 不应直接 import axios"
 
+    def test_default_page_size_20_and_auto_load(self):
+        """分页默认 20 行/页；首次打开自动加载（动态 Tab 仍 lazy，不可改成预加载全部 Tab）。"""
+        src = _src(DYNAMIC)
+        assert "const pageSize = ref(20)" in src, "分页默认必须是 20 行/页"
+        assert "onMounted(load)" in src, "首次打开 Tab 必须自动加载数据"
+        api = _src(API)
+        assert "page_size: query.page_size ?? 20" in api, "API 兜底分页也应与页面默认值一致"
+
     def test_api_paths_match_docs(self):
         """docs/31 §7.1 B 组的 3 条路径（写错 = 整个 Tab 不可用）。"""
         src = _src(API)

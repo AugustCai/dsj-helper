@@ -149,7 +149,7 @@
 <script setup lang="ts">
 import { InfoFilled, RefreshLeft, Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 import { EMPTY_TEXT, isTimeKind } from '@/api/ledger'
 import {
@@ -253,7 +253,8 @@ const countSkipped = ref(false)
 const elapsed = ref(0)
 const warnings = ref<string[]>([])
 const page = ref(1)
-const pageSize = ref(50)
+/** 默认 20 行/页（PAGE_SIZES 第一项）；切换后仅本次会话有效 */
+const pageSize = ref(20)
 const sort = ref(props.tab.default_sort || '')
 /** 本次响应是否顶到了台账的行数上限 */
 const capped = ref(false)
@@ -316,6 +317,10 @@ async function load() {
 function reload() {
   load()
 }
+
+// 动态 Tab 是 lazy 挂载的：首次切到（或带 ?tab= 直接打开）时自动查一次，
+// 不必让用户先点「查询」才看到数据。
+onMounted(load)
 
 function search() {
   page.value = 1

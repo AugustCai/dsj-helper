@@ -137,7 +137,7 @@ export function queryDynamicRows(
 ): Promise<DynamicRowsPayload> {
   const params: Record<string, unknown> = {
     page: query.page ?? 1,
-    page_size: query.page_size ?? 50,
+    page_size: query.page_size ?? 20,
   }
   if (query.sort) params.sort = query.sort
   if (query.filters) params.filters = query.filters
