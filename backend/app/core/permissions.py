@@ -23,6 +23,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.errors import forbidden, unauthorized
 from app.core.security import decode_token
 from app.db.session import get_db
@@ -47,6 +48,8 @@ class CurrentUser:
     menu_codes: set[str] = field(default_factory=set)    # menu:menu.task ...
     page_codes: set[str] = field(default_factory=set)    # menu:task.list ...
     action_codes: set[str] = field(default_factory=set)  # task:create ...
+    # 令牌版本（来自 sys_user.token_version，鉴权时与 JWT 的 `tv` 声明比对）
+    token_version: int = 0
 
     def has(self, perm: str) -> bool:
         """是否拥有权限码（管理员恒真）。
@@ -131,6 +134,9 @@ def get_current_user(
     if credentials is None or not credentials.credentials:
         raise unauthorized()
     payload = decode_token(credentials.credentials, expected_type="access")
+    # 版本更新：旧版本签发的令牌一律失效，强制重新登录
+    if str(payload.get("ver") or "") != settings.APP_VERSION:
+        raise unauthorized("系统已更新，请重新登录")
     try:
         user_id = int(payload["sub"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -138,6 +144,9 @@ def get_current_user(
     user = _load_user(db, user_id)
     if user is None:
         raise unauthorized("用户不存在或已禁用")
+    # 强制下线：管理员 +1 token_version 后，旧令牌的 tv 与库中不一致
+    if int(payload.get("tv") or 0) != int(user.token_version or 0):
+        raise unauthorized("您已被强制下线，请重新登录")
     request.state.current_user = user
     return user
 
@@ -179,6 +188,7 @@ def _load_user(db: Session, user_id: int) -> CurrentUser | None:
         roles=roles,
         permissions=perm_codes,
         data_scope=scope,
+        token_version=int(user.token_version or 0),
         **_split_codes(perm_codes),
     )
 

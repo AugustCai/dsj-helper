@@ -45,7 +45,7 @@ fi
 step "2/6 构建后端镜像"
 docker build --platform "${PLATFORM}" \
   -f deploy/Dockerfile.api \
-  -t "dsj-helper/api:${VERSION}" --build-arg "BUILD_INFO=${BUILD_INFO}" \
+  -t "dsj-helper/api:${VERSION}" --build-arg "BUILD_INFO=${BUILD_INFO}" --build-arg "APP_VERSION=${VERSION}" \
   --label "org.opencontainers.image.version=${VERSION}" \
   --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
   --label "org.opencontainers.image.created=${BUILD_TIME}" \

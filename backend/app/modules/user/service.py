@@ -182,8 +182,9 @@ def _issue_tokens(
     user_agent: str | None = None,
     ip: str | None = None,
 ) -> tuple[str, str]:
-    access = create_access_token(user.id, username=user.username)
-    token, jti = create_refresh_token(user.id)
+    tv = int(user.token_version or 0)
+    access = create_access_token(user.id, token_version=tv, username=user.username)
+    token, jti = create_refresh_token(user.id, token_version=tv)
     now = now_utc()
     db.add(
         SysRefreshToken(
@@ -283,6 +284,8 @@ def login(
 def refresh(db: Session, refresh_token: str) -> dict[str, Any]:
     """刷新令牌（旋转）：旧 jti 立即吊销，返回新的一对令牌。"""
     payload = decode_token(refresh_token, expected_type="refresh")
+    if str(payload.get("ver") or "") != settings.APP_VERSION:
+        raise unauthorized("系统已更新，请重新登录")
     jti = payload.get("jti")
     try:
         user_id = int(payload["sub"])
@@ -296,6 +299,8 @@ def refresh(db: Session, refresh_token: str) -> dict[str, Any]:
     user = db.get(SysUser, user_id)
     if user is None or user.status != 1:
         raise unauthorized("用户不存在或已禁用")
+    if int(payload.get("tv") or 0) != int(user.token_version or 0):
+        raise unauthorized("您已被强制下线，请重新登录")
 
     access, new_refresh = _issue_tokens(db, user)
     new_jti = decode_token(new_refresh, expected_type="refresh").get("jti")
@@ -338,6 +343,21 @@ def revoke_all_for_user(db: Session, user_id: int) -> int:
         r.revoked_at = ts
     db.flush()
     return len(rows)
+
+
+def bump_token_version(user: SysUser) -> int:
+    """令牌版本 +1：使该用户已签发的 access/refresh 令牌全部失效。"""
+    user.token_version = int(user.token_version or 0) + 1
+    return user.token_version
+
+
+def force_logout(db: Session, user_id: int) -> SysUser:
+    """强制用户下线：令牌版本 +1 并吊销全部刷新令牌。"""
+    user = get_user_or_404(db, user_id)
+    bump_token_version(user)
+    revoke_all_for_user(db, user.id)
+    db.flush()
+    return user
 
 
 def change_password(db: Session, user: SysUser, old_password: str, new_password: str) -> None:
@@ -548,8 +568,10 @@ def update_user(db: Session, user_id: int, payload: UserUpdateIn, operator_id: i
         user.password_hash = hash_password(password)
         user.must_change_password = True
         user.password_changed_at = now_utc()
+        bump_token_version(user)
         revoke_all_for_user(db, user.id)
     if user.status == 0:
+        bump_token_version(user)
         revoke_all_for_user(db, user.id)
     db.flush()
     return user

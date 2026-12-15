@@ -217,14 +217,32 @@ def reset_password(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_action("sys.user.manage")),
 ):
-    """管理员重置他人密码（不要求旧密码；重置后吊销该用户所有刷新令牌）。"""
+    """管理员重置他人密码（不要求旧密码；重置后吊销令牌，需用新密码重新登录）。"""
     user = service.get_user_or_404(db, user_id)
     user.password_hash = hash_password(payload.password)
     user.must_change_password = True
     user.password_changed_at = now_utc()
+    service.bump_token_version(user)
     service.revoke_all_for_user(db, user.id)
     db.commit()
     record(db, user=current, action="user.reset_password", target_type="user", target_id=str(user_id), after={"reset": True})
+    return {"ok": True, "user_id": user_id}
+
+
+@router.post("/users/{user_id}/force-logout")
+def force_logout(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("sys.user.manage")),
+):
+    """强制指定用户下线：令牌版本 +1 并吊销刷新令牌，该用户下次请求需重新登录。"""
+    from app.core.errors import validation_error
+
+    if user_id == current.id:
+        raise validation_error("不能对当前登录账号执行强制下线，请使用退出登录")
+    service.force_logout(db, user_id)
+    db.commit()
+    record(db, user=current, action="user.force_logout", target_type="user", target_id=str(user_id))
     return {"ok": True, "user_id": user_id}
 
 

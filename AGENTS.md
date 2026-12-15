@@ -24,6 +24,7 @@
   - **跨 router 挂载同样适用**：同一前缀下"谁先注册谁赢"，不因为分属两个文件而失效。动态台账的 `GET /ledger/{base}/tabs` 由独立 host router 生成，
     `ledger/router._mount_all()` 必须**先挂 host router、再 `build_router(spec)`**，否则 `/tabs` 被框架的 `/{row_id}` 抢去按 int 解析 → 422（`test_dynamic_ledger_routes.py` 守）
 - 登录有效期：**access_token 7 天**（`ACCESS_TOKEN_EXPIRE_MINUTES=10080`，refresh 同 7 天）。**前端只保存 access_token、没有静默续期**，原有 120 分钟会让用户每 2 小时被迫重登；调整有效期=只改 `core/config.py` 默认值，不要在前端另写过期逻辑
+- 强制下线 / 版本更新重登：令牌携带 `ver`（`settings.APP_VERSION`）与 `tv`（`sys_user.token_version`）。`get_current_user` 校验二者：版本不一致 → 401「系统已更新，请重新登录」；`tv` 不一致 → 401「您已被强制下线，请重新登录」。管理端 `POST /users/{id}/force-logout`（操作码 `sys.user.manage`，「用户列表 → 更多 → 强制下线」）把该用户 `token_version+1` 并吊销 refresh；重置密码 / 禁用账号也递增。**生产 `APP_VERSION` 由 compose 注入 `${VERSION}`，因此每次 `upgrade.sh <新版本>` 后全部旧令牌自动失效**；本地/测试默认 `1.0.0`。
 - 登录安全：新建用户 / 管理员重置密码后 `must_change_password=true`，前端登录后强制跳 `/profile?tab=pwd&redirect=<原目标>` 改密，**改密成功后自动跳回原目标**；**同一用户名在 `CAPTCHA_WINDOW_SECONDS`（默认 10 分钟）内登录失败累计 ≥ `CAPTCHA_TRIGGER_FAILS`（默认 3）次后登录必须带图形验证码**（`GET /auth/captcha` 发 SVG data URI，一次性消费、180s 过期、只存 sha256），失败 ≥ `LOGIN_MAX_FAIL`（5）次锁定 15 分钟。**验证码门禁窗口与锁定窗口解耦**（`login:gate:*`，短窗口），避免"输错一次就要验证码 15 分钟"
   - **验证码失败必须区分原因**：`core/captcha.consume_reason()` 返回 `MISSING/EXPIRED/MISMATCH`，登录接口据此返回**不同错误码**——`CAPTCHA_MISMATCH`（"验证码填写错误"，400）与 `CAPTCHA_EXPIRED`（"已过期或已使用"，400），`detail` 带 `captcha_reason`，前端**不再按单一 `CAPTCHA_INVALID` 判断**（旧码已废弃）。两者最初统一报"错误或已过期"，用户填错时误以为图片过期，反复刷新永远过不去；`tests/test_auth_captcha.py` 守回归
   - **一次性消费 + 数量对不上 = 假性过期**：登录成功后每次都换了新图、但前端拿到的 `captcha_id` 与图不同步时也会报过期。前端约定：① 回车只绑在用户名/密码/验证码**输入框**上（`el-form` 不绑表单级 `keyup.enter`）；② 用户点图换图必须 toast「已更换验证码」；③ 验证码被拒（`detail.need_captcha`）后自动换图；④ 密码错但已填了验证码时也要换图（那张图已被消费）；⑤ **锁定（423）在消费验证码之前返回**，不消费图片
@@ -1247,6 +1248,7 @@ cp .env.example .env && vi .env      # 填 DB_* / APP_BASE_URL / HTTP_PORT；密
 | `STORAGE_BACKEND` | `local`（默认，数据卷 `./data/files`）或 `minio`（已有 MinIO 时） |
 | `SECRET_KEY` / `MASTER_KEY` | JWT 签名 / 凭据加密主密钥（生产必须替换并备份） |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | 登录有效期（默认 10080 分钟 = 7 天 / 7 天）；前端不续期，到期即需重登 |
+| `APP_VERSION` | 应用版本号（默认 `1.0.0`，compose 注入 `${VERSION}`）；同时是令牌会话版本，变化后所有旧令牌失效 |
 | `AI_ENABLED/AI_PROVIDER/AI_BASE_URL/AI_API_KEY/AI_MODEL` | OpenAI 兼容接口；`AI_PROVIDER` 取 `openai/deepseek/azure/ollama`（只影响 URL 与鉴权头）；图片识别需 **支持 vision 的模型**，可在 AI 配置页 `profiles.image_recognize` 单独指定 |
 | `AI_MAX_TOKENS` / `AI_TEMPERATURE` | 最大输出长度默认值（上限 256M）/ 温度默认值（0~2）；**页面保存的值优先**，env 只是兜底 |
 | `COLLECTOR_*` / `RETENTION_*` / `SCHEDULER_TICK_SECONDS` | 采集并发与超时、数据保留、调度周期 |

@@ -64,6 +64,11 @@ class SysUser(PkMixin, TimestampMixin, Base):
     must_change_password: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0", comment="首次登录/管理员重置后强制改密"
     )
+    # 令牌版本：JWT 里写入 `tv`，鉴权时与库中值比对；强制下线/重置密码/禁用时 +1，
+    # 该用户已签发的 access/refresh 令牌立即失效（无需等 7 天过期）。
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0", comment="令牌版本（强制下线时 +1）"
+    )
     remark: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="备注")
 
 

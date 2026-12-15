@@ -43,6 +43,8 @@ services:
     environment:
       LOG_DIR: /app/logs
       LOG_TO_FILE: "true"
+      # 版本更新后强制全体重新登录：令牌里带 APP_VERSION，升级时 VERSION 变化 → 旧令牌全部失效
+      APP_VERSION: ${VERSION:-1.0.0}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -71,6 +73,7 @@ services:
     environment:
       LOG_DIR: /app/worker/logs
       LOG_TO_FILE: "true"
+      APP_VERSION: ${VERSION:-1.0.0}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

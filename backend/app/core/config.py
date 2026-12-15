@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     # ---- 应用 ----
     APP_NAME: str = "运维支撑平台"
     APP_ENV: str = "dev"  # dev / test / prod
+    # 应用版本号：**同时作为登录令牌的会话版本**。令牌签发时写入 `ver` 声明，
+    # 鉴权时与当前 `APP_VERSION` 比对；版本更新（升级部署 / 显式改此值）后
+    # 旧版本签发的 access/refresh 令牌全部失效 → 强制所有用户重新登录。
+    # 生产由 compose 注入 `${VERSION}`（与镜像标签一致）。
+    APP_VERSION: str = "1.0.0"
     APP_BASE_URL: str = "http://127.0.0.1:8000"
     APP_TIMEZONE: str = "Asia/Shanghai"
     DEBUG: bool = True

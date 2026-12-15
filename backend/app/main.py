@@ -59,7 +59,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.APP_NAME,
-    version="1.0.0",
+    version=settings.APP_VERSION,
     lifespan=lifespan,
     # 默认 /docs；容器内常见 80 端口会被基础设施拦截，故同时挂 /api/docs 走 Nginx 反代
     docs_url="/api/docs",
@@ -155,7 +155,7 @@ def healthz() -> JSONResponse:
     return JSONResponse(
         {
             "status": status,
-            "version": "1.0.0",
+            "version": settings.APP_VERSION,
             "modules": _registered,
             "checks": checks,
         }

@@ -78,6 +78,7 @@
                       <el-dropdown-menu>
                         <el-dropdown-item command="toggle">{{ row.enabled === false ? '启用账号' : '禁用账号' }}</el-dropdown-item>
                         <el-dropdown-item command="reset">重置密码</el-dropdown-item>
+                        <el-dropdown-item v-if="row.id !== auth.user?.id" command="forceLogout">强制下线</el-dropdown-item>
                         <el-dropdown-item command="handover">资源与任务交接</el-dropdown-item>
                         <el-dropdown-item command="audit">查看操作日志</el-dropdown-item>
                         <el-dropdown-item v-if="row.username !== 'admin'" command="delete" divided>删除用户</el-dropdown-item>
@@ -486,6 +487,24 @@ async function onUserCmd(cmd: string, row: any) {
     pwdUser.value = row
     newPwd.value = ''
     pwdVisible.value = true
+    return
+  }
+  if (cmd === 'forceLogout') {
+    try {
+      await ElMessageBox.confirm(
+        `确定强制「${row.display_name || row.username}」下线吗？该用户当前登录状态将立即失效，需要重新登录。`,
+        '强制下线',
+        { confirmButtonText: '强制下线', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+    try {
+      await post(`/users/${row.id}/force-logout`)
+      ElMessage.success('已强制下线')
+    } catch {
+      /* toast */
+    }
     return
   }
   if (cmd === 'handover') {

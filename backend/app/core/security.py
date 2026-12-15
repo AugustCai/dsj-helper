@@ -63,14 +63,31 @@ def decode_token(token: str, expected_type: str | None = None) -> dict[str, Any]
     return payload
 
 
-def create_access_token(user_id: int, **extra: Any) -> str:
+def create_access_token(user_id: int, token_version: int = 0, **extra: Any) -> str:
+    """签发 access 令牌。
+
+    - `ver`：签发时的应用版本（`settings.APP_VERSION`）——版本更新后旧令牌整体失效；
+    - `tv`：用户的令牌版本（`sys_user.token_version`）——管理员强制下线/重置密码/禁用时 +1。
+    """
+    extra.setdefault("ver", settings.APP_VERSION)
+    extra.setdefault("tv", int(token_version or 0))
     return create_token(str(user_id), "access", settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60, **extra)
 
 
-def create_refresh_token(user_id: int, jti: str | None = None) -> tuple[str, str]:
-    """返回 (token, jti)。jti 落库/缓存以支持吊销。"""
+def create_refresh_token(user_id: int, jti: str | None = None, token_version: int = 0) -> tuple[str, str]:
+    """返回 (token, jti)。jti 落库/缓存以支持吊销。同样携带 `ver` / `tv`。"""
     jti = jti or secrets.token_hex(16)
-    return create_token(str(user_id), "refresh", settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, jti=jti), jti
+    return (
+        create_token(
+            str(user_id),
+            "refresh",
+            settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+            jti=jti,
+            ver=settings.APP_VERSION,
+            tv=int(token_version or 0),
+        ),
+        jti,
+    )
 
 
 # ---------------------------------------------------------------- 凭据加密（Fernet）

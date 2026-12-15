@@ -143,6 +143,8 @@ http.interceptors.response.use(
     if (isSessionExpired(error, status) && !redirecting) {
       redirecting = true
       localStorage.removeItem(TOKEN_KEY)
+      // 区分「系统已更新 / 被管理员强制下线 / 正常过期」，让用户知道为什么要重新登录
+      ElMessage.warning(msg || CODE_TEXT.UNAUTHORIZED)
       const back = encodeURIComponent(location.pathname + location.search)
       // 使用 hash 路由（createWebHashHistory）：形如 /#/login，否则登录页无法被正确解析
       if (!location.hash.startsWith('#/login')) location.hash = `#/login?redirect=${back}`
