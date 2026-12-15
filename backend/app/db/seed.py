@@ -61,8 +61,21 @@ def seed_permissions(db: Session) -> dict[str, int]:
 
 
 def seed_roles(db: Session, *, reset_role_perms: bool = False) -> dict[str, int]:
-    """内置角色 + 角色权限矩阵。"""
-    from app.modules.user.models import SysPermission, SysRole, SysRolePermission
+    """内置角色 + 角色权限矩阵。
+
+    ⚠️ **墓碑机制（迁移 0023）**：内置角色默认授权每次部署都会按 `ROLE_DEFAULT_CODES` 补齐
+    （`want - current`），但管理员在「权限配置」里**显式取消**的码记录在
+    `sys_role_permission_revoked` 中，这里跳过它们，避免"每次部署都把取消的默认菜单加回来"。
+    - 新版本新增的默认码不在墓碑里 → 仍会自动下发；
+    - 管理员重新勾选 → `set_role_permissions()` 删除墓碑 → 恢复可下发；
+    - `reset_role_perms=True` → 清空墓碑并多退少补，恢复出厂默认。
+    """
+    from app.modules.user.models import (
+        SysPermission,
+        SysRole,
+        SysRolePermission,
+        SysRolePermissionRevoked,
+    )
     from app.modules.user.permissions_def import BUILTIN_ROLES, ROLE_MATRIX
 
     perm_id_by_code = {
@@ -110,8 +123,10 @@ def seed_roles(db: Session, *, reset_role_perms: bool = False) -> dict[str, int]
             db.execute(select(SysRolePermission.permission_id).where(SysRolePermission.role_id == role.id)).scalars().all()
         )
         want = {perm_id_by_code[c] for c in perm_codes if c in perm_id_by_code}
+        revoked_codes: set[str] = set()
         if reset_role_perms:
-            # 显式重置：以 ROLE_MATRIX 为准，多退少补
+            # 显式重置：以 ROLE_MATRIX 为准，多退少补；同时清空「管理员撤销」墓碑（恢复出厂默认）
+            db.execute(delete(SysRolePermissionRevoked).where(SysRolePermissionRevoked.role_id == role.id))
             drop = current - want
             if drop:
                 db.execute(
@@ -119,10 +134,20 @@ def seed_roles(db: Session, *, reset_role_perms: bool = False) -> dict[str, int]
                         SysRolePermission.role_id == role.id, SysRolePermission.permission_id.in_(list(drop))
                     )
                 )
+        else:
+            # 管理员显式取消过的默认码 → 不再补回（迁移 0023）
+            revoked_codes = set(
+                db.execute(
+                    select(SysRolePermissionRevoked.permission_code).where(
+                        SysRolePermissionRevoked.role_id == role.id
+                    )
+                ).scalars().all()
+            )
+        blocked = {perm_id_by_code[c] for c in revoked_codes if c in perm_id_by_code}
         # 增量补齐（含 reset 场景）：新增权限点必须能自动下发，否则「新增页面/权限」后
         # 非管理员角色永远拿不到，管理员要到权限矩阵里逐个手勾（AGENTS.md §4.0 F3）。
-        # 注意：默认模式**只增不删**，保留管理员在页面上的调整。
-        add = want - current
+        # 注意：默认模式**只增不删**，且跳过墓碑（管理员显式撤销的码），保留管理员在页面上的调整。
+        add = want - current - blocked
         for pid in add:
             db.add(SysRolePermission(role_id=role.id, permission_id=pid))
         granted += len(add)

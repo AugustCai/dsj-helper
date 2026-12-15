@@ -29,6 +29,7 @@ from app.modules.user.models import (
     SysPermission,
     SysRole,
     SysRolePermission,
+    SysRolePermissionRevoked,
     SysUser,
     SysUserRole,
 )
@@ -779,6 +780,8 @@ def set_role_permissions(
     if not wanted:
         # 空授权：直接清空，不做级联展开（否则展开逻辑会把旧码"重新补回来"）
         _grant_codes(db, role_id, set())
+        # 管理员显式清空 = 这些码全部撤销 → 记墓碑，seed 不再把默认码补回来
+        _record_revocations(db, role_id, removed=previous, granted=set())
         db.flush()
         return {
             "role_id": role_id,
@@ -800,6 +803,9 @@ def set_role_permissions(
         warning = "配置了「维护应用导航」但没有勾「查看应用导航」：该角色能维护但看不到菜单"
 
     _grant_codes(db, role_id, pruned)
+    # 显式撤销的默认码记墓碑（seed_roles 补齐时跳过）；重新勾选的码清墓碑。
+    # 必须在 _grant_codes 之后：此时 previous - pruned 才是管理员真正取消的部分。
+    _record_revocations(db, role_id, removed=previous - pruned, granted=pruned)
     db.flush()
     return {
         "role_id": role_id,
@@ -808,6 +814,33 @@ def set_role_permissions(
         "removed": sorted(previous - pruned),
         "warning": warning,
     }
+
+
+def _record_revocations(db: Session, role_id: int, *, removed: set[str], granted: set[str]) -> None:
+    """同步「管理员显式撤销」墓碑（`sys_role_permission_revoked`）。
+
+    - `removed`（本次取消勾选的码）→ 写入墓碑；`seed_roles()` 下次补齐默认授权时跳过；
+    - `granted`（本次最终持有的码）→ 删除墓碑（重新勾选即恢复"可被默认下发"）。
+    幂等：已存在的墓碑不重复插入。
+    """
+    if granted:
+        db.execute(
+            delete(SysRolePermissionRevoked).where(
+                SysRolePermissionRevoked.role_id == role_id,
+                SysRolePermissionRevoked.permission_code.in_(list(granted)),
+            )
+        )
+    if removed:
+        existing = set(
+            db.execute(
+                select(SysRolePermissionRevoked.permission_code).where(
+                    SysRolePermissionRevoked.role_id == role_id,
+                    SysRolePermissionRevoked.permission_code.in_(list(removed)),
+                )
+            ).scalars().all()
+        )
+        for code in sorted(removed - existing):
+            db.add(SysRolePermissionRevoked(role_id=role_id, permission_code=code))
 
 
 def _is_custom_code(db: Session, code: str) -> bool:

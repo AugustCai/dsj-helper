@@ -317,6 +317,149 @@ class TestCascade:
         assert result["permission_codes"] == []
 
 
+# ====================================================================== 3.1 撤销墓碑（seed 不再重置管理员取消的默认授权）
+class TestRevocationTombstone:
+    """回归：每次部署都会跑 `seed`，`seed_roles()` 按 `ROLE_DEFAULT_CODES` 补齐内置角色；
+    管理员显式取消的默认码必须被记住（`sys_role_permission_revoked`），不能被重新补回来。"""
+
+    def _codes_of(self, db, role_code: str) -> set[str]:
+        from app.modules.user.access_service import _role_codes
+
+        return _role_codes(db, _role(db, role_code).id)
+
+    def test_revoked_default_action_stays_revoked_after_reseed(self, seeded):
+        from app.db.seed import seed_roles
+        from app.modules.user.access_service import set_role_permissions
+
+        role = _role(seeded, "operator")
+        assert "task:create" in self._codes_of(seeded, "operator")
+        keep = [c for c in pd.ROLE_DEFAULT_CODES["operator"] if c != "task:create"]
+        result = set_role_permissions(seeded, role.id, keep)
+        assert "task:create" in result["removed"]
+        seeded.flush()
+
+        # 模拟下一次部署启动：seed 重跑
+        seed_roles(seeded)
+        seeded.flush()
+        assert "task:create" not in self._codes_of(seeded, "operator"), "管理员取消的默认操作被 seed 补回来了"
+
+    def test_revoked_menu_group_survives_reseed_and_nav(self, seeded):
+        from app.db.seed import seed_roles
+        from app.modules.user.access_service import build_nav, set_role_permissions
+
+        role = _role(seeded, "operator")
+        resource_group_codes = {
+            "menu:menu.resource",
+            "menu:res.list",
+            "menu:res.plan",
+            "menu:res.job",
+            "menu:res.detail",
+            "resource:write",
+            "resource:edit",
+            "resource:import",
+            "resource:export",
+            "inspect:plan",
+            "inspect:plan_run",
+            "inspect:run_now",
+            "resource:to_task",
+        }
+        keep = [c for c in pd.ROLE_DEFAULT_CODES["operator"] if c not in resource_group_codes]
+        set_role_permissions(seeded, role.id, keep)
+        seeded.flush()
+
+        seed_roles(seeded)
+        seeded.flush()
+        codes = self._codes_of(seeded, "operator")
+        assert not (codes & resource_group_codes), "被取消的「数据资源」菜单/页面/操作被 seed 补回来了"
+
+        user = _make_user(seeded, "op_revoked", "operator")
+        keys = _menu_keys(build_nav(seeded, _current(seeded, user)))
+        assert "menu.resource" not in keys and "menu.res.list" not in keys
+
+    def test_new_default_code_still_auto_granted_while_revoked_skipped(self, seeded, monkeypatch):
+        """墓碑只拦被撤销的码；新版本新增的默认码（不在墓碑里）仍要自动下发给内置角色。"""
+        from app.db.seed import seed_roles
+        from app.modules.user.access_service import set_role_permissions
+        from app.modules.user import permissions_def as pdef
+
+        role = _role(seeded, "operator")
+        keep = [c for c in pd.ROLE_DEFAULT_CODES["operator"] if c != "task:create"]
+        set_role_permissions(seeded, role.id, keep)
+        seeded.flush()
+
+        matrix = {k: list(v) for k, v in pdef.ROLE_MATRIX.items()}
+        assert "menu:sys.perm" not in matrix["operator"]
+        matrix["operator"].append("menu:sys.perm")  # 模拟新版本新增的默认码
+        monkeypatch.setattr(pdef, "ROLE_MATRIX", matrix)
+
+        seed_roles(seeded)
+        seeded.flush()
+        codes = self._codes_of(seeded, "operator")
+        assert "menu:sys.perm" in codes, "新增默认码应自动下发"
+        assert "task:create" not in codes, "被管理员撤销的码不应被顺带补回"
+
+    def test_regranting_clears_tombstone(self, seeded):
+        """重新勾选 → 删除墓碑：之后再缺（如老数据/直接改库）seed 可以正常按默认补齐。"""
+        from app.db.seed import seed_roles
+        from app.modules.user.access_service import _grant_codes, set_role_permissions
+        from app.modules.user.models import SysRolePermissionRevoked
+
+        role = _role(seeded, "operator")
+        keep = [c for c in pd.ROLE_DEFAULT_CODES["operator"] if c != "task:create"]
+        set_role_permissions(seeded, role.id, keep)
+        seeded.flush()
+
+        # 重新勾回默认集
+        set_role_permissions(seeded, role.id, list(pd.ROLE_DEFAULT_CODES["operator"]))
+        seeded.flush()
+        left = seeded.execute(
+            select(SysRolePermissionRevoked).where(
+                SysRolePermissionRevoked.role_id == role.id,
+                SysRolePermissionRevoked.permission_code == "task:create",
+            )
+        ).scalars().all()
+        assert not left, "重新勾选后墓碑应被清除"
+
+        # 绕过 set_role_permissions 直接删掉该授权（无墓碑）→ seed 应按默认补齐
+        _grant_codes(seeded, role.id, self._codes_of(seeded, "operator") - {"task:create"})
+        seeded.flush()
+        seed_roles(seeded)
+        seeded.flush()
+        assert "task:create" in self._codes_of(seeded, "operator")
+
+    def test_explicit_empty_grant_is_revoked(self, seeded):
+        from app.db.seed import seed_roles
+        from app.modules.user.access_service import set_role_permissions
+
+        role = _role(seeded, "leader")
+        result = set_role_permissions(seeded, role.id, [])
+        assert result["permission_codes"] == []
+        seeded.flush()
+
+        seed_roles(seeded)
+        seeded.flush()
+        assert not self._codes_of(seeded, "leader"), "清空授权后 seed 不应补回任何默认码"
+
+    def test_reset_role_perms_clears_tombstones(self, seeded):
+        from app.db.seed import seed_roles
+        from app.modules.user.access_service import set_role_permissions
+        from app.modules.user.models import SysRolePermissionRevoked
+
+        role = _role(seeded, "operator")
+        keep = [c for c in pd.ROLE_DEFAULT_CODES["operator"] if c != "task:create"]
+        set_role_permissions(seeded, role.id, keep)
+        seeded.flush()
+        assert "task:create" not in self._codes_of(seeded, "operator")
+
+        seed_roles(seeded, reset_role_perms=True)
+        seeded.flush()
+        assert "task:create" in self._codes_of(seeded, "operator"), "reset_role_perms 应恢复出厂默认"
+        rows = seeded.execute(
+            select(SysRolePermissionRevoked).where(SysRolePermissionRevoked.role_id == role.id)
+        ).scalars().all()
+        assert not rows, "reset_role_perms 应清空墓碑"
+
+
 # ====================================================================== 4. 防锁死（Q4）
 class TestAccessAdminGuard:
     def test_cannot_revoke_last_access_menu_permission(self, seeded):

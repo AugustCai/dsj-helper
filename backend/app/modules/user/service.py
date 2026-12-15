@@ -788,6 +788,9 @@ def delete_role(db: Session, role_id: int) -> None:
     if in_use:
         raise conflict("ROLE_IN_USE", f"仍有 {int(in_use)} 个用户绑定该角色，请先在用户上解除后再删除")
     db.execute(delete(SysRolePermission).where(SysRolePermission.role_id == role_id))
+    from app.modules.user.models import SysRolePermissionRevoked
+
+    db.execute(delete(SysRolePermissionRevoked).where(SysRolePermissionRevoked.role_id == role_id))
     db.delete(role)
     db.flush()
 
