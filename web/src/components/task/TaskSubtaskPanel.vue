@@ -219,7 +219,7 @@
     </ul>
 
     <!-- 备注与附件（实施人本人可用，不需要管理者权限） -->
-    <el-dialog v-model="noteVisible" title="添加备注 / 附件" width="520px" append-to-body>
+    <el-dialog v-model="noteVisible" title="添加备注 / 附件" width="520px" append-to-body :before-close="noteGuard.beforeClose">
       <div class="note-sub">{{ noteTarget?.title }}</div>
       <el-form label-width="72px">
         <el-form-item label="备注">
@@ -240,13 +240,13 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="noteVisible = false">取消</el-button>
+        <el-button @click="noteGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="noteSaving" @click="saveNote">保存</el-button>
       </template>
     </el-dialog>
 
     <!-- 新增 / 编辑 -->
-    <el-dialog v-model="dialogVisible" :title="editing ? '编辑步骤' : '添加步骤'" width="520px" append-to-body>
+    <el-dialog v-model="dialogVisible" :title="editing ? '编辑步骤' : '添加步骤'" width="520px" append-to-body :before-close="stepGuard.beforeClose">
       <el-form ref="formRef" :model="form" :rules="rules" label-width="80px">
         <el-form-item label="步骤" prop="title">
           <el-input v-model="form.title" maxlength="255" show-word-limit placeholder="动词开头，如：确认源表最新分区" />
@@ -287,13 +287,13 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
+        <el-button @click="stepGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="saving" @click="save">保存</el-button>
       </template>
     </el-dialog>
 
     <!-- 批量指派（需求 v2.3）：把勾选的步骤一次性指派给同一批实施人 -->
-    <el-dialog v-model="batchVisible" title="批量指派实施人" width="460px">
+    <el-dialog v-model="batchVisible" title="批量指派实施人" width="460px" :before-close="batchGuard.beforeClose">
       <el-alert type="info" :closable="false" show-icon class="mb-12"
         :title="`将对勾选的 ${selectedIds.length} 个步骤统一指派；已取消的步骤会被跳过`" />
       <el-form label-width="88px">
@@ -306,7 +306,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="batchVisible = false">取消</el-button>
+        <el-button @click="batchGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="batchAssigning" @click="confirmBatchAssign">确认指派</el-button>
       </template>
     </el-dialog>
@@ -328,6 +328,7 @@ import { ATTACHMENT_LIMIT } from '@/utils/constants'
 import { docIcon, docIconFullName } from '@/utils/docIcon'
 import { fmtTime } from '@/utils/format'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 /**
  * 子任务附件的字段口径与 `AttachmentList` 的 `AttachmentFile` 一致（同一份数据来源）。
@@ -388,7 +389,6 @@ watch(
 const userOptions = ref<UserOption[]>([])
 const splitting = ref(false)
 const saving = ref(false)
-const dialogVisible = ref(false)
 const editing = ref<Subtask | null>(null)
 const formRef = ref<FormInstance>()
 const form = reactive<{ title: string; detail: string; note: string; files: SubtaskFile[]; assignee_ids: number[] }>({
@@ -401,6 +401,19 @@ const form = reactive<{ title: string; detail: string; note: string; files: Subt
 /** 附件 id 列表（`AttachmentUploader` 的 v-model；提交时以 `form.files` 为准） */
 const formFileIds = ref<number[]>([])
 const noteFileIds = ref<number[]>([])
+
+/** 添加 / 编辑步骤弹窗的未保存保护（与「新建运维任务」一致） */
+const stepGuard = useUnsavedGuard({
+  label: () => (editing.value ? '编辑步骤' : '添加步骤'),
+  snapshot: () => ({
+    title: form.title,
+    detail: form.detail,
+    note: form.note,
+    file_ids: form.files.map((f) => f.id),
+    assignee_ids: [...form.assignee_ids],
+  }),
+})
+const dialogVisible = stepGuard.visible
 
 const STATUS_OPTIONS = [
   { value: 'todo', label: '待开始' },
@@ -428,10 +441,19 @@ function canEditNote(s: Subtask): boolean {
   return (s.assignee_ids || (s.assignee_id ? [s.assignee_id] : [])).includes(props.meId)
 }
 
-const noteVisible = ref(false)
 const noteSaving = ref(false)
 const noteTarget = ref<Subtask | null>(null)
 const noteForm = reactive<{ note: string; files: SubtaskFile[] }>({ note: '', files: [] })
+/** 备注 / 附件弹窗的未保存保护 */
+const noteGuard = useUnsavedGuard({
+  label: '添加备注 / 附件',
+  snapshot: () => ({
+    note: noteForm.note,
+    file_ids: noteForm.files.map((f) => f.id),
+    uploader_ids: [...noteFileIds.value],
+  }),
+})
+const noteVisible = noteGuard.visible
 
 function openNote(s: Subtask) {
   noteTarget.value = s
@@ -439,6 +461,7 @@ function openNote(s: Subtask) {
   noteForm.files = [...(s.files || [])]
   noteFileIds.value = noteForm.files.map((f) => f.id)
   noteVisible.value = true
+  void noteGuard.markClean()
 }
 
 async function saveNote() {
@@ -451,7 +474,7 @@ async function saveNote() {
       file_ids: noteForm.files.map((f) => f.id),
     })
     ElMessage.success('已保存备注与附件')
-    noteVisible.value = false
+    noteGuard.closeSilently()
     await load()
   } catch {
     // http.ts 已 toast
@@ -517,14 +540,20 @@ watch(items, () => {
   if (kept.length !== selectedIds.value.length) selectedIds.value = kept
 })
 
-const batchVisible = ref(false)
 const batchAssigning = ref(false)
 const batchAssigneeIds = ref<number[]>([])
+/** 批量指派弹窗的未保存保护：选了实施人后误点遮罩不丢 */
+const batchGuard = useUnsavedGuard({
+  label: '批量指派实施人',
+  snapshot: () => ({ assignee_ids: [...batchAssigneeIds.value] }),
+})
+const batchVisible = batchGuard.visible
 
 function openBatchAssign() {
   if (!selectedIds.value.length) return ElMessage.warning('请先勾选步骤')
   batchAssigneeIds.value = []
   batchVisible.value = true
+  void batchGuard.markClean()
 }
 
 async function confirmBatchAssign() {
@@ -535,7 +564,7 @@ async function confirmBatchAssign() {
       subtask_ids: selectedIds.value,
       assignee_ids: batchAssigneeIds.value,
     })
-    batchVisible.value = false
+    batchGuard.closeSilently()
     if (res.failed === 0) {
       ElMessage.success(`已指派 ${res.success} 个步骤`)
     } else if (res.success > 0) {
@@ -747,6 +776,7 @@ function openCreate() {
   Object.assign(form, { title: '', detail: '', note: '', files: [], assignee_ids: [] })
   formFileIds.value = []
   dialogVisible.value = true
+  void stepGuard.markClean()
 }
 
 function openEdit(s: Subtask) {
@@ -760,6 +790,7 @@ function openEdit(s: Subtask) {
   })
   formFileIds.value = form.files.map((f) => f.id)
   dialogVisible.value = true
+  void stepGuard.markClean()
 }
 
 async function save() {
@@ -781,7 +812,7 @@ async function save() {
       await post(`/tasks/${props.taskId}/subtasks`, payload)
       ElMessage.success('已添加')
     }
-    dialogVisible.value = false
+    stepGuard.closeSilently()
     await load()
   } catch {
     // http.ts 已 toast

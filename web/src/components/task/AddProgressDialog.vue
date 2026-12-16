@@ -7,7 +7,7 @@
     现在：任意文件、上限 `ATTACHMENT_LIMIT`（20 个）、图片仍可点开大图、其它文件走
     `AttachmentList` 的类型徽标 + 预览/下载（与问题描述 / 子任务附件同一套渲染）。
   -->
-  <el-dialog :model-value="modelValue" :title="title" width="620px" append-to-body @update:model-value="close">
+  <el-dialog :model-value="modelValue" :title="title" width="620px" append-to-body :before-close="beforeClose" @update:model-value="onVisibleChange">
     <el-form ref="formRef" :model="form" :rules="rules" label-width="92px">
       <el-form-item :label="fieldLabel" prop="content">
         <el-input
@@ -35,7 +35,7 @@
     </el-form>
 
     <template #footer>
-      <el-button @click="close">取消</el-button>
+      <el-button @click="requestClose">取消</el-button>
       <el-button type="primary" :loading="saving" @click="submit">{{ confirmText || '提交' }}</el-button>
     </template>
   </el-dialog>
@@ -49,6 +49,7 @@ import { post } from '@/api/http'
 import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
 import { ATTACHMENT_LIMIT } from '@/utils/constants'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 const props = withDefaults(
   defineProps<{
@@ -95,6 +96,16 @@ const files = ref<AttachmentFile[]>([])
 const fileIds = ref<number[]>([])
 const saving = ref(false)
 
+/**
+ * 未保存保护（与「新建运维任务」一致）：
+ * 填了说明或传了附件后，误点遮罩 / ESC / × / 取消 → 提示「是否放弃未保存的内容？」；
+ * 未编辑直接关闭不提示。受控组件（`:model-value`）用 `confirmClose()` 拦截关闭，不走 `before-close`。
+ */
+const guard = useUnsavedGuard({
+  label: () => props.title || '添加处理记录',
+  snapshot: () => ({ content: form.content, file_ids: fileIds.value }),
+})
+
 /** 说明字段的中文标签（F1：别让界面出现 `summary` / `reason` 这种代号） */
 const fieldLabel = computed(() => {
   if (props.label) return props.label
@@ -105,7 +116,7 @@ const rules: FormRules = {
   content: [{ required: props.required, message: `请填写${fieldLabel.value}`, trigger: 'blur' }],
 }
 
-// 每次打开都清空（附件与说明不跨次带入）
+// 每次打开都清空（附件与说明不跨次带入），清空后再拍干净基线
 watch(
   () => props.modelValue,
   (v) => {
@@ -113,6 +124,7 @@ watch(
       form.content = ''
       files.value = []
       fileIds.value = []
+      void guard.markClean()
     }
   },
 )
@@ -131,6 +143,7 @@ async function submit() {
     }
     const res = await post(props.url, payload)
     emit('done', res)
+    // 提交成功：程序化关闭，跳过未保存提示
     emit('update:modelValue', false)
   } catch {
     // http.ts 已 toast
@@ -139,7 +152,32 @@ async function submit() {
   }
 }
 
-function close() {
+/**
+ * el-dialog 的 `before-close`：遮罩 / ESC / × 触发时先弹未保存确认，**主弹窗此时仍保持打开**。
+ * 不能只靠 `@update:model-value`——el-dialog 没有 before-close 时会先把自己的内部 visible 置 false，
+ * 确认框弹出来时主弹窗已关闭，点「取消」也回不来。
+ */
+async function beforeClose(done: () => void) {
+  if (!(await guard.confirmClose())) return
+  emit('update:modelValue', false)
+  done()
+}
+
+/** 受控关闭：遮罩 / ESC / × 已由 beforeClose 拦截，这里只兜底（含 afterLeave 回传） */
+function onVisibleChange(v: boolean) {
+  if (v) {
+    emit('update:modelValue', true)
+    return
+  }
+  // ⚠️ el-dialog 在离场动画结束（afterLeave）时还会再 emit 一次 `update:modelValue(false)`：
+  // 提交成功 / 程序化关闭时父组件早已把 modelValue 置为 false，这次回传不能当成"用户主动关闭"
+  // 再走 confirmClose，否则提交记录后会误弹「放弃未保存内容」。
+  if (!props.modelValue) return
+  void requestClose()
+}
+
+async function requestClose() {
+  if (!(await guard.confirmClose())) return
   emit('update:modelValue', false)
 }
 </script>

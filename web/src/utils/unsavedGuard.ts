@@ -57,8 +57,11 @@ import { ElMessageBox } from 'element-plus'
 import { nextTick, ref, type Ref } from 'vue'
 
 export interface GuardOptions {
-  /** 给用户看的对象名，用于提示文案，如「新建运维任务」「编辑用户」 */
-  label: string
+  /**
+   * 给用户看的对象名，用于提示文案，如「新建运维任务」「编辑用户」。
+   * 传函数时每次提示时读取（用于同一弹窗多标题/多动作复用，如处理记录弹窗的「提交完成」「停止任务」）。
+   */
+  label: string | (() => string)
   /** 采集用于比对的快照（返回一个可 JSON 序列化的对象） */
   snapshot: () => unknown
 }
@@ -151,8 +154,9 @@ export function useUnsavedGuard(opts: GuardOptions): GuardExposed {
     prompting = true
     dirty.value = true
     try {
+      const label = typeof opts.label === 'function' ? opts.label() : opts.label
       await ElMessageBox.confirm(
-        `「${opts.label}」是否放弃未保存的内容？`,
+        `「${label}」是否放弃未保存的内容？`,
         '放弃未保存的内容',
         {
           // cancel 与 close（× / ESC）必须区分：两者都要"继续编辑"，不能当成放弃

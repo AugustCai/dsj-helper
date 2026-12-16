@@ -60,16 +60,53 @@ const createVisible = guard.visible   // 兼容既有代码
 
 ### 模式 B：受控组件（`:model-value` + `@update:model-value`）
 
+**必须同时绑 `:before-close`**：
+
+```html
+<el-dialog
+  :model-value="modelValue"
+  :before-close="beforeClose"
+  @update:model-value="onModelUpdate"
+>
+```
+
 ```ts
 const guard = useUnsavedGuard({ label, snapshot: () => form })
 
+/**
+ * 遮罩 / ESC / × 走这里：el-dialog 会等 done() 才关闭。
+ * 选「取消」直接 return、不调 done / 不 emit → 主弹窗保持打开、内容保留。
+ */
+async function beforeClose(done: () => void) {
+  if (!(await guard.confirmClose())) return
+  emit('update:modelValue', false)
+  done()
+}
+
 async function onModelUpdate(v: boolean) {
   if (v) { emit('update:modelValue', true); await guard.markClean(); return }
+  // ⚠️ 必须先判 props.modelValue：程序化关闭 / 确认放弃后父组件已置 false，
+  // el-dialog 离场动画结束（afterLeave）还会回传一次 update:modelValue(false)；
+  // 不忽略会在提交成功后误弹「放弃未保存内容」
+  if (!props.modelValue) return
   if (await guard.confirmClose()) emit('update:modelValue', false)
 }
 ```
 
-受控组件**不要**再绑 `before-close`——会与 `update:model-value` 二次确认互相打架。
+⚠️ **不能只靠 `@update:model-value` 拦截用户关闭**：el-dialog 没绑 `before-close` 时，
+点遮罩 / ESC / × 会先把自己的内部 `visible` 置 false（主弹窗立刻消失），再在 `afterLeave`
+才 emit `update:modelValue(false)`。此时确认框才弹出来 → 选「取消」主弹窗也不会回来，
+且父组件的 `modelValue` 仍为 `true`，再点打开按钮也不会重新弹出。`before-close` 正是把
+"确认"提前到真正关闭之前。
+
+保存成功后的程序化关闭直接 `emit('update:modelValue', false)`，跳过未保存检查；
+注意必须在回填 / 重置完成之后才 `markClean()`（异步数据落地后基线才不会把回填当成编辑）。
+
+### 动态标题
+
+`label` 支持传函数，在每次弹提示时读取。同一个弹窗复用多种动作时用它给出准确标题，
+例如 `AddProgressDialog` 的 `label: () => props.title`（「提交完成」「停止任务」「添加处理记录」等），
+或子任务弹窗 `() => (editing.value ? '编辑步骤' : '添加步骤')`。
 
 ---
 
@@ -85,6 +122,14 @@ async function onModelUpdate(v: boolean) {
 | 位置 | 弹窗 |
 |---|---|
 | `views/task/TaskListView.vue` | 新建任务（运维/专项）、批量派发、批量打回 |
+| `views/task/TaskDetailView.vue` | 变更任务分类 |
+| `views/task/ShareDialog.vue` | 分享任务（有效期/口令/选项） |
+| `components/task/TaskOpsDetail.vue` | 派发任务、转为专项任务、修改任务标题、升级任务优先级、编辑协作人 |
+| `components/task/AddProgressDialog.vue` | 添加处理记录、接收、开始处理、提交完成、确认完成、打回、重新打开、撤销、停止任务、挂起、恢复（任务详情与任务列表共用，同文件已统一保护） |
+| `components/task/TaskSubtaskPanel.vue` | 添加备注 / 附件、添加 / 编辑步骤、批量指派实施人 |
+| `components/task/TaskProblemReview.vue` | AI 评审（问题描述问答草稿） |
+
+> 任务详情里的 `DangerConfirm`（转为专项任务二次确认）只是确认框，没有可填写内容，不接未保存保护。
 
 已验证（Playwright，11/11）：未编辑点遮罩直接关闭、已编辑弹出「取消/确定」、
 点「取消」与右上角 × 均继续编辑且输入不丢、点「确定」放弃并关闭、重开后内容已清空。

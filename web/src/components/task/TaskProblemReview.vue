@@ -9,13 +9,15 @@
 -->
 <template>
   <el-dialog
-    v-model="visible"
+    :model-value="modelValue"
     :title="headerTitle"
     width="560px"
     top="6vh"
     class="problem-review"
     destroy-on-close
     :close-on-click-modal="false"
+    :before-close="beforeClose"
+    @update:model-value="onVisibleUpdate"
     @closed="onClosed"
   >
     <!-- 加载首轮问题 -->
@@ -110,6 +112,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, reactive, ref, watch } from 'vue'
 import { del, errorMessage, post } from '@/api/http'
 import EmptyState from '@/components/common/EmptyState.vue'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 interface ReviewQuestion {
   id: string
@@ -143,11 +146,6 @@ const emit = defineEmits<{
   (e: 'applied'): void
 }>()
 
-const visible = computed({
-  get: () => props.modelValue,
-  set: (v: boolean) => emit('update:modelValue', v),
-})
-
 const loading = ref(false)
 const submitting = ref(false)
 const applying = ref(false)
@@ -157,6 +155,16 @@ const session = ref<ReviewSession | null>(null)
 const historyOpen = ref(false)
 /** 当前轮每题的草稿：单选 + 自由作答 */
 const draft = reactive<Record<string, { choice: string; text: string }>>({})
+
+/** 评审弹窗未保存保护：本轮已作答未提交时关闭需确认（与「新建运维任务」一致） */
+const guard = useUnsavedGuard({
+  label: 'AI 评审',
+  snapshot: () => {
+    const out: Record<string, { choice: string; text: string }> = {}
+    for (const [k, v] of Object.entries(draft)) out[k] = { choice: v.choice, text: v.text }
+    return out
+  },
+})
 
 const headerTitle = computed(() => {
   if (session.value?.status === 'done') return 'AI 评审 · 已澄清'
@@ -208,6 +216,7 @@ async function start() {
     const res = await post<ReviewSession>(`/tasks/${props.taskId}/problem-ai/review/start`, {}, true)
     session.value = res
     resetDraft()
+    void guard.markClean()
     if (res.resumed && res.status === 'active') ElMessage.info('已恢复上次未完成的评审')
   } catch (e) {
     const code = (e as any)?.response?.data?.code
@@ -237,6 +246,7 @@ async function submitAnswer() {
     const res = await post<ReviewSession>(`/tasks/${props.taskId}/problem-ai/review/answer`, { session_id: s.session_id, answers })
     session.value = res
     resetDraft()
+    void guard.markClean()
     if (res.status === 'done') ElMessage.success('AI 认为信息已足够，可点「一键并入问题描述」')
   } catch {
     // http.ts 已 toast
@@ -253,7 +263,7 @@ async function doApply() {
     await post(`/tasks/${props.taskId}/problem-ai/review/apply`, { session_id: s.session_id })
     ElMessage.success('已并入问题描述')
     emit('applied')
-    visible.value = false
+    emit('update:modelValue', false)
   } catch {
     // http.ts 已 toast（如 REVIEW_ALREADY_APPLIED）
   } finally {
@@ -280,7 +290,8 @@ async function doCancel() {
   canceling.value = true
   try {
     await del(`/tasks/${props.taskId}/problem-ai/review/${s.session_id}`)
-    close()
+    // 已结束评审：程序化关闭，跳过未保存提示
+    emit('update:modelValue', false)
   } catch {
     // http.ts 已 toast；**失败不关弹窗**，避免用户以为已结束
   } finally {
@@ -288,8 +299,28 @@ async function doCancel() {
   }
 }
 
+/** × / ESC / 遮罩 在 el-dialog 真正关闭前先确认；选「取消」时主弹窗保持打开（同 AddProgressDialog） */
+async function beforeClose(done: () => void) {
+  if (!(await guard.confirmClose())) return
+  emit('update:modelValue', false)
+  done()
+}
+
+/** 受控关闭：× / ESC / 「结束评审」/ 知道了 都先过未保存检查 */
+async function onVisibleUpdate(v: boolean) {
+  if (v) {
+    emit('update:modelValue', true)
+    return
+  }
+  // 程序化关闭 / 结束评审 / 并入问题描述后父组件已置 false；el-dialog afterLeave 还会回传一次
+  // `update:modelValue(false)`，忽略它，否则提交完成后会误弹「放弃未保存内容」。
+  if (!props.modelValue) return
+  if (!(await guard.confirmClose())) return
+  emit('update:modelValue', false)
+}
+
 function close() {
-  visible.value = false
+  void onVisibleUpdate(false)
 }
 
 function onClosed() {
@@ -297,6 +328,7 @@ function onClosed() {
   session.value = null
   errorMsg.value = ''
   resetDraft()
+  void guard.markClean()
   historyOpen.value = false
 }
 </script>

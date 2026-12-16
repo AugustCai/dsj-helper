@@ -1,5 +1,5 @@
 <template>
-  <el-dialog :model-value="modelValue" title="分享任务（免登录只读）" width="760px" top="8vh" @update:model-value="close" @open="load">
+  <el-dialog :model-value="modelValue" title="分享任务（免登录只读）" width="760px" top="8vh" :before-close="beforeClose" @update:model-value="onVisibleUpdate" @open="load">
     <div class="share-form">
       <el-form label-width="104px" size="default">
         <el-row :gutter="12">
@@ -93,6 +93,7 @@ import { del, get, post } from '@/api/http'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { fmtTime } from '@/utils/format'
 import { copyText } from '@/utils/clipboard'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 /**
  * 分享弹窗（docs/07 §6 / docs/10 §8）
@@ -112,7 +113,29 @@ const form = reactive({ expire_hours: 168, passcode: '', mask_sensitive: true, w
 
 const passcodeTip = computed(() => (form.passcode ? '已设置访问口令，请单独告知对方' : '无口令，任何拿到链接的人均可访问'))
 
-function close() {
+/** 分享设置未保存保护（与「新建运维任务」一致）：改过有效期/口令/选项后误点遮罩不丢 */
+const guard = useUnsavedGuard({
+  label: '分享任务',
+  snapshot: () => ({ ...form }),
+})
+
+/** 遮罩 / ESC / × 在 el-dialog 真正关闭前先确认，选「取消」时主弹窗保持打开（同 AddProgressDialog） */
+async function beforeClose(done: () => void) {
+  if (!(await guard.confirmClose())) return
+  emit('update:modelValue', false)
+  done()
+}
+
+/** 受控关闭：遮罩 / ESC / × 已由 beforeClose 拦截，这里兜底程序化关闭的回传 */
+async function onVisibleUpdate(v: boolean) {
+  if (v) {
+    emit('update:modelValue', true)
+    return
+  }
+  // el-dialog afterLeave 会在程序化关闭后回传一次 update:modelValue(false)；此时父组件已关，
+  // 忽略该回传，避免关闭/提交后再次触发未保存确认（同 AddProgressDialog）。
+  if (!props.modelValue) return
+  if (!(await guard.confirmClose())) return
   emit('update:modelValue', false)
 }
 
@@ -186,6 +209,7 @@ watch(
   (v) => {
     if (v) {
       newShare.value = null
+      void guard.markClean()
       load()
     }
   },

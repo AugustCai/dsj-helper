@@ -35,7 +35,7 @@
     <ShareDialog v-model="shareVisible" :task-id="task.id" :task-no="task.task_no" />
 
     <!-- 变更分类（docs/22 §4.6 / §5.4）：跨一级时会提示影响；正文**不重排**（不重新铺模板） -->
-    <el-dialog v-model="showCategoryDialog" title="变更任务分类" width="560px" @closed="resetCategoryDialog">
+    <el-dialog v-model="showCategoryDialog" title="变更任务分类" width="560px" :before-close="categoryGuard.beforeClose" @closed="resetCategoryDialog">
       <el-alert
         v-if="categoryChangeWarning"
         type="warning"
@@ -91,7 +91,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="showCategoryDialog = false">取消</el-button>
+        <el-button @click="categoryGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="catChanging" :disabled="!pendingCategoryId" @click="submitCategoryChange">
           确认变更
         </el-button>
@@ -122,6 +122,7 @@ import { useAuthStore } from '@/stores/auth'
 import { copyText } from '@/utils/clipboard'
 import { SAVE_TYPES, TASK_CATEGORY_TYPE_OPTIONS, TASK_STATUS, labelOf, typeOf } from '@/utils/constants'
 import { dueText, fmtTime, fmtTimeSec, fromNow, isOverdue } from '@/utils/format'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 import MemberDialog from '@/views/task/MemberDialog.vue'
 import ShareDialog from '@/views/task/ShareDialog.vue'
 
@@ -276,7 +277,6 @@ const mentionMap = computed(() => {
 const catLoading = ref(false)
 const catChanging = ref(false)
 const categoryList = ref<TaskCategory[]>([])
-const showCategoryDialog = ref(false)
 /** 弹窗里的级联值：`[task_type, category_id]` */
 const categoryDialogChanging = ref<(string | number)[]>([])
 const pendingCategoryId = ref<number | null>(null)
@@ -284,6 +284,15 @@ const pendingCategoryId = ref<number | null>(null)
 const categoryChangeWarning = ref('')
 /** 变更分类弹窗里的「所属专项」：转换后写入 `project_id`（需求：专项任务需选择专项） */
 const categoryDialogProjectId = ref<number | null>(null)
+/** 变更分类弹窗未保存保护（与「新建运维任务」一致） */
+const categoryGuard = useUnsavedGuard({
+  label: '变更任务分类',
+  snapshot: () => ({
+    category: [...categoryDialogChanging.value],
+    project_id: categoryDialogProjectId.value,
+  }),
+})
+const showCategoryDialog = categoryGuard.visible
 /** 可选的专项列表（弹窗首次打开时拉一次） */
 const projectOptions = ref<{ id: number; name: string }[]>([])
 const projLoading = ref(false)
@@ -348,6 +357,7 @@ async function openCategoryDialog() {
   categoryDialogProjectId.value = cur?.project_id ? Number(cur.project_id) : null
   categoryChangeWarning.value = ''
   showCategoryDialog.value = true
+  void categoryGuard.markClean()
 }
 
 /** 拉专项下拉（每个会话只拉一次；无 `proj.list` 权限时退化为空列表，不弹错误 toast） */
@@ -408,7 +418,7 @@ async function submitCategoryChange() {
       await patch(`/tasks/${taskId.value}`, { project_id: wantProject })
     }
     ElMessage.success('分类已变更')
-    showCategoryDialog.value = false
+    categoryGuard.closeSilently()
     await loadTask(true)
     await Promise.all([loadActivities(), loadEditLogs()])
   } catch {

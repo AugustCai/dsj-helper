@@ -353,7 +353,7 @@
     </div>
 
     <!-- 派发弹窗 -->
-    <el-dialog v-model="assignVisible" title="派发任务" width="480px" append-to-body>
+    <el-dialog v-model="assignVisible" title="派发任务" width="480px" append-to-body :before-close="assignGuard.beforeClose">
       <el-form label-width="88px">
         <el-form-item label="处理人" required>
           <el-select v-model="assignForm.assignee_id" filterable placeholder="选择处理人" style="width: 100%">
@@ -385,7 +385,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="assignVisible = false">取消</el-button>
+        <el-button @click="assignGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="busy === 'assign'" @click="doAssign">确认派发</el-button>
       </template>
     </el-dialog>
@@ -410,7 +410,7 @@
       ① 选目标专项分类（选分类即决定 task_type，没有「任务类型」开关）
       ② DangerConfirm 二次确认（v1.17：仅改分类，流程/状态/正文/记录均不变，可改回）
     -->
-    <el-dialog v-model="convertVisible" title="转为专项任务" width="520px" append-to-body :close-on-click-modal="false">
+    <el-dialog v-model="convertVisible" title="转为专项任务" width="520px" append-to-body :close-on-click-modal="false" :before-close="convertGuard.beforeClose">
       <el-alert type="info" :closable="false" show-icon class="mb-12" title="转换只改「任务分类」，流程、状态、正文与处理记录全部保持原样。" />
       <el-form label-width="88px">
         <el-form-item label="当前分类">
@@ -463,7 +463,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="convertVisible = false">取消</el-button>
+        <el-button @click="convertGuard.requestClose()">取消</el-button>
         <el-button type="danger" :disabled="!convertCategoryId" @click="askConvertConfirm">下一步</el-button>
       </template>
     </el-dialog>
@@ -479,7 +479,7 @@
     />
 
     <!-- 改标题（第 13 轮需求 2） -->
-    <el-dialog v-model="titleDialogVisible" title="修改任务标题" width="520px" append-to-body>
+    <el-dialog v-model="titleDialogVisible" title="修改任务标题" width="520px" append-to-body :before-close="titleGuard.beforeClose">
       <el-form label-width="72px" @submit.prevent>
         <el-form-item label="标题" required>
           <el-input
@@ -496,13 +496,13 @@
         <span>改名会通知相关人（责任人 / 处理人 / 创建人 / 协作人），并在处理记录里留痕。</span>
       </div>
       <template #footer>
-        <el-button @click="titleDialogVisible = false">取消</el-button>
+        <el-button @click="titleGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="busy === 'title'" @click="saveTitle">保存</el-button>
       </template>
     </el-dialog>
 
     <!-- 升优先级（第 13 轮需求 3）：只列「同级或更高」，降级选项直接不出现 -->
-    <el-dialog v-model="priorityDialogVisible" title="升级任务优先级" width="520px" append-to-body>
+    <el-dialog v-model="priorityDialogVisible" title="升级任务优先级" width="520px" append-to-body :before-close="priorityGuard.beforeClose">
       <el-alert
         type="info"
         :closable="false"
@@ -532,7 +532,7 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="priorityDialogVisible = false">取消</el-button>
+        <el-button @click="priorityGuard.requestClose()">取消</el-button>
         <el-button
           type="primary"
           :loading="busy === 'priority'"
@@ -552,7 +552,7 @@
       - 「手动添加」：可移除。
       新加的人走「添加协作人」选择框。
     -->
-    <el-dialog v-model="memberDialogVisible" title="编辑协作人" width="600px" append-to-body @open="loadMemberCandidates">
+    <el-dialog v-model="memberDialogVisible" title="编辑协作人" width="600px" append-to-body :before-close="memberGuard.beforeClose" @open="loadMemberCandidates">
       <el-alert
         type="info"
         :closable="false"
@@ -625,7 +625,7 @@
       </el-form>
 
       <template #footer>
-        <el-button @click="memberDialogVisible = false">取消</el-button>
+        <el-button @click="memberGuard.requestClose()">取消</el-button>
         <el-button type="primary" :loading="busy === 'member'" @click="saveMembers">保存</el-button>
       </template>
     </el-dialog>
@@ -674,6 +674,7 @@ import {
 } from '@/utils/constants'
 import { fmtDate, fmtTime } from '@/utils/format'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
+import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 const props = withDefaults(
   defineProps<{
@@ -730,7 +731,6 @@ const canSeeProjects = computed(() => auth.hasPage('proj.list'))
 const auth = useAuthStore()
 
 const busy = ref('')
-const assignVisible = ref(false)
 const dialogVisible = ref(false)
 const assignForm = reactive<{ assignee_id: number | null; due_at: string | null; content: string }>({
   assignee_id: null,
@@ -744,6 +744,17 @@ const assignForm = reactive<{ assignee_id: number | null; due_at: string | null;
  */
 const assignFiles = ref<AttachmentFile[]>([])
 const assignFileIds = ref<number[]>([])
+/** 派发弹窗未保存保护（与「新建运维任务」一致） */
+const assignGuard = useUnsavedGuard({
+  label: '派发任务',
+  snapshot: () => ({
+    assignee_id: assignForm.assignee_id,
+    due_at: assignForm.due_at,
+    content: assignForm.content,
+    file_ids: [...assignFileIds.value],
+  }),
+})
+const assignVisible = assignGuard.visible
 
 /** 打开派发弹窗时重置上一次的残留（附件/说明不该跨次带入） */
 function openAssignDialog() {
@@ -753,6 +764,7 @@ function openAssignDialog() {
   assignFiles.value = []
   assignFileIds.value = []
   assignVisible.value = true
+  void assignGuard.markClean()
 }
 
 const task = computed(() => props.task)
@@ -804,11 +816,16 @@ function responsibleHelp(r: any) {
  * 提交仍走 `PUT /members` 的整体设置：传 `手动添加的人 + 本次新增的人`
  * （步骤派生的人由后端自行保留，传不传都不影响，这里不传以免混淆）。
  */
-const memberDialogVisible = ref(false)
 /** 本次要保留/新增的「手动旁观者」id（步骤派生的人不在其中） */
 const memberManualIds = ref<number[]>([])
 /** 选择框里刚挑中、尚未提交的新增人 */
 const memberToAdd = ref<number[]>([])
+/** 编辑协作人弹窗未保存保护 */
+const memberGuard = useUnsavedGuard({
+  label: '编辑协作人',
+  snapshot: () => ({ manual_ids: [...memberManualIds.value], to_add: [...memberToAdd.value] }),
+})
+const memberDialogVisible = memberGuard.visible
 const memberCandidates = ref<UserOption[]>([])
 const memberLoading = ref(false)
 
@@ -837,6 +854,7 @@ function openMemberDialog() {
     .filter(Boolean)
   memberToAdd.value = []
   memberDialogVisible.value = true
+  void memberGuard.markClean()
 }
 
 /** 从"手动添加"里移除一个（提交后才真正生效） */
@@ -859,7 +877,7 @@ async function saveMembers() {
     const ids = [...new Set([...memberManualIds.value, ...memberToAdd.value])]
     await put(`/tasks/${task.value.id}/members`, { user_ids: ids })
     ElMessage.success('协作人已更新')
-    memberDialogVisible.value = false
+    memberGuard.closeSilently()
     memberToAdd.value = []
     emit('updated')
   } catch {
@@ -871,8 +889,13 @@ async function saveMembers() {
 
 /* ==================================================================== 改标题（第 13 轮需求 2） */
 const canEditMeta = computed(() => Boolean(props.canMetaEdit))
-const titleDialogVisible = ref(false)
 const titleDraft = ref('')
+/** 改标题弹窗未保存保护 */
+const titleGuard = useUnsavedGuard({
+  label: '修改任务标题',
+  snapshot: () => ({ title: titleDraft.value }),
+})
+const titleDialogVisible = titleGuard.visible
 
 /** 标题为何不能改（给按钮的 tooltip；空串表示可改） */
 const titleEditHint = computed(() => {
@@ -887,6 +910,7 @@ function openTitleDialog() {
   }
   titleDraft.value = task.value?.title || ''
   titleDialogVisible.value = true
+  void titleGuard.markClean()
 }
 
 async function saveTitle() {
@@ -903,7 +927,7 @@ async function saveTitle() {
   try {
     await patch(`/tasks/${task.value.id}`, { title: text })
     ElMessage.success('标题已修改')
-    titleDialogVisible.value = false
+    titleGuard.closeSilently()
     emit('updated')
   } catch {
     /* http.ts 已 toast */
@@ -916,8 +940,13 @@ async function saveTitle() {
  * **只能升级**：`upgradeTargets` 只含"同级或更高"，降级选项根本不出现在界面上；
  * 后端仍会 422 `PRIORITY_DOWNGRADE`（前端预判不替代后端裁决）。
  */
-const priorityDialogVisible = ref(false)
 const priorityDraft = ref('')
+/** 升级优先级弹窗未保存保护 */
+const priorityGuard = useUnsavedGuard({
+  label: '升级任务优先级',
+  snapshot: () => ({ priority: priorityDraft.value }),
+})
+const priorityDialogVisible = priorityGuard.visible
 const upgradeTargets = computed<string[]>(() => upgradeablePriorities(task.value?.priority))
 
 function openPriorityDialog() {
@@ -928,6 +957,7 @@ function openPriorityDialog() {
   }
   priorityDraft.value = candidates[0]
   priorityDialogVisible.value = true
+  void priorityGuard.markClean()
 }
 
 async function savePriority() {
@@ -941,7 +971,7 @@ async function savePriority() {
   try {
     await patch(`/tasks/${task.value.id}`, { priority: to })
     ElMessage.success(`优先级已升级为 ${to}`)
-    priorityDialogVisible.value = false
+    priorityGuard.closeSilently()
     emit('updated')
   } catch {
     /* http.ts 已 toast；后端 422 PRIORITY_DOWNGRADE 的 message 会直接显示 */
@@ -1291,7 +1321,7 @@ async function doAssign() {
       }),
     '已派发',
   )
-  assignVisible.value = false
+  assignGuard.closeSilently()
   assignFiles.value = []
 }
 
@@ -1331,12 +1361,21 @@ const canConvertToProject = computed(() => {
   return categoryChangeFlag.value.allowed
 })
 
-const convertVisible = ref(false)
 const convertConfirmVisible = ref(false)
 const convertCategoryId = ref<number | null>(null)
 const convertNote = ref('')
 /** 转换后归属的专项（可选，留空 = 不归属）——用户反馈"转换专项任务没法选专项" */
 const convertProjectId = ref<number | null>(null)
+/** 转为专项任务弹窗未保存保护 */
+const convertGuard = useUnsavedGuard({
+  label: '转为专项任务',
+  snapshot: () => ({
+    category_id: convertCategoryId.value,
+    note: convertNote.value,
+    project_id: convertProjectId.value,
+  }),
+})
+const convertVisible = convertGuard.visible
 const projectOptions = ref<{ id: number; name: string }[]>([])
 const projLoading = ref(false)
 const converting = ref(false)
@@ -1385,6 +1424,7 @@ const onMoreCommand = async (command: string) => {
   convertNote.value = ''
   convertProjectId.value = null
   convertVisible.value = true
+  void convertGuard.markClean()
   void loadProjectsForConvert()
   if (categories.value.length) return
   categoryLoading.value = true
@@ -1399,7 +1439,7 @@ const onMoreCommand = async (command: string) => {
 /** 第一步 → 第二步：进二次确认（DangerConfirm），此时不提交 */
 function askConvertConfirm() {
   if (!convertCategoryId.value) return
-  convertVisible.value = false
+  convertGuard.closeSilently()
   convertConfirmVisible.value = true
 }
 
@@ -1421,7 +1461,7 @@ async function doConvert() {
     }
     ElMessage.success(`已转为专项任务${out?.category_name ? `「${out.category_name}」` : ''}`)
     convertConfirmVisible.value = false
-    convertVisible.value = false
+    convertGuard.closeSilently()
     emit('converted')
     emit('updated')
   } catch {
