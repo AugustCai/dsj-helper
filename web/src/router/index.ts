@@ -90,7 +90,7 @@ const routes: RouteRecordRaw[] = [
       //    老书签 /system/audit 会落到 404——这里保留一条**重定向**，
       //    指向合并页并带上 tab 参数，避免用户丢入口（见下）。
       { path: 'system/logs', name: 'sys-logs', component: () => import('@/views/system/LogsView.vue'), meta: { title: '系统日志', page_key: 'sys.log' } },
-      { path: 'system/audit', redirect: { path: '/system/logs', query: { tab: 'audit' } } },
+      { path: 'system/audit', redirect: (to: any) => ({ path: '/system/logs', query: { ...to.query, tab: 'audit' } }) },
       // 周报模板（docs/27 §7.6）：正文模板 / AI 提示词 / 生成时间（星期几 + 几点）
       { path: 'system/report-template', name: 'sys-report-template', component: () => import('@/views/system/ReportTemplateView.vue'), meta: { title: '周报模板', page_key: 'sys.report_template' } },
       // 台账设置（docs/31）：动态台账的**配置端**。查看端**不新增路由**——

@@ -18,9 +18,9 @@
           <el-select v-model="q.role_id" placeholder="角色" clearable style="width: 140px" @change="reloadUsers">
             <el-option v-for="r in roles" :key="r.id" :label="r.name" :value="r.id" />
           </el-select>
-          <el-select v-model="q.enabled" placeholder="状态" clearable style="width: 110px" @change="reloadUsers">
-            <el-option label="启用" :value="true" />
-            <el-option label="禁用" :value="false" />
+          <el-select v-model="q.status" placeholder="状态" clearable style="width: 110px" @change="reloadUsers">
+            <el-option label="启用" :value="1" />
+            <el-option label="禁用" :value="0" />
           </el-select>
           <el-button :icon="Search" @click="reloadUsers">查询</el-button>
           <div class="spacer" />
@@ -65,7 +65,7 @@
             </el-table-column>
             <el-table-column label="状态" width="90">
               <template #default="{ row }">
-                <el-tag size="small" :type="row.enabled === false ? 'info' : 'success'">{{ row.enabled === false ? '已禁用' : '启用' }}</el-tag>
+                <el-tag size="small" :type="row.status === 0 ? 'info' : 'success'">{{ row.status === 0 ? '已禁用' : '启用' }}</el-tag>
               </template>
             </el-table-column>
             <el-table-column label="操作" width="200" fixed="right">
@@ -76,7 +76,7 @@
                     <el-link :underline="false">更多</el-link>
                     <template #dropdown>
                       <el-dropdown-menu>
-                        <el-dropdown-item command="toggle">{{ row.enabled === false ? '启用账号' : '禁用账号' }}</el-dropdown-item>
+                        <el-dropdown-item command="toggle">{{ row.status === 0 ? '启用账号' : '禁用账号' }}</el-dropdown-item>
                         <el-dropdown-item command="reset">重置密码</el-dropdown-item>
                         <el-dropdown-item v-if="row.id !== auth.user?.id" command="forceLogout">强制下线</el-dropdown-item>
                         <el-dropdown-item command="handover">资源与任务交接</el-dropdown-item>
@@ -312,7 +312,7 @@
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import { del, post, put, safeGet, safePage } from '@/api/http'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -324,6 +324,7 @@ import { queryToForm } from '@/utils/common'
 import { DATA_SCOPES, labelOf } from '@/utils/constants'
 
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const tab = ref<'users' | 'roles'>((route.query.tab as any) || 'users')
 
@@ -360,7 +361,8 @@ function orgName(id?: number) {
 }
 
 // ---------------- 用户列表 ----------------
-const q = reactive<any>({ page: 1, page_size: 20, keyword: '', org_id: undefined, role_id: undefined, enabled: undefined })
+// 查询条件与后端 `GET /users` 入参对齐：状态用 `status`（1/0），角色用 `role_code`
+const q = reactive<any>({ page: 1, page_size: 20, keyword: '', org_id: undefined, role_id: undefined, status: undefined })
 const users = ref<any[]>([])
 const usersTotal = ref(0)
 const usersLoading = ref(false)
@@ -368,7 +370,16 @@ const usersLoading = ref(false)
 async function loadUsers() {
   usersLoading.value = true
   try {
-    const res = await safePage<any>('/users', JSON.parse(JSON.stringify(q)))
+    const params: Record<string, any> = {
+      page: q.page,
+      page_size: q.page_size,
+      keyword: q.keyword || undefined,
+      org_id: q.org_id ?? undefined,
+      status: q.status ?? undefined,
+    }
+    const role = roles.value.find((r: any) => r.id === q.role_id)
+    if (role?.code) params.role_code = role.code
+    const res = await safePage<any>('/users', JSON.parse(JSON.stringify(params)))
     users.value = res.items || []
     usersTotal.value = res.total || 0
   } finally {
@@ -425,7 +436,7 @@ function openEdit(row?: any) {
     data_scope: row?.data_scope || 'SELF',
     email: row?.email || '',
     phone: row?.phone || '',
-    enabled: row?.enabled !== false,
+    enabled: row ? row.status !== 0 : true,
   })
   editVisible.value = true
   formRef.value?.clearValidate?.()
@@ -451,6 +462,8 @@ async function saveUser() {
       phone: form.phone || null,
       org_id: form.org_id ?? null,
       role_codes: roleCodes,
+      // 后端状态字段是 status（1 启用 / 0 禁用），不是 enabled
+      status: form.enabled ? 1 : 0,
     }
     if (editing.value) {
       await put(`/users/${editing.value.id}`, payload)
@@ -516,7 +529,9 @@ async function onUserCmd(cmd: string, row: any) {
     return
   }
   if (cmd === 'audit') {
-    window.open(`/system/audit?user_id=${row.id}`, '_self')
+    // hash 路由下必须走 router.push（window.open('/system/audit') 会丢掉 # 前缀、整页 404）；
+    // 审计日志已并入「系统日志」的 audit tab，按行筛选的操作人参数是 `user_id`
+    router.push({ path: '/system/logs', query: { tab: 'audit', user_id: String(row.id) } })
     return
   }
   if (cmd === 'delete') {

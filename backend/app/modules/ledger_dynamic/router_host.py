@@ -90,12 +90,24 @@ def build_host_router(spec: LedgerSpec) -> APIRouter:
         code: str,
         sort: str | None = Query(None),
         filters: str | None = Query(None),
+        picked: str | None = Query(
+            None,
+            description="导出选中：当前筛选+排序结果中的全局行号（0 起，逗号分隔，如 0,3,7）；不传=整表导出",
+        ),
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(export_dep),
     ) -> Response:
-        """导出 xlsx（上限 = `min(台账 max_rows, 10000)`，超限 422 而不是静默截断）。"""
+        """导出 xlsx（上限 = `min(台账 max_rows, 10000)`，超限 422 而不是静默截断）。
+
+        `picked` 用于「导出选中」：动态台账没有主键，行号 = 列表的 `(page-1)*page_size + 行下标`。
+        """
         defn, cols, items, _meta = qsvc.export_data(
-            db, host_spec=spec, code=code, sort=sort, filters=qsvc.clean_filters(filters)
+            db,
+            host_spec=spec,
+            code=code,
+            sort=sort,
+            filters=qsvc.clean_filters(filters),
+            picked=qsvc.parse_picked(picked),
         )
         content = xsvc.build_workbook(defn.name, cols, items)
         headers = {

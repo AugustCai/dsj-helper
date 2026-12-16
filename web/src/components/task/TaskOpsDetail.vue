@@ -131,6 +131,13 @@
             <el-descriptions-item label="截止日期">
               <span :class="{ danger: overdue }">{{ task.due_at ? fmtDate(task.due_at) : '未设置' }}</span>
               <el-tag v-if="overdue" size="small" type="danger" effect="plain" style="margin-left: 6px">已超期</el-tag>
+              <el-link
+                v-if="canEditMeta && task.status !== 'closed'"
+                type="primary"
+                :underline="false"
+                class="meta-edit"
+                @click="openDueDialog"
+              >修改</el-link>
             </el-descriptions-item>
             <el-descriptions-item label="打回次数">{{ task.rejected_count || 0 }}</el-descriptions-item>
 
@@ -143,6 +150,13 @@
             <el-descriptions-item label="任务分类">
               <span v-if="task.category_path || task.category_name">{{ task.category_path || task.category_name }}</span>
               <span v-else class="text-3">未设置</span>
+              <el-link
+                v-if="canEditMeta && task.status !== 'closed'"
+                type="primary"
+                :underline="false"
+                class="meta-edit"
+                @click="requestCategoryEdit"
+              >修改</el-link>
             </el-descriptions-item>
             <el-descriptions-item v-if="task.resource_name" label="关联资源">{{ task.resource_name }}</el-descriptions-item>
             <el-descriptions-item v-if="task.alert_no" label="关联预警">{{ task.alert_no }}</el-descriptions-item>
@@ -544,6 +558,33 @@
       </template>
     </el-dialog>
 
+    <!-- 修改截止日期（任务详情页基本信息里「截止日期」旁的修改入口） -->
+    <el-dialog v-model="dueDialogVisible" title="修改截止日期" width="440px" append-to-body>
+      <el-form label-width="96px" @submit.prevent>
+        <el-form-item label="当前截止日期">
+          <span :class="{ 'text-3': !task.due_at }">{{ task.due_at ? fmtDate(task.due_at) : '未设置' }}</span>
+        </el-form-item>
+        <el-form-item label="新截止日期" required>
+          <el-date-picker
+            v-model="dueDraft"
+            type="date"
+            format="YYYY-MM-DD"
+            value-format="YYYY-MM-DD"
+            placeholder="选择截止日期"
+            style="width: 100%"
+          />
+        </el-form-item>
+      </el-form>
+      <div class="form-hint">
+        <el-icon><InfoFilled /></el-icon>
+        <span>截止日期按当日 23:59（北京时间）生效；修改会写入处理记录与审计日志。</span>
+      </div>
+      <template #footer>
+        <el-button @click="dueDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="busy === 'due'" :disabled="!dueDraft" @click="saveDueDate">保存</el-button>
+      </template>
+    </el-dialog>
+
     <!--
       编辑协作人（第 13 轮加入；第 16 轮改造语义）。
       **第 16 轮的口径**：协作者 = 当前干活的人，由**子任务指派权威决定**。
@@ -697,6 +738,8 @@ const emit = defineEmits<{
   (e: 'step-click', step: FlowStep): void
   /** 已成功转为专项任务：父页面据此重新拉详情（`task_type` 变了要切到 Markdown 分支） */
   (e: 'converted'): void
+  /** 请求修改任务分类：由父页面弹出分类选择弹窗（完整分类级联 + 所属专项） */
+  (e: 'edit-category'): void
 }>()
 
 /**
@@ -1315,6 +1358,56 @@ function reload() {
  * - 转换失败直接 toast 后端 message（`HAS_SUBTASKS_CANNOT_CONVERT` / `TASK_IN_PROJECT` 等子码）。
  */
 
+function requestCategoryEdit() {
+  if (!categoryChangeFlag.value.allowed) {
+    ElMessage.warning(categoryChangeFlag.value.reason || '当前任务不能变更分类')
+    return
+  }
+  emit('edit-category')
+}
+
+/* ==================================================================== 修改截止日期
+ * 任务详情页「基本信息 → 截止日期」旁的修改入口：只改日期，统一按业务自然日当日 23:59（本地/北京时间）
+ * 转成 UTC ISO 提交给 `PATCH /tasks/{id}`（与建单/派发的截止日期口径一致）。
+ */
+const dueDialogVisible = ref(false)
+const dueDraft = ref('')
+
+function localDateYmd(iso?: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+function openDueDialog() {
+  dueDraft.value = localDateYmd(task.value?.due_at)
+  dueDialogVisible.value = true
+}
+
+async function saveDueDate() {
+  if (!dueDraft.value || !task.value?.id) return
+  const [y, m, d] = String(dueDraft.value).split('-').map(Number)
+  if (!y || !m || !d) {
+    ElMessage.warning('请选择正确的截止日期')
+    return
+  }
+  // 当日 23:59:59（浏览器本地时区）→ UTC ISO；与建单表单 `dueAtToIso` 同口径
+  const iso = new Date(y, m - 1, d, 23, 59, 59, 0).toISOString()
+  busy.value = 'due'
+  try {
+    await patch(`/tasks/${task.value.id}`, { due_at: iso })
+    ElMessage.success(`截止日期已修改为 ${dueDraft.value}`)
+    dueDialogVisible.value = false
+    emit('updated', { reason: 'silent' })
+  } catch {
+    /* http.ts 已按后端 message toast */
+  } finally {
+    busy.value = ''
+  }
+}
+
 /** 后端算好的「可变更分类」判定（详情接口 `can_change_category`），缺省视为可（老数据兼容） */
 const categoryChangeFlag = computed<{ allowed: boolean; reason: string }>(() => {
   const flag = task.value?.can_change_category
@@ -1437,6 +1530,13 @@ async function doConvert() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* 基本信息里的行内「修改」入口（任务分类 / 截止日期） */
+.meta-edit {
+  margin-left: 8px;
+  font-size: 12px;
+  vertical-align: baseline;
 }
 
 /* 归属专项名：做成可点链接（有专项菜单权限时），点击进专项详情 */

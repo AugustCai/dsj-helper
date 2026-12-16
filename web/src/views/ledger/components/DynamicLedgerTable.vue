@@ -82,9 +82,37 @@
       <span class="text-3 text-12">{{ sortTip }}</span>
     </div>
 
+    <!--
+      批量操作栏：与宿主台账「导出选中」一致（常驻，未勾选时按钮禁用）。
+      动态台账无主键：勾选行按「当前筛选+排序结果里的全局行号」定位，后端导出时按同序挑行。
+    -->
+    <div class="batch-bar">
+      <span class="count">已选 {{ selected.length }} 项</span>
+      <el-button
+        size="small"
+        :disabled="!selected.length || !canExport"
+        :loading="exporting"
+        @click="exportSelected"
+      >
+        导出选中
+      </el-button>
+      <div class="spacer" />
+      <el-link v-if="selected.length" :underline="false" class="text-3" @click="clearSelection">取消选择</el-link>
+      <span v-else class="text-3 text-12">勾选左侧复选框后可按当前筛选导出选中数据</span>
+    </div>
+
     <!-- 表格：列全部来自 `tab.columns`（`visible=1`），顺序 = 后端 `sort` -->
     <div class="card no-pad">
-      <el-table v-loading="loading" :data="rows" size="default" @sort-change="onSort">
+      <el-table
+        ref="tableRef"
+        v-loading="loading"
+        :data="rows"
+        :row-key="rowKeyOf"
+        size="default"
+        @selection-change="onSelectionChange"
+        @sort-change="onSort"
+      >
+        <el-table-column type="selection" width="44" reserve-selection />
         <el-table-column
           v-for="c in tableCols"
           :key="c.alias"
@@ -236,8 +264,14 @@ function resetCond() {
   for (const c of filterCols.value) cond[c.alias] = { v: '', range: null }
 }
 resetCond()
-// 列定义变了（管理员改了映射 → 宿主重新拉 tabs）时重建，避免残留不存在的 alias
-watch(() => props.tab.columns, resetCond)
+// 列定义变了（管理员改了映射 → 宿主重新拉 tabs）时重建，避免残留不存在的 alias；勾选也同步清掉
+watch(
+  () => props.tab.columns,
+  () => {
+    resetCond()
+    clearSelection()
+  },
+)
 
 const hasFilter = computed(() => buildFilterPayload(filterCols.value, cond) !== null)
 
@@ -247,6 +281,30 @@ const counting = ref(false)
 const exporting = ref(false)
 const error = ref('')
 const rows = ref<Record<string, unknown>[]>([])
+/** 勾选行（跨页保留；行对象 → 全局行号，见 `rowOrdinal`） */
+const selected = ref<Record<string, unknown>[]>([])
+const tableRef = ref<any>()
+/**
+ * 行对象 → 当前筛选+排序结果中的 0 起全局序号 = `(page-1)*page_size + 行下标`。
+ *
+ * 动态台账是任意 SQL 的结果、**没有主键**：导出选中时把这个全局序号传给后端
+ * （`picked=0,3,7`），后端用同一套 SQL/筛选/排序重新取数后按序号挑行（与下发台账按 id 挑选等价）。
+ * 用 WeakMap 而不是给行塞 `__idx` 字段：不会污染列数据（SQL 里真有一列叫 `__idx` 也不会撞）。
+ */
+const rowOrdinal = new WeakMap<Record<string, unknown>, number>()
+
+function rowKeyOf(row: Record<string, unknown>) {
+  return String(rowOrdinal.get(row) ?? '')
+}
+
+function onSelectionChange(list: Record<string, unknown>[]) {
+  selected.value = list || []
+}
+
+function clearSelection() {
+  tableRef.value?.clearSelection?.()
+  selected.value = []
+}
 /** `null` = 还没统计（**不是** 0 条） */
 const total = ref<number | null>(null)
 const countSkipped = ref(false)
@@ -291,7 +349,10 @@ async function load() {
       filters: buildFilterPayload(filterCols.value, cond),
     })
     if (my !== seq) return // 竞态：连续点查询时丢弃过期响应
-    rows.value = res.items || []
+    const items = res.items || []
+    const base = (page.value - 1) * pageSize.value
+    items.forEach((item, i) => rowOrdinal.set(item, base + i))
+    rows.value = items
     effMax.value = res.effective_max_rows || 0
     capped.value = !!res.truncated && rows.value.length >= effMax.value && effMax.value > 0
     hasMore.value = !!res.has_more && !capped.value
@@ -313,8 +374,9 @@ async function load() {
   }
 }
 
-/** 只读刷新（页头「刷新」按钮 / 取消筛选后） */
+/** 只读刷新（页头「刷新」按钮）：行号可能变，清掉勾选再重载 */
 function reload() {
+  clearSelection()
   load()
 }
 
@@ -323,12 +385,14 @@ function reload() {
 onMounted(load)
 
 function search() {
+  clearSelection()
   page.value = 1
   total.value = null // 条件变了，旧总数不再成立
   load()
 }
 
 function resetFilter() {
+  clearSelection()
   resetCond()
   page.value = 1
   total.value = null
@@ -337,6 +401,7 @@ function resetFilter() {
 }
 
 function onSize() {
+  clearSelection() // 每页行数变了 → 全局行号全部重算
   page.value = 1
   total.value = null
   load()
@@ -350,6 +415,7 @@ function goPage(p: number) {
 
 function onSort({ prop, order }: { prop: string | null; order: 'ascending' | 'descending' | null }) {
   // 取消排序 → 回落到配置里的 default_sort（与后端 `parse_sort()` 同口径）
+  clearSelection() // 排序变了 → 全局行号重排
   sort.value = order && prop ? `${order === 'descending' ? '-' : ''}${prop}` : props.tab.default_sort || ''
   page.value = 1
   total.value = null
@@ -383,7 +449,11 @@ async function loadTotal() {
 }
 
 /* ====================================================================== 导出 */
-async function exportNow() {
+/**
+ * 导出 xlsx。`picked` 传全局行号数组 = 只导出选中行；不传 = 按当前筛选+排序整表导出。
+ * 两种都带上当前 sort/filters，保证后端定位行号的参照系与列表完全一致。
+ */
+async function doExport(picked?: number[]) {
   if (!props.canExport || !props.basePath || exporting.value) return
   exporting.value = true
   const tip = ElMessage({ message: '正在生成导出文件…', type: 'info', duration: 0 })
@@ -391,16 +461,34 @@ async function exportNow() {
     await exportDynamicRows(
       props.basePath,
       props.tab.code,
-      { sort: sort.value || undefined, filters: buildFilterPayload(filterCols.value, cond) },
+      { sort: sort.value || undefined, filters: buildFilterPayload(filterCols.value, cond), picked },
       `${props.tab.name}.xlsx`,
     )
-    ElMessage.success('导出完成')
+    ElMessage.success(picked?.length ? `已导出选中 ${picked.length} 行` : '导出完成')
   } catch {
     /* http 层已 toast；这里是 blob 里带 JSON 错误的兜底，由 download() 处理 */
   } finally {
     tip.close()
     exporting.value = false
   }
+}
+
+async function exportNow() {
+  await doExport()
+}
+
+/** 「导出选中」：收集勾选行的全局行号（升序）后走后端导出 */
+async function exportSelected() {
+  if (!selected.value.length) return
+  const ords = selected.value
+    .map((r) => rowOrdinal.get(r))
+    .filter((n): n is number => typeof n === 'number')
+    .sort((a, b) => a - b)
+  if (!ords.length) {
+    ElMessage.warning('选中的行已失效，请重新勾选')
+    return
+  }
+  await doExport(ords)
 }
 
 /* ====================================================================== 工具 */

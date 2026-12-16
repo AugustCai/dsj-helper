@@ -656,6 +656,28 @@ def query_rows(
 
 
 # ====================================================================== 导出取数
+def parse_picked(raw: str | None) -> list[int] | None:
+    """解析「导出选中」的全局行号（0 起，逗号分隔）→ 去重升序。
+
+    动态台账是任意只读 SQL 的结果，**没有主键**可以当 `ids` 用；列表按
+    「当前筛选 + 排序」的全局序号（`(page-1)*page_size + 行下标`）定位一行，
+    导出时按同一套 SQL 重新取数并按序号挑行（与下发台账按 id 挑选等价）。
+    空/未传 → None（整表导出，保持原行为）；非法内容 → 422，不能静默当整表导出。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    out: set[int] = set()
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if not token.isdigit():
+            raise validation_error("picked 参数必须是逗号分隔的非负整数行号")
+        out.add(int(token))
+    return sorted(out) or None
+
+
 def export_data(
     db: Session,
     *,
@@ -663,11 +685,16 @@ def export_data(
     code: str,
     sort: str | None = None,
     filters: str | None = None,
+    picked: Iterable[int] | None = None,
 ) -> tuple[LedgerDynamicDef, list[LedgerDynamicCol], list[dict[str, Any]], dict[str, Any]]:
     """导出的**取数**部分（列表与导出共用同一套 SQL 组装，页大小换成导出行数上限）。
 
     超过 `effective_export_rows` → 422 `DYNAMIC_LEDGER_EXPORT_TOO_LARGE`（提示缩小筛选范围），
     不静默截断 —— 用户下载到的文件必须与"你以为导了多少行"一致。
+
+    `picked` 非空 = 「导出选中」：行号是当前筛选+排序结果里的 **0 起全局序号**
+    （`页面第 page 页第 i 行（0 起）→ (page-1)*page_size + i`）。仍走同一条 `_build_final_sql`，
+    只是把 LIMIT 收到 `max(picked)+1` 再按序号挑行；序号越界说明数据已变，422 让用户刷新重选。
     """
     defn, cols = resolve(db, host_spec, code)
     ds = _load_ds(db, defn.ds_id)
@@ -678,16 +705,41 @@ def export_data(
     where, where_params, warnings = build_filters(filters, colmap, dialect)
     order_by, effective_sort = parse_sort(sort, colmap, defn.default_sort, dialect)
 
+    wanted: list[int] | None = None
+    limit = cap + 1
+    if picked is not None:
+        cleaned = sorted({int(p) for p in picked if int(p) >= 0})
+        if cleaned:
+            if cleaned[-1] >= cap:
+                raise AppError(
+                    "DYNAMIC_LEDGER_EXPORT_TOO_LARGE",
+                    f"导出选中行超出上限 {cap} 行，请缩小筛选范围后再导出",
+                    422,
+                    {"limit": cap, "max_rows": int(defn.max_rows or 0), "picked": cleaned[-1]},
+                )
+            wanted = cleaned
+            limit = cleaned[-1] + 1
+
     sql, params = _build_final_sql(
         defn.sql_text,
         dialect=dialect,
         where=where,
         where_params=where_params,
         order_by=order_by,
-        limit=cap + 1,
+        limit=limit,
     )
     raw, names, elapsed = _execute(ds, sql, params)
-    if len(raw) > cap:
+    if wanted is not None:
+        missing = [i for i in wanted if i >= len(raw)]
+        if missing:
+            raise AppError(
+                "DYNAMIC_LEDGER_SELECTION_STALE",
+                "选中的部分行已不存在（数据可能已变化），请刷新列表后重新选择",
+                422,
+                {"missing": missing},
+            )
+        raw = [raw[i] for i in wanted]
+    elif len(raw) > cap:
         raise AppError(
             "DYNAMIC_LEDGER_EXPORT_TOO_LARGE",
             f"导出数据超过 {cap} 行上限，请缩小筛选范围后再导出"
@@ -696,7 +748,7 @@ def export_data(
             {"limit": cap, "max_rows": int(defn.max_rows or 0)},
         )
     items = rows_to_items(raw, names, cols)
-    meta = {"elapsed_ms": elapsed, "limit": cap, "sort": effective_sort, "warnings": warnings}
+    meta = {"elapsed_ms": elapsed, "limit": cap, "sort": effective_sort, "warnings": warnings, "picked": wanted}
     return defn, cols, items, meta
 
 
@@ -853,6 +905,7 @@ __all__ = [
     "escape_like",
     "export_data",
     "normalize_inner",
+    "parse_picked",
     "parse_sort",
     "query_rows",
     "quote_ident",
