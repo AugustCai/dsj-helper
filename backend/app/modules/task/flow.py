@@ -241,7 +241,17 @@ def _write_progress(
     file_ids: list[int] | None = None,
     rejected_from: int | None = None,
 ) -> TaskProgress:
-    """写一条节点处理记录（运维任务的核心内容载体，docs/18 §13.3）。"""
+    """写一条节点处理记录（运维任务的核心内容载体，docs/18 §13.3）。
+
+    ⚠️ **附件必须挂到任务上**（`_attach_file_to_task` 写 `biz_type=task / biz_id=row.id`）：
+    弹窗上传走 `POST /files` 时任务还不一定被带上归属（历史 `AddProgressDialog` / 派发弹窗
+    都不带 biz），若这里只把 file_id 写进 `task_progress.file_ids`，除上传者与管理员外
+    任何人（包括被指派的子任务实施人）预览/下载都会 **403**。新写入在这里统一认领归属；
+    历史数据由 `file/service._owning_task_ids` 反查 `task_progress.file_ids` 兜底。
+    """
+    fids = [int(f) for f in (file_ids or []) if f][: _svc.MAX_PROGRESS_ATTACHMENTS]
+    for fid in fids:
+        _svc._attach_file_to_task(db, fid, row.id, user.id)
     rec = TaskProgress(
         task_id=row.id,
         actor_id=user.id,
@@ -249,7 +259,7 @@ def _write_progress(
         from_status=from_status,
         to_status=to_status,
         content=(content or "").strip() or None,
-        file_ids=[int(f) for f in (file_ids or []) if f][: _svc.MAX_PROGRESS_ATTACHMENTS] or None,
+        file_ids=fids or None,
         rejected_from=rejected_from,
         created_at=now_utc(),
     )

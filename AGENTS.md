@@ -704,11 +704,20 @@ dsj-helper/
       负责人就永远读不到，而**上传者本人走 `uploaded_by` 短路一切正常** → 只有"别人下载"才暴露。
       现在统一经 `file/service._owning_task_ids()` 解析真实归属：① `biz_id` 是真实任务 → 用它；
       ② `biz_id` 是子任务 id → 换算成子任务的 `task_id`；③ 仍解析不出来 → **反查 `task_subtask.file_ids`
-      里谁引用了这个文件**（存量 NULL 数据的唯一补救）。解析不出归属的仍 **403**，不许静默放开。
-      反查在 **Python 侧**做（`JSON_CONTAINS` 在 SQLite 测试库不存在，`file_ids` 是 `SQLAlchemy JSON` 列）。
+      与 `task_progress.file_ids` 里谁引用了这个文件**（存量 NULL 数据的唯一补救）。解析不出归属的仍 **403**，不许静默放开。
+      反查在 **Python 侧**做（`JSON_CONTAINS` 在 SQLite 测试库不存在，`file_ids` 是 `SQLAlchemy JSON` 列；
+      `task_progress` 先用 `CAST(... AS VARCHAR) LIKE` 粗筛再精确比对）。
       ⚠️ 因此"同一个 id 既可当任务又可当子任务"时按真实归属判定，不要退回到 `db.get(Task, biz_id)` 的写法。
-      回归 `tests/test_file_subtask_access.py`（8 例：正常/存量 NULL/误存子任务 id 三种归属都要放行，
-      无关用户与孤儿附件仍 403）。**新增任何"按 biz_id 判可见性"的逻辑都要照此办理。**
+    - **处理记录 / 流转动作附件必须在写入时认领归属（v1.20，事故：子任务被指派人预览任务附件 403）**：
+      `AddProgressDialog`（添加处理记录/提交完成/停止任务/打回/重开/撤销/挂起/恢复等）与「派发任务」弹窗
+      上传时不带 `biz_type/biz_id`，后端若只把 `file_id` 写进 `task_progress.file_ids`，除上传者与管理员外
+      所有任务可见人（含子任务被指派实施人）预览/下载 `/files/{id}/raw|render/html` 一律 403。
+      **规则**：所有写 `TaskProgress(file_ids=...)` 的入口必须调用 `_attach_file_to_task(db, fid, task_id, user_id)`
+      把文件挂成 `biz_type='task', biz_id=task_id`（当前：`flow._write_progress`、
+      `subtasks._write_subtask_change`、`subtasks.create_subtask`；`create_task` / `update_problem` 本已如此）。
+      历史数据无需迁移：`_owning_task_ids` 反查 `task_progress.file_ids` 兜底放行。
+      回归 `tests/test_file_subtask_access.py`（处理记录/派发/新建步骤/建单问题描述四类附件的被指派人 200、无关用户 403、存量 NULL 归属兼容）；
+      **新增任何写入 `TaskProgress.file_ids` / `TaskSubtask.file_ids` 的代码都要照此认领归属。**
 
 18. **运维任务 7 态状态机**（docs/18 §4；权威定义 `task/service.py` 的 `OPS_ACTIONS` / `OPS_TRANSITIONS` / `_ACTION_BY_PAIR`，实现 `task/flow.py`）：
     `pending_receive → received → assigned → processing → resolved → closed`；打回 `resolved → processing`（`rejected_count+1`）；重开 `closed → processing`（保留计数）；撤销 `pending_receive → closed`（**仅创建人**）。

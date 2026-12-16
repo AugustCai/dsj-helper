@@ -617,6 +617,11 @@ def _write_subtask_change(
     """
     if not parts:
         return None
+    fids = [int(f) for f in (file_ids or []) if f][: task_service.MAX_PROGRESS_ATTACHMENTS]
+    # 与 flow._write_progress 同口径：写入处理记录的附件必须带上任务归属，
+    # 否则除上传者本人/管理员外，任务其他可见人（被指派实施人等）预览、下载 403。
+    for fid in fids:
+        task_service._attach_file_to_task(db, fid, main.id, user.id)
     rec = TaskProgress(
         task_id=main.id,
         actor_id=user.id,
@@ -625,7 +630,7 @@ def _write_subtask_change(
         to_status=main.status,
         content=f"【实施步骤】「{sub.title}」" + "；".join(parts),
         # 与流转记录同口径：附件上限取 service.MAX_PROGRESS_ATTACHMENTS（第 13 轮起为 20）
-        file_ids=[int(f) for f in (file_ids or []) if f][: task_service.MAX_PROGRESS_ATTACHMENTS] or None,
+        file_ids=fids or None,
         created_at=now_utc(),
     )
     db.add(rec)
@@ -688,6 +693,9 @@ def create_subtask(
     )
     db.add(row)
     db.flush()
+    # 步骤附件随建步骤一起认领任务归属（旧客户端不带 biz_* 时也能被任务可见人预览）
+    for fid in (row.file_ids or []):
+        task_service._attach_file_to_task(db, int(fid), main.id, user.id)
     _assign_side_effects(db, user, main, row)
     _sync_main_assignees(db, main)
     _touch_task(main)

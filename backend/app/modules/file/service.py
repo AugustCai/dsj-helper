@@ -177,11 +177,29 @@ def _owning_task_ids(db: Session, row: FileObject) -> list[int]:
     # ⚠️ 这里在 **Python 侧**过滤，不用 `JSON_CONTAINS`：`task_subtask.file_ids` 是 SQLAlchemy `JSON`
     # 列，测试跑 SQLite、生产跑 MySQL，函数名/语义都不通用。每台任务服务器上带附件的子任务数量很小
     # （单任务 ≤20 个步骤），只取 `file_ids` 一列的成本远小于一次越权。
-    from app.modules.task.models import TaskSubtask
+    from app.modules.task.models import TaskProgress, TaskSubtask
 
     id_str = str(int(row.id))
     for task_id, raw in db.execute(
         select(TaskSubtask.task_id, TaskSubtask.file_ids).where(TaskSubtask.file_ids.isnot(None))
+    ).all():
+        if not task_id or task_id in out:
+            continue
+        if isinstance(raw, (list, tuple)) and id_str in {str(x) for x in raw}:
+            out.append(int(task_id))
+
+    # 处理记录附件（流转动作 / 补记 / 子任务变更）：历史数据上传时没带 biz_*，
+    # 只把 file_id 写进 `task_progress.file_ids` → 非上传者预览/下载 403。
+    # 与子任务附件同一套兜底：按处理记录反查真实所属任务；SQL 侧先用 LIKE 粗筛，
+    # Python 侧再做精确匹配（JSON 列在 SQLite/MySQL 的文本形态不同，最终仍按列表比对）。
+    # 新写入的记录由 `_write_progress` / `_write_subtask_change` 当场挂到任务上（biz_type=task）。
+    from sqlalchemy import String, cast
+
+    for task_id, raw in db.execute(
+        select(TaskProgress.task_id, TaskProgress.file_ids).where(
+            TaskProgress.file_ids.isnot(None),
+            cast(TaskProgress.file_ids, String).like(f"%{id_str}%"),
+        )
     ).all():
         if not task_id or task_id in out:
             continue

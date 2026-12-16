@@ -180,3 +180,96 @@ def test_json_payload_attachment_still_works(b3):
     fid = _upload(ctx, "alice", name="正文附件.txt", biz={"biz_type": "task", "biz_id": str(tid)})
     # 子任务没有引用它，仅靠 biz_id 命中
     assert _download(ctx, "alice", fid) == 200
+
+
+# ====================================================================== 处理记录 / 流程动作附件（v1.20 回归）
+def _raw_status(ctx, who: str, fid: int) -> int:
+    return ctx.client().get(f"{BASE}/files/{fid}/raw", headers=ctx.headers(who)).status_code
+
+
+def test_progress_attachment_readable_by_subtask_assignee(b3):
+    """任务详情「添加处理记录」上传的附件：子任务被指派人预览/下载不能 403。
+
+    复现路径（用户反馈）：弹窗 `AddProgressDialog` 上传时没带 `biz_type/biz_id`，
+    后端只把 file_id 写进 `task_progress.file_ids` → 上传者本人能看，
+    任务里其他可见人（被指派实施人）打开详情预览就 403。
+    修复后写入时挂到任务上；存量 NULL 归属由 `_owning_task_ids` 反查处理记录兜底。
+    """
+    ctx = b3
+    tid = _task(ctx)
+    _subtask(ctx, tid, "bob")
+    fid = _upload(ctx, "alice", name="处理记录附件.txt")  # 模拟弹窗：不带 biz_*
+    api_ok(
+        ctx.client().post(
+            f"{BASE}/tasks/{tid}/progress",
+            json={"content": "已排查源库连接", "file_ids": [fid]},
+            headers=ctx.headers("alice"),
+        )
+    )
+
+    # 新写入：bob（子任务被指派人，非上传者）也能预览与下载
+    assert _raw_status(ctx, "bob", fid) == 200
+    assert _download(ctx, "bob", fid) == 200
+    assert _raw_status(ctx, "alice", fid) == 200
+
+    # 存量数据兼容：把 biz_* 清空（历史弹窗上传的形态），仍应通过 task_progress 反查放行
+    from app.modules.file.models import FileObject
+
+    sess = ctx.fresh()
+    row = sess.get(FileObject, fid)
+    row.biz_type = None
+    row.biz_id = None
+    sess.commit()
+    sess.close()
+    assert _raw_status(ctx, "bob", fid) == 200
+
+    # 无关用户仍然 403
+    outsider = _extra_user(ctx, "b3_progress_outsider")
+    assert _raw_status(ctx, outsider, fid) == 403
+
+
+def test_assign_attachment_readable_by_assignee(b3):
+    """「派发任务」弹窗上传的附件：被派发处理人必须能预览/下载（同样无 biz_* 上传）。"""
+    ctx = b3
+    tid = _task(ctx)
+    fid = _upload(ctx, "alice", name="派发说明.txt")
+    api_ok(
+        ctx.client().post(
+            f"{BASE}/tasks/{tid}/assign",
+            json={"assignee_id": ctx.users["bob"]["id"], "content": "材料见附件", "file_ids": [fid]},
+            headers=ctx.headers("alice"),
+        )
+    )
+    assert _raw_status(ctx, "bob", fid) == 200
+    assert _download(ctx, "bob", fid) == 200
+    assert _raw_status(ctx, "alice", fid) == 200
+
+    outsider = _extra_user(ctx, "b3_assign_outsider")
+    assert _raw_status(ctx, outsider, fid) == 403
+
+
+def test_subtask_create_attachment_without_biz_is_readable_by_assignee(b3):
+    """新建步骤时随请求带来的附件（旧客户端不带 biz_*）也必须挂到任务上，被指派人可读。"""
+    ctx = b3
+    tid = _task(ctx)
+    fid = _upload(ctx, "alice", name="步骤材料.txt")
+    api_ok(
+        ctx.client().post(
+            f"{BASE}/tasks/{tid}/subtasks",
+            json={"title": "核查源库", "assignee_id": ctx.users["bob"]["id"], "file_ids": [fid]},
+            headers=ctx.headers("alice"),
+        ),
+        201,
+    )
+    assert _raw_status(ctx, "bob", fid) == 200
+    assert _download(ctx, "bob", fid) == 200
+
+
+def test_task_problem_attachment_readable_by_subtask_assignee(b3):
+    """建单时上传的问题描述附件：子任务被指派人进入任务详情可预览/下载（端到端）。"""
+    ctx = b3
+    fid = _upload(ctx, "alice", name="建单材料.txt", biz=None)
+    tid = _task(ctx, file_ids=[fid])
+    _subtask(ctx, tid, "bob")
+    assert _raw_status(ctx, "bob", fid) == 200
+    assert _download(ctx, "bob", fid) == 200
