@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Index, String
+from sqlalchemy import BigInteger, DateTime, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.timeutil import now_utc
@@ -35,6 +35,9 @@ ERRATUM_TASK_LIMIT = 10
 
 #: 业务文本列长度上限（统一 255，避免证件号/案件号被过短列宽误截断）
 _STR_MAX_LEN = 255
+#: JZ案件编号：实际数据存在 1800+ 字符（多个案件编号拼接），列已是 TEXT；
+#: 按 utf8mb4 下 TEXT 64KB 保守换算 16000 字符，与数据库类型对齐（迁移 0029）
+_JZ_CASE_MAX_LEN = 16000
 
 
 class ErratumLedger(LedgerBase):
@@ -58,9 +61,9 @@ class ErratumLedger(LedgerBase):
     js_person_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     js_sys_name: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     js_cert_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
-    #: JZ 人员编号 / 案件编号 / 系统内姓名 / 证件号码
+    #: JZ 人员编号 / 案件编号（TEXT，可能拼接多个案件号）/ 系统内姓名 / 证件号码
     jz_person_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
-    jz_case_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
+    jz_case_no: Mapped[str | None] = mapped_column(Text, nullable=True)
     jz_sys_name: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     jz_cert_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     #: DZ 人员编号 / 案件编号 / 系统内姓名 / 证件号码
@@ -88,13 +91,13 @@ class ErratumLedgerTask(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc)
 
 
-def _code_field(key: str, label: str) -> FieldDef:
+def _code_field(key: str, label: str, *, max_len: int = _STR_MAX_LEN) -> FieldDef:
     """业务文本列（str）：可筛选/排序/搜索，默认非必填（用户未指定必填）。"""
     return FieldDef(
         key,
         label,
         "str",
-        max_len=_STR_MAX_LEN,
+        max_len=max_len,
         filterable=True,
         sortable=True,
         searchable=True,
@@ -123,7 +126,7 @@ ERRATUM_FIELDS = (
     _code_field("js_sys_name", "JS系统内姓名"),
     _code_field("js_cert_no", "JS证件号码"),
     _code_field("jz_person_no", "JZ人员编号"),
-    _code_field("jz_case_no", "JZ案件编号"),
+    _code_field("jz_case_no", "JZ案件编号", max_len=_JZ_CASE_MAX_LEN),
     _code_field("jz_sys_name", "JZ系统内姓名"),
     _code_field("jz_cert_no", "JZ证件号码"),
     _code_field("dz_person_no", "DZ人员编号"),
