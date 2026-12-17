@@ -246,6 +246,7 @@ def _notify(
     biz_type: str = "task",
     biz_id: int | None = None,
     link: str | None = None,
+    level: str = "info",
 ) -> None:
     """站内通知（docs/18 §6.2：通知失败只记 warning，绝不回滚业务，也绝不静默吞掉）。
 
@@ -270,6 +271,7 @@ def _notify(
             biz_type=biz_type,
             biz_id=biz_id,
             link=link,
+            level=level,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("任务通知发送失败（task=%s）：%s", biz_id, exc)
@@ -802,6 +804,8 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
             # 变更分类的可用性（docs/22 §4.6 / §5.4）：**判定全在后端**，前端只按它显隐按钮，
             # 不自行推断「单向规则」——否则前后端各写一份口径必然漂移。
             "can_change_category": can_change_category_flag(db, row, user),
+            # 催办状态（第 18 轮）：是否负责人 / 现在能否催办 / 今日是否已催办（每任务每天 1 次，手动与系统自动共用）
+            "urge": _urge_brief(db, row, user),
         }
     )
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
@@ -811,6 +815,17 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
     # 详情页是单条查询，直接用已算好的 subtasks 汇总，不额外查库。
     base["has_subtasks"] = bool((sub_summary.get("stats") or {}).get("total", 0))
     return base
+
+
+def _urge_brief(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:
+    """详情页 `urge` 状态块；读取失败降级成「不可催办」，绝不让详情接口 500。"""
+    try:
+        from app.modules.task import urge as urge_service
+
+        return urge_service.urge_brief(db, row, user)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("urge brief failed: %s", exc)
+        return {"is_responsible": False, "allowed": False, "reason": "催办状态读取失败", "today": None, "recipient_count": 0}
 
 
 def _problem_review(db: Session, row: Task, user: CurrentUser | None) -> dict[str, Any]:

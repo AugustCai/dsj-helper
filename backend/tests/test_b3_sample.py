@@ -160,6 +160,7 @@ B3_PERMS = [
     "task:create",
     "task:edit",
     "task:share",
+    "task:urge",
     "task:close",
     "task:receive",
     "task:assign",

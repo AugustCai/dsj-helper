@@ -332,6 +332,24 @@
       </template>
 
       <!--
+        催办（第 18 轮）：仅任务负责人可见（后端 `urge.is_responsible`，业务层同样只允许负责人）；
+        可用性（状态 / 今日是否已催办 / 是否有可通知对象 / 负责人判定）全部来自后端 `task.urge`。
+        每个任务每天只能催办一次，手动与系统 08:00 超期自动催办共用额度。
+      -->
+      <el-tooltip
+        v-if="urgeVisible"
+        v-bind="TOOLTIP_DELAY"
+        :content="urgeTooltip"
+        placement="top"
+      >
+        <span class="btn-wrap">
+          <el-button :icon="Bell" :disabled="!urgeAllowed" :loading="busy === 'urge'" @click="doUrge">
+            {{ urgeToday ? '今日已催办' : '催办' }}
+          </el-button>
+        </span>
+      </el-tooltip>
+
+      <!--
         挂起 / 停止（第 13 轮需求 4、5）：**放在所有状态之后**统一渲染，
         避免在每个 status 分支里重复一遍。显隐/可用性完全由后端 `task.actions` 决定
         （`actions.suspend.allowed` / `actions.stop.allowed`），前端不自己猜资格。
@@ -675,6 +693,7 @@
 
 <script setup lang="ts">
 import {
+  Bell,
   BellFilled,
   CircleClose,
   EditPen,
@@ -1042,6 +1061,46 @@ const suspendVisible = computed(() => ['pending_receive', 'received', 'assigned'
 /** 停止入口：非闭环都显示（后端会再判资格与状态） */
 const stopVisible = computed(() => Boolean(task.value?.status) && task.value.status !== 'closed')
 const resumeAllowed = computed(() => capability('resume').allowed)
+
+/* ==================================================================== 催办（第 18 轮）
+ * 规则：只能任务负责人催办；每任务每天 1 次（手动与系统 08:00 自动催办共用 `task_urge_log` 唯一键）。
+ * 显隐/可用性/原因均由后端 `task.urge` 下发（`urge_brief`），前端不自己推资格。
+ */
+const urgeInfo = computed<any>(() => task.value?.urge || {})
+const urgeVisible = computed(() => Boolean(urgeInfo.value?.is_responsible) && auth.has('task:urge'))
+const urgeAllowed = computed(() => Boolean(urgeInfo.value?.allowed))
+const urgeToday = computed(() => Boolean(urgeInfo.value?.today))
+const urgeTooltip = computed(() => {
+  if (urgeAllowed.value) return '催办任务相关人员（处理人、协作人、步骤实施人），每个任务每天只能催办一次'
+  return urgeInfo.value?.reason || '当前不可催办'
+})
+
+async function doUrge() {
+  if (!urgeAllowed.value) {
+    if (urgeInfo.value?.reason) ElMessage.warning(urgeInfo.value.reason)
+    return
+  }
+  const count = Number(urgeInfo.value?.recipient_count || 0)
+  try {
+    await ElMessageBox.confirm(
+      `将通知本任务的处理人、协作人、步骤实施人，共 ${count} 人；每个任务每天只能催办一次。`,
+      '催办任务',
+      { confirmButtonText: '确认催办', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  busy.value = 'urge'
+  try {
+    const res = await post<any>(`/tasks/${task.value.id}/urge`)
+    ElMessage.success(`已催办，已通知 ${Number(res?.notified_count || 0)} 人`)
+    emit('updated', { reason: 'silent' })
+  } catch {
+    /* http.ts 已 toast（409 今日已催办 / 403 仅负责人可催办等） */
+  } finally {
+    busy.value = ''
+  }
+}
 
 /** 挂起原因（从处理记录里取最近一条 suspend 的说明，显示在顶部横幅） */
 const suspendReasonText = computed(() => {

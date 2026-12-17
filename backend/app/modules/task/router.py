@@ -26,6 +26,7 @@ from app.modules.task import map_service
 from app.modules.task import problem_review as review_service
 from app.modules.task import subtasks as subtask_service
 from app.modules.task import service
+from app.modules.task import urge as urge_service
 from app.modules.task.schemas import (
     AiGenerateIn,
     AiPolishIn,
@@ -645,6 +646,21 @@ def pin_task(
     置顶的任务在列表里恒排最前，置顶内部按「最近置顶优先」。
     """
     out = service.set_pin(db, current, task_id, pinned=payload.pinned)
+    db.commit()
+    return out
+
+
+@router.post("/tasks/{task_id}/urge")
+def urge_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("task.detail.urge")),
+):
+    """催办（第 18 轮）：仅任务负责人可催办；每任务每天 1 次（手动与系统自动共用额度）。
+
+    通知去重后的处理人 / 协作人 / 未完成步骤实施人，同一人多角色只发一条。
+    """
+    out = urge_service.urge_task(db, current, task_id)
     db.commit()
     return out
 

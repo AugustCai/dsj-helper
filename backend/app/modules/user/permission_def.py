@@ -384,6 +384,7 @@ ACTIONS: list[ActionDef] = [
     _a("task.detail.follow", "关注/取消关注", "task:follow", "task.detail"),
     _a("task.detail.body_edit", "编辑任务正文", "task:edit", "task.detail", "专项任务 Markdown 正文（需编辑锁）"),
     _a("task.detail.share", "分享", "task:share", "task.detail"),
+    _a("task.detail.urge", "催办", "task:urge", "task.detail", "催办任务相关人员（每任务每天一次；仅任务负责人可催办，业务层再校验）"),
     _a("task.detail.close", "关闭/删除任务", "task:close", "task.detail"),
     # 任务分类（docs/22 §5.5）。原来只有一个 `task_template:write` 管全部操作，
     # 现在按"查看 / 改 / 删 / AI 生成"拆成 4 个码：能建≠能删、写模板的人不一定有 CRUD 权。

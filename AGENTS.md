@@ -437,6 +437,7 @@ cd backend && docker run --rm --platform linux/amd64 -v "$PWD":/app -w /app \
 - `test_task_flow_create.py`（11）D5 四条建单路径、预警转任务/图片识别入口、D10 截止时间默认当日 23:59
 - `test_task_notify.py`（6）**通知确实写入 `notify_log`**（回归 `notify_inapp` 静默失效）、试运行静默
 - `test_task_reminder.py`（8）D6：满 7 天提醒 / 未满不发 / 只发一次 / 试运行 / 阈值可配 / 组长解析
+- `test_task_urge.py`（6）任务催办（第 18 轮）：仅负责人可催办 / 多角色去重 / 每日一次（手动与自动共用额度）/ 超期自动催办 / 08:00 调度与心跳
 - `test_task_migration.py`（6）旧状态映射、`received_by` 回填、`reminder_sent_at` 不回填、幂等
 - `test_task_progress.py`（15）每条流转自动写记录、补记不改状态、截图校验、记录不可篡改、flow 合并帧
 - `test_report_task_scope.py`（7）**口径修正**：跨期关闭计入本期完成；运维任务专项章节
@@ -537,7 +538,7 @@ dsj-helper/
 │   │   ├── db/                   # Base/Session/模型集中导入/base_import/seed/seed_templates
 │   │   ├── adapters/             # 数据源适配器 SPI：base/registry/mysql/pg/doris/libra
 │   │   ├── modules/              # 业务模块（每个含 models/schemas/service/router），路由注册表 registry.py
-│   │   ├── worker/               # 后台进程：scheduler/runner/evaluator/retention/importer/task_reminder
+│   │   ├── worker/               # 后台进程：scheduler/runner/evaluator/retention/importer/task_reminder/task_urge
 │   │   └── cli/                  # 命令行：init-db / seed / create-admin / check
 │   ├── migrations/               # Alembic（env.py；0001 全量建表 + 0002~0009 增量迁移）
 │   ├── scripts/                  # 构建机辅助脚本：download-wheels.sh（离线 wheel）、build-frontend-dist.sh
@@ -1195,6 +1196,17 @@ dsj-helper/
     - 回归：`tests/test_task_progress_files.py`（9 例：`files[]` 元信息、无附件为空数组、元信息失败不拖垮时间线、
       子任务传附件写记录并挂附件、状态变化用中文名、备注变化留痕、**无变化不写记录**、移除附件留痕、变更通知相关人）。
 ---
+
+28. **任务催办（第 18 轮，迁移 `0025_task_urge_log`，设计/文案见 `docs/32-任务催办.md`）**：任务详情「催办」+ 超期每天 08:00 系统自动催办。
+    - **权限（双闸门，不做管理员/组长兜底）**：接口 `POST /tasks/{id}/urge` 走 `require_action("task.detail.urge")`（操作码 `task:urge`，默认随 `task.detail` 页面派生给 leader/operator）；业务层**只允许任务负责人**（`task.received_by`，即详情页「责任人（接收人）」，不含 `owner_id` 主责人/创建人）。**管理员/组长非负责人也 403**——「只能任务负责人催办」是写死的口径，不要加 `_can_manage` 兜底。
+    - **每任务每天 1 次（手动与系统共用额度）**：表 `task_urge_log(task_id, urge_date DATE, source manual|auto, operator_id NULL, recipient_ids JSON, recipient_count, created_at)`，唯一键 `(task_id, urge_date)`（`urge_date` 按北京时间自然日）；并发双击 / worker 多实例 / 重跑均靠唯一键幂等。详情 `GET /tasks/{id}` 的 `urge` 块（`is_responsible/allowed/reason/today/recipient_count`）由后端 `urge.urge_brief()` 算好，前端只渲染；当日已催办返回 409 `TASK_URGED_TODAY`，无对象 422 `NO_URGE_RECIPIENTS`（不占额度），状态不可催 409 `TASK_NOT_URGEABLE`（待确认 `resolved` / 已关闭 / 已挂起 / 待接收）。
+    - **收件人（去重是硬要求）**：处理人 `assignee_id` ∪ 协作人（`task_member.role='collaborator'`）∪ **未完成（todo/doing）实施步骤**的 `assignee_ids`（空回退 `assignee_id`）；同一人兼多角色/多步骤**只发 1 条**，角色合并成「处理人、协作人、步骤实施人」；剔除催办人本人（手动）与停用/不存在账号。全部通过 `service._notify(..., level="warning")`（`biz_type=task`、`biz_id=任务id`、链接 `/task/{id}`）。
+    - **文案（审核通过，勿随意改口径）**：标题 `任务催办：{task_no}`（手动）/ `任务超期催办：{task_no}`（自动）；正文单段、分号分隔（站内信抽屉不保留换行；桌面通知取前 160 字，任务标题须前置）：
+      - 手动：`任务「{title}」已被 {operator} 催办，请尽快跟进处理。当前状态：{status}；截止时间：{due}（已超期 N 天）；你的角色：{roles}。`
+      - 自动：`任务「{title}」已超期 {overdue_days} 天（截止时间 {due_at}），系统自动催办，请尽快推进处理。当前状态：{status}；你的角色：{roles}。`
+      - `overdue_days` 按北京时间自然日差最小 1；`due` 未设置写「未设置」。
+    - **系统自动催办**：worker `task_urge`（`app/worker/task_urge.py`，每 60s tick；本地时间 ≥08:00 且当天未跑过才执行；宕机后当天启动会补跑一次、不补历史；失败下个 tick 重试）。扫描 `due_at < now` 且状态 ∈ `received/assigned/processing`（含历史 `open/in_progress/pending`），**排除** `pending_receive/resolved/suspended/closed`；逐任务先写 `task_urge_log(source=auto)` 占位（唯一键冲突跳过=手动当天已催），写入成功后才发通知；试运行下 `send_inapp` 静默（status=skipped）但仍写催办记录。心跳名 `task_urge`。前端按钮仅 `is_responsible && auth.has('task:urge')` 显示；`today` 存在时文案「今日已催办」并置灰。
+    - 回归：`tests/test_task_urge.py`（6 例：仅负责人+多角色去重+文案/链接/level、无对象 422 不占额度、resolved/closed/suspended 拒绝、自动催办每天一次与次日重置、手动已催后自动跳过与状态排除、08:00 调度规则与心跳）。
 
 ## 6. 部署（内网离线）
 

@@ -10,6 +10,7 @@
 - task_comment      评论
 - task_activity     活动流（粗粒度）
 - task_share        免登录分享（只存 token 的 sha256）
+- task_urge_log     催办记录（每任务每日一条，手动/系统自动共用额度）
 - task_category     任务分类（docs/22：原「任务模板」升级为两级分类，替代已删除的 task_template）
 
 约定：不使用物理外键（`task.category_id → task_category.id` 是**唯一例外**，由迁移 0013 显式建
@@ -17,9 +18,9 @@ FK 兜住脏数据，模型侧不声明 ForeignKey）；时间列存 UTC naive�
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.timeutil import now_utc
@@ -162,6 +163,11 @@ ACT_SHARE = "share"
 ACT_AI_GENERATE = "ai_generate"
 ACT_RESTORE = "restore"
 ACT_LOCK = "lock"
+
+# 催办来源（task_urge_log.source）：manual=负责人手动 / auto=系统超期自动（每天 08:00）
+URGE_SOURCE_MANUAL = "manual"
+URGE_SOURCE_AUTO = "auto"
+URGE_SOURCES = [URGE_SOURCE_MANUAL, URGE_SOURCE_AUTO]
 
 
 class Task(PkMixin, TimestampMixin, Base):
@@ -531,3 +537,31 @@ class TaskProblemReview(PkMixin, TimestampMixin, Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<TaskProblemReview {self.id} task={self.task_id} {self.status} turn={self.turn}>"
+
+
+class TaskUrgeLog(PkMixin, Base):
+    """任务催办记录（手动催办 + 超期自动催办）。
+
+    为什么单独建表而不是只靠 `notify_log` 去重：
+    - `notify_log` 是按收件人一条，无法原子表达"这个任务今天已经催办过"；
+      并发双击 / worker 多实例 / 重跑时，唯一键 `(task_id, urge_date)` 是**唯一幂等保证**；
+    - 手动催办与系统超期自动催办**共用同一额度**（每任务每自然日 1 次，Asia/Shanghai），
+      避免同一天被手动 + 系统各通知一遍；
+    - 记录实际操作人 / 实际通知人（去重后）便于详情展示与追溯。
+    """
+
+    __tablename__ = "task_urge_log"
+    __table_args__ = (
+        UniqueConstraint("task_id", "urge_date", name="uk_task_urge_task_date"),
+        Index("idx_task_urge_task_created", "task_id", "created_at"),
+    )
+
+    task_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="任务 id")
+    urge_date: Mapped[date] = mapped_column(Date, nullable=False, comment="催办业务日（Asia/Shanghai 自然日）")
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=URGE_SOURCE_MANUAL, server_default=URGE_SOURCE_MANUAL, comment="manual/auto"
+    )
+    operator_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="手动催办人；系统自动为空")
+    recipient_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="实际通知的收件人 id（去重后）")
+    recipient_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="实际通知人数")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="催办时间(UTC)")
