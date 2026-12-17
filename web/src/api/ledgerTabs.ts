@@ -158,12 +158,16 @@ export function queryDynamicRows(
 export function exportDynamicRows(
   basePath: string,
   code: string,
-  query: Pick<DynamicRowsQuery, 'sort' | 'filters'> = {},
+  query: Pick<DynamicRowsQuery, 'sort' | 'filters'> & {
+    /** 导出选中：当前筛选+排序结果中的全局行号（0 起，`(page-1)*page_size + 行下标`）；不传=整表导出 */
+    picked?: number[]
+  } = {},
   fallbackName = '动态台账.xlsx',
 ): Promise<void> {
   const params: Record<string, unknown> = {}
   if (query.sort) params.sort = query.sort
   if (query.filters) params.filters = query.filters
+  if (query.picked?.length) params.picked = query.picked.join(',')
   return download(
     `${baseOf(basePath)}/dynamic/${encodeURIComponent(code)}/export`,
     params,

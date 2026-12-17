@@ -30,6 +30,7 @@
       :can-meta-edit="auth.has('task:meta_edit')"
       @updated="onOpsUpdated"
       @converted="onConvertedToProject"
+      @edit-category="openCategoryDialog"
       @share="shareVisible = true"
     />
     <ShareDialog v-model="shareVisible" :task-id="task.id" :task-no="task.task_no" />
@@ -397,8 +398,8 @@ function onChangeCategoryPick(val: any) {
   if ((curType || 'ops') !== target.task_type) {
     categoryChangeWarning.value =
       target.task_type === 'project'
-        ? '该任务将变为专项任务，之后使用 Markdown 正文编辑器；状态会按后端规则映射，历史处理记录保留。'
-        : '该任务将变回运维任务（走 7 态工单闭环）；状态按后端规则映射，历史处理记录保留。'
+        ? '该任务将归入「专项任务」分类；流程、状态与处理记录保持原样，可随时改回运维任务。'
+        : '该任务将归入「运维任务」分类；流程、状态与处理记录保持原样，可随时改回专项任务。'
   } else {
     categoryChangeWarning.value = ''
   }

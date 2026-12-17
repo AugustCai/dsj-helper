@@ -3,27 +3,37 @@
 
   **只拆外壳，逻辑零改动**：PageContainer 由合并页 LogsView 提供，
   这里只负责筛选栏 + 表格 + 详情抽屉，避免"两个页面各写一套审计查询"。
+
+  ⚠️ 字段口径必须与后端 `GET /audit-logs`（`app/modules/audit/router.py`）一致：
+  入参 `user_id / action / target_type / target_id / keyword / from / to`，
+  出参 `{id,user_id,username,ip,method,path,action,target_type,target_id,before,after,extra,result,created_at}`。
+  历史上前端用的是 `actor_id / object_type / object_id / start_at / end_at` 与 `user_name / summary / success`，
+  全部对不上 → 筛选无效、列全空；这里统一按真实接口改写。
 -->
 <template>
   <div class="audit-log-panel">
     <div class="toolbar">
-      <el-select v-model="q.actor_id" placeholder="操作人" clearable filterable style="width: 140px" @change="reload">
-        <el-option v-for="u in users" :key="u.id" :label="u.display_name" :value="u.id" />
+      <el-select v-model="q.user_id" placeholder="操作人" clearable filterable style="width: 150px" @change="reload">
+        <el-option
+          v-for="u in users"
+          :key="u.id"
+          :label="u.display_name ? `${u.display_name}（${u.username || u.id}）` : u.username || `用户${u.id}`"
+          :value="u.id"
+        />
       </el-select>
-      <el-select v-model="q.action" placeholder="动作" clearable filterable style="width: 130px" @change="reload">
-        <el-option v-for="a in AUDIT_ACTIONS" :key="a" :label="actionLabel(a)" :value="a" />
+      <el-select v-model="q.action" placeholder="动作" clearable filterable style="width: 150px" @change="reload">
+        <el-option v-for="a in actionOptions" :key="a" :label="`${actionLabel(a)}（${a}）`" :value="a" />
       </el-select>
-      <el-select v-model="q.object_type" placeholder="对象类型" clearable style="width: 130px" @change="reload">
+      <el-select v-model="q.target_type" placeholder="对象类型" clearable style="width: 130px" @change="reload">
         <el-option v-for="o in objectTypes" :key="o.value" :label="o.label" :value="o.value" />
       </el-select>
-      <el-input v-model="q.object_id" placeholder="对象 ID" clearable style="width: 100px" @keyup.enter="reload" />
-      <el-input v-model="q.keyword" placeholder="单号 / 对象名 / 描述" clearable style="width: 190px" :prefix-icon="Search" @keyup.enter="reload" @clear="reload" />
+      <el-input v-model="q.target_id" placeholder="对象 ID" clearable style="width: 100px" @keyup.enter="reload" @clear="reload" />
+      <el-input v-model="q.keyword" placeholder="动作 / 路径 / 用户名" clearable style="width: 180px" :prefix-icon="Search" @keyup.enter="reload" @clear="reload" />
       <el-date-picker
         v-model="range"
         type="datetimerange"
         start-placeholder="开始时间"
         end-placeholder="结束时间"
-        value-format="YYYY-MM-DDTHH:mm:ss[Z]"
         style="width: 330px"
         @change="onRange"
       />
@@ -51,26 +61,25 @@
         <el-table-column label="操作人" width="140">
           <template #default="{ row }">
             <div class="flex gap-4">
-              <UserAvatar :name="row.user_name || row.actor_name" :size="20" />
-              <span class="ellipsis">{{ row.user_name || row.actor_name || '-' }}</span>
+              <UserAvatar :name="row.username" :size="20" />
+              <span class="ellipsis">{{ row.username || (row.user_id ? `#${row.user_id}` : '-') }}</span>
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="动作" width="120">
+        <el-table-column label="动作" width="150">
           <template #default="{ row }">
             <el-tag size="small" :type="actionType(row.action)" effect="plain">{{ actionLabel(row.action) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="对象" width="200" show-overflow-tooltip>
           <template #default="{ row }">
-            <span class="text-2">{{ objectLabel(row.object_type) }}</span>
-            <span v-if="row.object_id" class="text-3"> #{{ row.object_id }}</span>
-            <div v-if="row.object_name" class="text-3 text-12 mono ellipsis">{{ row.object_name }}</div>
+            <span class="text-2">{{ objectLabel(row.target_type) }}</span>
+            <span v-if="row.target_id" class="text-3"> #{{ row.target_id }}</span>
           </template>
         </el-table-column>
         <el-table-column label="描述" min-width="220" show-overflow-tooltip>
           <template #default="{ row }">
-            <span>{{ row.summary || row.description || shortJson(row.after) }}</span>
+            <span>{{ summaryOf(row) }}</span>
           </template>
         </el-table-column>
         <el-table-column label="IP" width="130">
@@ -78,8 +87,8 @@
         </el-table-column>
         <el-table-column label="结果" width="80">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.success === false || row.status === 'failed' ? 'danger' : 'success'" effect="plain">
-              {{ row.success === false || row.status === 'failed' ? '失败' : '成功' }}
+            <el-tag size="small" :type="row.result === 'failed' ? 'danger' : 'success'" effect="plain">
+              {{ row.result === 'failed' ? '失败' : '成功' }}
             </el-tag>
           </template>
         </el-table-column>
@@ -109,17 +118,17 @@
       <template v-if="detail">
         <el-descriptions :column="2" border size="small">
           <el-descriptions-item label="时间">{{ fmtTimeSec(detail.created_at) }}</el-descriptions-item>
-          <el-descriptions-item label="操作人">{{ detail.user_name || detail.actor_name || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="动作">{{ actionLabel(detail.action) }}</el-descriptions-item>
-          <el-descriptions-item label="对象">{{ objectLabel(detail.object_type) }} {{ detail.object_id ? `#${detail.object_id}` : '' }}</el-descriptions-item>
+          <el-descriptions-item label="操作人">{{ detail.username || detail.user_id || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="动作">{{ actionLabel(detail.action) }}（{{ detail.action }}）</el-descriptions-item>
+          <el-descriptions-item label="对象">{{ objectLabel(detail.target_type) }} {{ detail.target_id ? `#${detail.target_id}` : '' }}</el-descriptions-item>
           <el-descriptions-item label="IP">{{ detail.ip || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="trace_id">
-            <CopyText v-if="detail.trace_id" :text="detail.trace_id" mono />
-            <span v-else>-</span>
+          <el-descriptions-item label="结果">
+            <el-tag size="small" :type="detail.result === 'failed' ? 'danger' : 'success'" effect="plain">
+              {{ detail.result === 'failed' ? '失败' : '成功' }}
+            </el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="描述" :span="2">{{ detail.summary || detail.description || '-' }}</el-descriptions-item>
-          <el-descriptions-item v-if="detail.user_agent" label="User-Agent" :span="2">
-            <span class="text-3 text-12">{{ detail.user_agent }}</span>
+          <el-descriptions-item label="请求" :span="2">
+            <span class="mono text-3 text-12">{{ detail.method || '-' }} {{ detail.path || '-' }}</span>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -146,8 +155,8 @@
           <el-tab-pane label="变更后 after" name="after">
             <pre class="code-block">{{ prettyJson(detail.after) }}</pre>
           </el-tab-pane>
-          <el-tab-pane v-if="detail.detail" label="附加 detail" name="detail">
-            <pre class="code-block">{{ prettyJson(detail.detail) }}</pre>
+          <el-tab-pane v-if="detail.extra" label="附加 extra" name="extra">
+            <pre class="code-block">{{ prettyJson(detail.extra) }}</pre>
           </el-tab-pane>
         </el-tabs>
       </template>
@@ -158,39 +167,45 @@
 
 <script setup lang="ts">
 import { Download, RefreshLeft, Search } from '@element-plus/icons-vue'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { safeGet } from '@/api/http'
 import { fetchUserOptions } from '@/api/users'
-import CopyText from '@/components/common/CopyText.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { useListQuery } from '@/utils/composables'
-import { downloadText, queryToForm, toCsv } from '@/utils/common'
-import { AUDIT_ACTIONS } from '@/utils/constants'
+import { downloadText, toCsv } from '@/utils/common'
 import { fmtTimeSec, fromNow, prettyJson, shortJson } from '@/utils/format'
 
 const route = useRoute()
-const range = ref<string[] | null>(null)
+const range = ref<[Date, Date] | null>(null)
 const users = ref<any[]>([])
+const actions = ref<string[]>([])
 const exporting = ref(false)
-const retentionDays = ref(180)
+const retentionDays = ref(365)
 
 const objectTypes = [
-  { value: 'resource', label: '数据资源' },
-  { value: 'datasource', label: '数据源' },
-  { value: 'inspect_plan', label: '巡检计划' },
-  { value: 'alert', label: '预警' },
-  { value: 'alert_rule', label: '预警规则' },
-  { value: 'task', label: '任务' },
   { value: 'user', label: '用户' },
   { value: 'role', label: '角色' },
   { value: 'org', label: '组织' },
-  { value: 'category', label: '分类' },
-  { value: 'tag', label: '标签' },
-  { value: 'app_link', label: '应用导航' },
+  { value: 'datasource', label: '数据源' },
+  { value: 'task', label: '任务' },
+  { value: 'project', label: '专项' },
+  { value: 'project_document', label: '专项文档' },
+  { value: 'resource', label: '数据资源' },
+  { value: 'alert', label: '预警' },
+  { value: 'report', label: '报告' },
+  { value: 'report_template', label: '周报模板' },
+  { value: 'report_schedule', label: '周报调度' },
+  { value: 'backup', label: '备份' },
+  { value: 'backup_schedule', label: '备份计划' },
+  { value: 'system', label: '系统' },
   { value: 'system_config', label: '系统配置' },
+  { value: 'sys_log', label: '运行日志' },
+  { value: 'ledger_dynamic', label: '动态台账' },
+  { value: 'ops_duty_shift', label: '值班' },
+  { value: 'ops_leave_request', label: '请假' },
 ]
 
 const { loading, rows, total, query: q, load, reload } = useListQuery<any>({
@@ -199,6 +214,7 @@ const { loading, rows, total, query: q, load, reload } = useListQuery<any>({
   pageSize: 20,
 })
 
+/** 动作码 → 中文（后端 action 是 `模块.动词` 形态，如 `task.create`；按动词兜底映射） */
 const ACTION_MAP: Record<string, string> = {
   create: '创建',
   update: '修改',
@@ -207,42 +223,74 @@ const ACTION_MAP: Record<string, string> = {
   logout: '登出',
   export: '导出',
   import: '导入',
-  check_now: '立即巡检',
-  ack: '认领预警',
-  resolve: '关闭预警',
-  silence: '静默预警',
-  to_task: '转任务',
-  handover: '交接',
-  reset_password: '重置密码',
-  save_config: '保存配置',
+  query: '查询',
+  upload: '上传',
+  download: '下载',
+  read: '查看',
+  view: '查看',
+  change: '变更',
+  change_category: '变更分类',
+  category_change: '变更分类',
+  confirm: '确认',
+  submit: '提交',
+  receive: '接收',
+  assign: '派发',
+  start: '开始处理',
+  progress: '处理记录',
+  suspend: '挂起',
+  resume: '恢复',
+  stop: '停止',
+  reopen: '重新打开',
+  cancel: '撤销',
+  reject: '打回',
+  regenerate: '重新生成',
   test: '连通测试',
+  force_logout: '强制下线',
+  reset_password: '重置密码',
+  handover: '交接',
+  permissions: '授权配置',
+  sync: '同步',
+  approve: '审批',
 }
 
+const actionOptions = computed(() => actions.value)
+
 function actionLabel(a?: string) {
-  return ACTION_MAP[a || ''] || a || '-'
+  if (!a) return '-'
+  if (ACTION_MAP[a]) return ACTION_MAP[a]
+  const suffix = a.includes('.') ? a.slice(a.lastIndexOf('.') + 1) : a
+  return ACTION_MAP[suffix] || a
 }
 
 function actionType(a?: string) {
   if (!a) return 'info'
-  if (['delete', 'reset_password'].includes(a)) return 'danger'
-  if (['create', 'import'].includes(a)) return 'success'
-  if (['update', 'save_config', 'handover'].includes(a)) return 'primary'
-  if (['login', 'logout'].includes(a)) return 'info'
+  const suffix = a.includes('.') ? a.slice(a.lastIndexOf('.') + 1) : a
+  if (['delete', 'reset_password', 'force_logout', 'reject'].includes(suffix)) return 'danger'
+  if (['create', 'import', 'upload'].includes(suffix)) return 'success'
+  if (['update', 'confirm', 'approve', 'assign', 'permissions', 'sync', 'change_category'].includes(suffix)) return 'primary'
+  if (['login', 'logout', 'query', 'read', 'view'].includes(suffix)) return 'info'
   return 'warning'
 }
 
-function objectLabel(t?: string) {
+function objectLabel(t?: string | null) {
   return objectTypes.find((o) => o.value === t)?.label || t || '-'
 }
 
-function onRange(v: string[] | null) {
-  q.start_at = v?.[0]
-  q.end_at = v?.[1]
+function summaryOf(row: any) {
+  const parts = [actionLabel(row.action)]
+  if (row.target_type) parts.push(objectLabel(row.target_type) + (row.target_id ? ` #${row.target_id}` : ''))
+  if (row.path) parts.push(`${row.method || ''} ${row.path}`.trim())
+  return parts.join(' · ')
+}
+
+function onRange(v: [Date, Date] | null) {
+  q.from = v?.[0] ? new Date(v[0]).toISOString() : undefined
+  q.to = v?.[1] ? new Date(v[1]).toISOString() : undefined
   reload()
 }
 
 function reset() {
-  for (const k of ['actor_id', 'action', 'object_type', 'object_id', 'keyword', 'start_at', 'end_at']) q[k] = undefined
+  for (const k of ['user_id', 'action', 'target_type', 'target_id', 'keyword', 'from', 'to']) q[k] = undefined
   range.value = null
   reload()
 }
@@ -270,8 +318,8 @@ async function openDetail(row: any) {
   detail.value = row
   detailVisible.value = true
   jsonTab.value = 'before'
-  // 列表可能不带 before/after，尝试拉详情
-  if (!row.before && !row.after) {
+  // 列表接口已带完整 before/after/extra；缺失时才尝试拉详情
+  if (row.before == null && row.after == null && row.extra == null) {
     const full = await safeGet<any>(`/audit-logs/${row.id}`, undefined, null)
     if (full) detail.value = { ...row, ...full }
   }
@@ -283,15 +331,21 @@ function exportCsv() {
   try {
     const cols = [
       { key: 'created_at', label: '时间' },
-      { key: 'user_name', label: '操作人' },
+      { key: 'username', label: '操作人' },
       { key: 'action', label: '动作' },
-      { key: 'object_type', label: '对象类型' },
-      { key: 'object_id', label: '对象ID' },
-      { key: 'object_name', label: '对象名' },
+      { key: 'target_type', label: '对象类型' },
+      { key: 'target_id', label: '对象ID' },
       { key: 'summary', label: '描述' },
       { key: 'ip', label: 'IP' },
+      { key: 'result', label: '结果' },
     ]
-    const data = rows.value.map((r) => ({ ...r, action: actionLabel(r.action), object_type: objectLabel(r.object_type), user_name: r.user_name || r.actor_name }))
+    const data = rows.value.map((r: any) => ({
+      ...r,
+      action: actionLabel(r.action),
+      target_type: objectLabel(r.target_type),
+      summary: summaryOf(r),
+      result: r.result === 'failed' ? '失败' : '成功',
+    }))
     downloadText(`审计日志_${new Date().toISOString().slice(0, 10)}.csv`, toCsv(data, cols))
   } finally {
     exporting.value = false
@@ -299,14 +353,33 @@ function exportCsv() {
 }
 
 onMounted(async () => {
-  queryToForm({ ...route.query } as any, ['actor_id', 'action', 'object_type', 'object_id', 'keyword', 'start_at', 'end_at'], q)
-  if (q.start_at && q.end_at) range.value = [q.start_at, q.end_at]
-  users.value = await fetchUserOptions()
+  // 深链参数（如用户列表「查看操作日志」→ /system/logs?tab=audit&user_id=3）
+  const qp = route.query as Record<string, any>
+  const first = (v: any) => (Array.isArray(v) ? v[0] : v)
+  if (qp.user_id) {
+    const uid = Number(first(qp.user_id))
+    if (Number.isFinite(uid)) q.user_id = uid
+  }
+  for (const k of ['action', 'target_type', 'target_id', 'keyword', 'from', 'to']) {
+    const v = first(qp[k])
+    if (v) q[k] = String(v)
+  }
+  if (q.from && q.to) {
+    const a = new Date(q.from as string)
+    const b = new Date(q.to as string)
+    if (!Number.isNaN(a.getTime()) && !Number.isNaN(b.getTime())) range.value = [a, b]
+  }
+
+  const [opts, actList] = await Promise.all([
+    fetchUserOptions(),
+    safeGet<string[]>('/audit-logs/actions', undefined, []),
+  ])
+  users.value = opts || []
+  actions.value = Array.isArray(actList) ? actList : []
   const pref = await safeGet<any>('/system/preferences', undefined, {})
-  retentionDays.value = pref?.audit_retention_days ?? pref?.data_retention_days ?? 180
+  retentionDays.value = pref?.retain_audit_days ?? pref?.audit_retention_days ?? 365
   load()
 })
-
 </script>
 
 <style scoped lang="scss">

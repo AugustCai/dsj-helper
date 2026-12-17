@@ -190,6 +190,59 @@ class TestRowLimit:
         )
         assert [i["amount"] for i in items] == list(range(90, 101))
 
+    # ------------------------------------------------------------ 导出选中（picked）
+    def test_export_picked_only_selected_rows(self, db, ds, fake_rows):
+        """导出选中：只返回 `picked` 指定的全局行号（0 起），按行号升序。"""
+        self._create(db, ds, max_rows=50000)
+        _defn, _cols, items, meta = qsvc.export_data(
+            db, host_spec=get_spec("ledger_delivery"), code="dl_big", sort="amount", picked=[5, 0, 3]
+        )
+        assert [i["amount"] for i in items] == [0, 3, 5]
+        assert meta["picked"] == [0, 3, 5]
+        # LIMIT 收到 max(picked)+1（不是整表上限），否则大表上一次选 3 行也要扫 1 万行
+        assert fake_rows.executed[0][1][-1] == 6
+
+    def test_export_picked_respects_filters_and_sort(self, db, ds, fake_rows):
+        """行号是「当前筛选 + 排序」结果里的序号，不是源表行号。"""
+        self._create(db, ds, max_rows=50000)
+        _defn, _cols, items, _meta = qsvc.export_data(
+            db,
+            host_spec=get_spec("ledger_delivery"),
+            code="dl_big",
+            sort="-amount",
+            filters='{"amount":{"from":90}}',
+            picked=[1, 3],
+        )
+        # 筛选后升序为 90..100，降序为 100..90 → 下标 1/3 = 99/97
+        assert [i["amount"] for i in items] == [99, 97]
+
+    def test_export_picked_stale_selection_422(self, db, ds, fake_rows):
+        """选中的行号已不存在（数据变少）→ 422 明确报错，不静默导出残缺文件。"""
+        self._create(db, ds, max_rows=50000)
+        with pytest.raises(AppError) as ei:
+            qsvc.export_data(
+                db, host_spec=get_spec("ledger_delivery"), code="dl_big", sort="amount", picked=[0, 999]
+            )
+        assert ei.value.code == "DYNAMIC_LEDGER_SELECTION_STALE"
+        assert ei.value.status_code == 422
+
+    def test_export_picked_beyond_cap_422(self, db, ds, fake_rows):
+        """行号超过导出上限 → 422（与整表导出超限同一个错误码）。"""
+        self._create(db, ds, max_rows=100)
+        with pytest.raises(AppError) as ei:
+            qsvc.export_data(
+                db, host_spec=get_spec("ledger_delivery"), code="dl_big", sort="amount", picked=[100]
+            )
+        assert ei.value.code == "DYNAMIC_LEDGER_EXPORT_TOO_LARGE"
+
+    def test_parse_picked(self):
+        assert qsvc.parse_picked(None) is None
+        assert qsvc.parse_picked("") is None
+        assert qsvc.parse_picked("3, 1,3") == [1, 3]
+        with pytest.raises(AppError) as ei:
+            qsvc.parse_picked("1,abc")
+        assert ei.value.status_code == 422
+
 
 # ====================================================================== 5) SQL 单一来源
 class TestSingleSqlSource:
