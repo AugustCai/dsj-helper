@@ -35,9 +35,10 @@ ERRATUM_TASK_LIMIT = 10
 
 #: 业务文本列长度上限（统一 255，避免证件号/案件号被过短列宽误截断）
 _STR_MAX_LEN = 255
-#: JZ案件编号：实际数据存在 1800+ 字符（多个案件编号拼接），列已是 TEXT；
-#: 按 utf8mb4 下 TEXT 64KB 保守换算 16000 字符，与数据库类型对齐（迁移 0029）
-_JZ_CASE_MAX_LEN = 16000
+#: 长文本列：人员编号 / 案件编号 5 列（JS/JZ/DZ 人员编号 + JZ/DZ 案件编号）
+#: 实际数据存在 1800+ 字符（多值拼接），列类型 TEXT（迁移 0029 改 JZ案件编号，0030 改其余 4 列）；
+#: 应用层上限按 utf8mb4 下 TEXT 64KB 保守换算 16000 字符，与数据库类型对齐
+_LONG_TEXT_MAX_LEN = 16000
 
 
 class ErratumLedger(LedgerBase):
@@ -57,18 +58,18 @@ class ErratumLedger(LedgerBase):
     data_source: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     #: 勘误证件号码
     erratum_cert_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
-    #: JS 人员编号 / 系统内姓名 / 证件号码
-    js_person_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
+    #: JS 人员编号（TEXT）/ 系统内姓名 / 证件号码
+    js_person_no: Mapped[str | None] = mapped_column(Text, nullable=True)
     js_sys_name: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     js_cert_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
-    #: JZ 人员编号 / 案件编号（TEXT，可能拼接多个案件号）/ 系统内姓名 / 证件号码
-    jz_person_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
+    #: JZ 人员编号 / 案件编号（TEXT）/ 系统内姓名 / 证件号码
+    jz_person_no: Mapped[str | None] = mapped_column(Text, nullable=True)
     jz_case_no: Mapped[str | None] = mapped_column(Text, nullable=True)
     jz_sys_name: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     jz_cert_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
-    #: DZ 人员编号 / 案件编号 / 系统内姓名 / 证件号码
-    dz_person_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
-    dz_case_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
+    #: DZ 人员编号 / 案件编号（TEXT）/ 系统内姓名 / 证件号码
+    dz_person_no: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dz_case_no: Mapped[str | None] = mapped_column(Text, nullable=True)
     dz_sys_name: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
     dz_cert_no: Mapped[str | None] = mapped_column(String(_STR_MAX_LEN), nullable=True)
 
@@ -122,15 +123,15 @@ ERRATUM_FIELDS = (
     _code_field("city_name", "地市名称"),
     _code_field("data_source", "数据来源"),
     _code_field("erratum_cert_no", "勘误证件号码"),
-    _code_field("js_person_no", "JS人员编号"),
+    _code_field("js_person_no", "JS人员编号", max_len=_LONG_TEXT_MAX_LEN),
     _code_field("js_sys_name", "JS系统内姓名"),
     _code_field("js_cert_no", "JS证件号码"),
-    _code_field("jz_person_no", "JZ人员编号"),
-    _code_field("jz_case_no", "JZ案件编号", max_len=_JZ_CASE_MAX_LEN),
+    _code_field("jz_person_no", "JZ人员编号", max_len=_LONG_TEXT_MAX_LEN),
+    _code_field("jz_case_no", "JZ案件编号", max_len=_LONG_TEXT_MAX_LEN),
     _code_field("jz_sys_name", "JZ系统内姓名"),
     _code_field("jz_cert_no", "JZ证件号码"),
-    _code_field("dz_person_no", "DZ人员编号"),
-    _code_field("dz_case_no", "DZ案件编号"),
+    _code_field("dz_person_no", "DZ人员编号", max_len=_LONG_TEXT_MAX_LEN),
+    _code_field("dz_case_no", "DZ案件编号", max_len=_LONG_TEXT_MAX_LEN),
     _code_field("dz_sys_name", "DZ系统内姓名"),
     _code_field("dz_cert_no", "DZ证件号码"),
     # ---------------------------------------------------------------- 只读时间列（自动维护）

@@ -1,4 +1,4 @@
-"""勘误台账（`ledger_erratum`）业务断言 + 任务分类「数据勘误」+ 迁移 0028 / 0029。
+"""勘误台账（`ledger_erratum`）业务断言 + 任务分类「数据勘误」+ 迁移 0028 / 0029 / 0030。
 
 通用能力（CRUD / 筛选 / 排序 / 导出 / 导入 / 权限 / 路由顺序）已由框架参数化套件覆盖，
 这里断言「勘误台账特有」的口径：
@@ -45,6 +45,7 @@ BASE = "/api/v1"
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION_PATH = ROOT / "migrations" / "versions" / "0028_ledger_erratum.py"
 MIGRATION_0029_PATH = ROOT / "migrations" / "versions" / "0029_erratum_jz_case_text.py"
+MIGRATION_0030_PATH = ROOT / "migrations" / "versions" / "0030_erratum_long_text_cols.py"
 DRAWER = ROOT.parent / "web" / "src" / "views" / "ledger" / "components" / "LedgerFormDrawer.vue"
 API_TS = ROOT.parent / "web" / "src" / "api" / "ledger.ts"
 
@@ -173,20 +174,28 @@ class TestErratumSpec:
             assert f.filterable is True and f.sortable is True and f.searchable is True
             assert f.max_len and f.max_len > 0
 
-    def test_jz_case_no_supports_long_text(self):
-        """JZ案件编号实际存在 1800+ 字符：列/上限放宽到 TEXT（迁移 0029），不被 255 拦截。"""
+    def test_long_text_fields_support_16000(self):
+        """JS/JZ/DZ 人员编号 + JZ/DZ 案件编号 共 5 列：列/上限统一放宽到 TEXT（迁移 0029/0030）。"""
         from sqlalchemy import Text
 
         from app.modules.ledger.import_service import parse_cell
 
-        f = ERRATUM_SPEC.field_map["jz_case_no"]
-        assert f.max_len == 16000
-        assert isinstance(ErratumLedger.__table__.c.jz_case_no.type, Text), "jz_case_no 列必须是 TEXT"
+        long_text_keys = ("js_person_no", "jz_person_no", "jz_case_no", "dz_person_no", "dz_case_no")
         long_text = "A" * 1800
-        assert parse_cell(f, long_text) == long_text  # 导入解析：1800 字通过
-        with pytest.raises(AppError) as ei:
-            parse_cell(f, "A" * 16001)
-        assert ei.value.status_code == 422 and "超长" in str(ei.value)
+        for key in long_text_keys:
+            f = ERRATUM_SPEC.field_map[key]
+            assert f.max_len == 16000, f"{key} max_len 应放宽到 16000"
+            assert isinstance(ErratumLedger.__table__.c[key].type, Text), f"{key} 列必须是 TEXT"
+            assert parse_cell(f, long_text) == long_text  # 导入解析：1800 字通过
+            with pytest.raises(AppError) as ei:
+                parse_cell(f, "A" * 16001)
+            assert ei.value.status_code == 422 and "超长" in str(ei.value)
+        # 其余业务字段仍保持 255
+        for key in (
+            "city_name", "data_source", "erratum_cert_no",
+            "js_sys_name", "js_cert_no", "jz_sys_name", "jz_cert_no", "dz_sys_name", "dz_cert_no",
+        ):
+            assert ERRATUM_SPEC.field_map[key].max_len == 255, f"{key} 不应放宽"
 
     def test_permission_and_menu_catalog_generated(self):
         from app.modules.user import permission_def as pd
@@ -371,42 +380,45 @@ class TestErratumHttp:
         assert cells["JZ案件编号"] == "AJ-HTTP-1"
         assert cells["创建时间"] is not None and cells["更新时间"] is not None
 
-    def test_jz_case_no_long_text_http(self, b3):
+    def test_long_text_fields_http(self, b3):
         h = b3.headers("admin")
         client = b3.client()
+        long_fields = ("js_person_no", "jz_person_no", "jz_case_no", "dz_person_no", "dz_case_no")
         long_text = "案件" * 900  # 1800 字
         assert len(long_text) == 1800
 
-        created = client.post(
-            f"{BASE}/ledger/erratum",
-            json=_body(jz_case_no=long_text, erratum_cert_no="LONG-1"),
-            headers=h,
-        )
+        payload = {k: long_text for k in long_fields}
+        payload["erratum_cert_no"] = "LONG-1"
+        created = client.post(f"{BASE}/ledger/erratum", json=_body(**payload), headers=h)
         assert created.status_code == 201, created.text
         row = created.json()
-        assert row["jz_case_no"] == long_text
+        for key in long_fields:
+            assert row[key] == long_text, key
 
-        # 编辑同样放宽
+        # 编辑同样放宽（5 列一起改）
         updated_text = "案" * 1800
-        upd = client.put(f"{BASE}/ledger/erratum/{row['id']}", json={"jz_case_no": updated_text}, headers=h)
-        assert upd.status_code == 200, upd.text
-        assert upd.json()["jz_case_no"] == updated_text
-
-        # 超过应用层上限（16000 字）仍 422
-        too_long = client.post(
-            f"{BASE}/ledger/erratum",
-            json=_body(jz_case_no="A" * 16001),
+        upd = client.put(
+            f"{BASE}/ledger/erratum/{row['id']}",
+            json={k: updated_text for k in long_fields},
             headers=h,
         )
-        assert too_long.status_code == 422
-        assert any(e["loc"][-1] == "jz_case_no" for e in too_long.json()["detail"]["errors"])
+        assert upd.status_code == 200, upd.text
+        for key in long_fields:
+            assert upd.json()[key] == updated_text, key
+
+        # 超过应用层上限（16000 字）仍 422
+        for key in long_fields:
+            too_long = client.post(f"{BASE}/ledger/erratum", json=_body(**{key: "A" * 16001}), headers=h)
+            assert too_long.status_code == 422, key
+            assert any(e["loc"][-1] == key for e in too_long.json()["detail"]["errors"]), key
 
         # 导出不截断（Excel 单元格上限 32767，1800 字完整写出）
         exp = client.get(f"{BASE}/ledger/erratum/export", headers=h)
         ws = load_workbook(io.BytesIO(exp.content)).active
         headers = [str(c.value) for c in ws[1]]
-        col = headers.index("JZ案件编号") + 1
-        assert ws.cell(row=2, column=col).value == updated_text
+        for label in ("JS人员编号", "JZ人员编号", "JZ案件编号", "DZ人员编号", "DZ案件编号"):
+            col = headers.index(label) + 1
+            assert ws.cell(row=2, column=col).value == updated_text, label
 
     def test_template_builder_excludes_readonly(self):
         content = build_import_template(ERRATUM_SPEC)
@@ -616,6 +628,34 @@ class TestMigration0029:
         from alembic.operations import Operations
 
         spec = importlib.util.spec_from_file_location("mig_0029_erratum_jz_case_text", MIGRATION_0029_PATH)
+        m = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(m)
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        with engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                m.upgrade()
+                m.downgrade()
+        engine.dispose()
+
+
+# ====================================================================== 7. 迁移 0030（其余 4 列 TEXT）
+class TestMigration0030:
+    def test_chain_and_columns(self):
+        spec = importlib.util.spec_from_file_location("mig_0030_erratum_long_text_cols", MIGRATION_0030_PATH)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        assert module.revision == "0030_erratum_long_text_cols"
+        assert module.down_revision == "0029_erratum_jz_case_text"
+        assert {c for c, _ in module.COLUMNS} == {"js_person_no", "jz_person_no", "dz_person_no", "dz_case_no"}
+
+    def test_sqlite_upgrade_and_downgrade_noop(self):
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
+        spec = importlib.util.spec_from_file_location("mig_0030_erratum_long_text_cols", MIGRATION_0030_PATH)
         m = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(m)
