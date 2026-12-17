@@ -1,7 +1,7 @@
 """种子模板（由 `app/db/seed.py` 调用，root 合并进全量种子）。
 
 提供三类模板数据，**幂等**（按 code/key upsert，已存在则跳过或按需更新）：
-1. `TASK_CATEGORIES`：12 条内置**任务分类**（docs/22：8 运维 + 4 专项）
+1. `TASK_CATEGORIES`：13 条内置**任务分类**（docs/22：9 运维 + 4 专项，含后增「数据勘误」）
    —— 权威内容来自 `app.modules.task.categories.BUILTIN_TASK_CATEGORIES`。
 2. `ALERT_RULE_TEMPLATES`：5 类规则模板默认参数（docs/06）。
 3. `BOARD_TEMPLATES`：4 套看板模板（个人默认 / 专项默认 / 全体大板 / 预警态势）。
@@ -26,14 +26,14 @@ logger = get_logger(__name__)
 
 # ====================================================================== 1) 任务分类（docs/22 §3.2）
 def task_categories() -> list[dict[str, Any]]:
-    """内置任务分类（12 条）的权威来源，返回深拷贝。"""
+    """内置任务分类（13 条）的权威来源，返回深拷贝。"""
     from app.modules.task.categories import builtin_categories
 
     return builtin_categories()
 
 
 def seed_task_categories(db: Any, *, overwrite: bool = False) -> int:
-    """写入 12 条内置任务分类（幂等，按 `(task_type, code)` 判断）。返回新增/更新条数。
+    """写入 13 条内置任务分类（幂等，按 `(task_type, code)` 判断）。返回新增/更新条数。
 
     **默认只补不覆盖**：已存在的分类（管理员可能改过模板/说明/启用/排序）一律不动——
     否则每次 `init-db` / 重启种子都会把管理员调好的模板打回出厂值（与菜单 `is_dirty` 同一道理）。

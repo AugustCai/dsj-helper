@@ -131,6 +131,7 @@ def test_data_scope_belongs_to_role_not_user():
 def test_all_edit_schemas_forbid_extra():
     """所有"编辑"类 schema 统一 forbid，避免同一个坑换个模块再踩一次。"""
     from app.modules.datasource import schemas as ds
+    from app.modules.ledger_config import schemas as lcs
     from app.modules.project import schemas as ps
     from app.modules.resource import schemas as rs
     from app.modules.user import schemas as us
@@ -143,6 +144,12 @@ def test_all_edit_schemas_forbid_extra():
         ("DatasourceUpdateIn", ds.DatasourceUpdateIn),
         ("DatasourceCreateIn", ds.DatasourceCreateIn),
         ("CategoryUpdateIn", rs.CategoryUpdateIn),
+        ("BuiltinViewUpdateIn", lcs.BuiltinViewUpdateIn),
+        ("BuiltinFieldItemIn", lcs.BuiltinFieldItemIn),
+        ("BuiltinFieldsUpdateIn", lcs.BuiltinFieldsUpdateIn),
+        ("CustomChoiceIn", lcs.CustomChoiceIn),
+        ("CustomFieldCreateIn", lcs.CustomFieldCreateIn),
+        ("CustomFieldUpdateIn", lcs.CustomFieldUpdateIn),
     ]
     offenders = [name for name, model in targets if not _forbids_extra(model)]
     assert not offenders, f"这些编辑 schema 未开 extra='forbid'，字段写错会被静默忽略：{offenders}"

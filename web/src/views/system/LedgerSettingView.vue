@@ -1,13 +1,32 @@
 <template>
   <PageContainer
     title="台账设置"
-    sub="给已有台账页面挂「只读动态 Tab」：绑定数据源 + 一条只读 SQL + 中文列映射（保存前必须试跑通过）"
+    sub="动态台账：给已有台账页面挂只读 Tab（数据源 + 只读 SQL）；内置台账：字段显示名 / 显隐 / 顺序 / 排序筛选开关 / Tab 文案"
   >
+    <div class="mode-bar">
+      <el-radio-group v-model="activeMode" size="small">
+        <el-radio-button value="dynamic">动态台账</el-radio-button>
+        <el-radio-button value="builtin">内置台账</el-radio-button>
+      </el-radio-group>
+      <span class="text-3 text-12">
+        {{
+          activeMode === 'builtin'
+            ? '配置内置台账（下发台账 / 天算台账等）的显示与字段行为：保存后在台账页立即生效，不改表结构、不改侧栏菜单'
+            : '动态台账 = 绑定数据源 + 只读 SQL 投影，以不可关闭的 Tab 挂在已有台账页面下'
+        }}
+      </span>
+    </div>
+
     <template #actions>
-      <el-button :icon="Refresh" :loading="loading" @click="reload()">刷新</el-button>
-      <el-button v-if="canWrite" type="primary" :icon="Plus" @click="startCreate">新建动态台账</el-button>
+      <template v-if="activeMode === 'dynamic'">
+        <el-button :icon="Refresh" :loading="loading" @click="reload()">刷新</el-button>
+        <el-button v-if="canWrite" type="primary" :icon="Plus" @click="startCreate">新建动态台账</el-button>
+      </template>
     </template>
 
+    <BuiltinLedgerSetting v-if="activeMode === 'builtin'" :can-write="canBuiltinWrite" />
+
+    <template v-else>
     <el-alert
       v-if="loadError"
       class="mb-12"
@@ -391,6 +410,7 @@
         </template>
       </div>
     </div>
+    </template>
 
     <DangerConfirm
       v-model="deleteDlg"
@@ -430,6 +450,7 @@ import DangerConfirm from '@/components/common/DangerConfirm.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
 import { useAuthStore } from '@/stores/auth'
 import { fmtTime } from '@/utils/format'
+import BuiltinLedgerSetting from '@/views/system/components/BuiltinLedgerSetting.vue'
 
 /**
  * 「台账设置」= 动态台账的**配置端**（docs/31 §8.4）。
@@ -445,6 +466,10 @@ import { fmtTime } from '@/utils/format'
  */
 
 const auth = useAuthStore()
+/** 顶部模式：dynamic（现有动态台账配置，默认）/ builtin（docs/33 P1 内置台账配置） */
+const activeMode = ref<'dynamic' | 'builtin'>('dynamic')
+/** 内置台账配置写权限（默认仅 admin，docs/33 §9.2） */
+const canBuiltinWrite = computed(() => auth.has('ledger_builtin:write') || auth.isAdmin)
 /** 权限码（前端用**码**，不是 action_key —— 与 `auth.has('backup:create')` 同口径） */
 const canWrite = computed(() => auth.has('ledger_dynamic:write') || auth.isAdmin)
 const canDelete = computed(() => auth.has('ledger_dynamic:delete') || auth.isAdmin)
@@ -963,6 +988,13 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
 .editor { min-width: 0; }
 .nav-group {
   display: flex;

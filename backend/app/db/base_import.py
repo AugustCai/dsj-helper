@@ -36,6 +36,8 @@ _MODELS = [
     # ⚠️ 它**不在** `ledger.specs` 里：动态台账不是"又一张台账"（无物理表、无 CRUD、无菜单），
     #    只是宿主台账页面内的只读视图（docs/31 §3 / D1/D3）。
     "app.modules.ledger_dynamic.models",
+    # 内置台账配置层（docs/33）：ledger_view_cfg / ledger_field_cfg（P1；P2 追加自定义字段表）。
+    "app.modules.ledger_config.models",
 ]
 
 

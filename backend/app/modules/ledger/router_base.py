@@ -112,7 +112,10 @@ def _filter_query_params(spec: LedgerSpec) -> list[Any]:
 
 
 def collect_filters(request: Request, spec: LedgerSpec) -> dict[str, Any]:
-    """从 query 里按 spec 收集筛选值（**只认 spec 声明的字段**，其它参数忽略）。"""
+    """从 query 里按生效字段收集筛选值（**只认当前可见且可筛选的字段**，其它参数忽略）。
+
+    `spec` 可以是 `ResolvedLedger`（隐藏字段不在 `.fields` 中 → 天然被忽略）。
+    """
     qp = request.query_params
     out: dict[str, Any] = {}
     for f in spec.fields:
@@ -131,7 +134,31 @@ def collect_filters(request: Request, spec: LedgerSpec) -> dict[str, Any]:
         elif f.kind in (KIND_BOOL, KIND_CHOICE, KIND_STR):
             if (val := qp.get(f.key)) not in (None, ""):
                 out[f.key] = val
+        # text 列不做精确筛选（无意义，走 keyword）；派生列不在可筛选之列
     return out
+
+
+def _validate_body(model_cls: Any, raw: dict[str, Any]):
+    """运行期按生效字段生成的写 schema 校验请求体（错误格式对齐全局 422 handler）。
+
+    为什么不能沿用启动时的 `InSchema = build_in_schema(spec)`：
+    内置台账现在允许**隐藏字段 / 改显示名 / 调顺序 / 开关排序筛选**（docs/33），
+    `extra="forbid"` 的入参 schema 必须随配置变化 —— 启动时固化的类会把隐藏字段继续放行。
+    """
+    from pydantic import ValidationError
+
+    try:
+        return model_cls.model_validate(raw)
+    except ValidationError as exc:
+        errors = [
+            {
+                "loc": ["body"] + [str(x) for x in e.get("loc", ())],
+                "msg": e.get("msg", ""),
+                "type": e.get("type", ""),
+            }
+            for e in exc.errors()
+        ]
+        raise AppError("VALIDATION_ERROR", "参数校验失败", 422, {"errors": errors}) from exc
 
 
 def _content_disposition(filename: str) -> dict[str, str]:
@@ -158,18 +185,14 @@ def build_router(spec: LedgerSpec) -> APIRouter:
     """
     router = APIRouter(prefix=spec.base_path, tags=["ledger"])
     read_perm = require_page(spec.page_key)
+    from app.modules.ledger_config.resolver import resolve_spec
+
     write_dep = require_action(spec.action_key("write"))
     delete_dep = require_action(spec.action_key("delete"))
     import_dep = require_action(spec.action_key("import"))
     export_dep = require_action(spec.action_key("export"))
-    InSchema = build_in_schema(spec)
-    PatchSchema = build_in_schema(spec, partial=True)
-    schema_with_tasks = _build_with_tasks_schema(spec, InSchema)
-    patch_with_tasks = _build_with_tasks_schema(spec, PatchSchema)
     task_payload = _build_task_ids_schema(spec)
     bulk_payload = _build_bulk_link_schema()
-
-    model_name = spec.resolve_model().__name__
 
     # ================================================================== ① 静态路径
     # ⚠️ 顺序铁律：这一段必须在 ② 之前。不要"整理代码"把它们挪到后面。
@@ -178,10 +201,11 @@ def build_router(spec: LedgerSpec) -> APIRouter:
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(read_perm),
     ):
-        """导入模板 xlsx（表头取自 spec，与导出同源；时间列文本格式）。"""
+        """导入模板 xlsx（表头取自**生效字段**，与导出同源；时间列文本格式）。"""
         from app.modules.ledger.import_adapter import build_import_template
 
-        content = build_import_template(spec)
+        resolved = resolve_spec(db, spec)
+        content = build_import_template(resolved)
         headers = _content_disposition(f"{spec.title}导入模板.xlsx")
         headers["Content-Length"] = str(len(content))
         return Response(content=content, media_type=EXCEL_MIME, headers=headers)
@@ -213,7 +237,9 @@ def build_router(spec: LedgerSpec) -> APIRouter:
         # （S1-c 当时的注释说"await 非 awaitable 原样返回"是错的——那只对已被 async 函数包装的情况成立。）
         # 上传流是 SpooledTemporaryFile，`put_stream` 内部按 1MB 分块阻塞读、没有 await 点，
         # 同步调用即可；FastAPI 的 `async def` 端点里直接 return 同步结果也是合法的。
-        return submit_import(db, user, spec, file)
+        resolved = resolve_spec(db, spec)
+        # resolved 已绑定当前生效字段（隐藏列不在匹配表 → 旧文件里的该列被忽略）
+        return submit_import(db, user, resolved, file)
 
     @router.get("/export", summary=f"{spec.title}-导出", response_model=None)
     def export_file(
@@ -225,11 +251,12 @@ def build_router(spec: LedgerSpec) -> APIRouter:
         user: CurrentUser = Depends(export_dep),
     ):
         """导出 xlsx（筛选与列表**同一套** `build_query`，不信任前端）。"""
-        filters = collect_filters(request, spec)
+        resolved = resolve_spec(db, spec)
+        filters = collect_filters(request, resolved)
         id_list = _parse_ids(ids)
-        stmt = svc.build_query(spec, db, filters=filters, keyword=keyword, ids=id_list, sort=sort)
+        stmt = svc.build_query(resolved, db, filters=filters, keyword=keyword, ids=id_list, sort=sort)
         rows = db.execute(stmt.limit(_export_limit() + 1)).scalars().all()
-        items = svc.serialize_many(db, spec, rows)
+        items = svc.serialize_many(db, resolved, rows)
         if len(items) > _export_limit():
             raise AppError(
                 "EXPORT_TOO_LARGE",
@@ -237,11 +264,10 @@ def build_router(spec: LedgerSpec) -> APIRouter:
                 422,
                 {"limit": _export_limit()},
             )
-        from app.modules.ledger.excel import filename_of, headers_of, select_export_rows
-        from app.modules.ledger.excel import export_rows
+        from app.modules.ledger.excel import filename_of
 
-        content = _render_export(spec, items, rows)
-        headers = _content_disposition(filename_of(spec))
+        content = _render_export(resolved, items, rows)
+        headers = _content_disposition(filename_of(resolved))
         headers["Content-Length"] = str(len(content))
         return Response(content=content, media_type=EXCEL_MIME, headers=headers)
 
@@ -286,16 +312,19 @@ def build_router(spec: LedgerSpec) -> APIRouter:
     @router.get("", summary=f"{spec.title}-列表", response_model=None)
     def list_items(
         request: Request,
-        keyword: str | None = Query(default=None, description="关键词（spec.search_columns 模糊）"),
+        keyword: str | None = Query(default=None, description="关键词（生效 searchable 列模糊）"),
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=200),
-        sort: str = Query(default=spec.default_sort, description="排序，白名单取 spec.sortable；- 前缀降序"),
+        sort: str | None = Query(default=None, description="排序（生效 sortable 白名单，- 前缀降序；缺省用生效默认排序）"),
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(read_perm),
     ):
-        filters = collect_filters(request, spec)
+        # 筛选参数不再在启动时固化为 Query 声明：`collect_filters` 按生效字段从
+        # `request.query_params` 白名单提取（隐藏字段/非法参数忽略；名字与语义保持不变）
+        resolved = resolve_spec(db, spec)
+        filters = collect_filters(request, resolved)
         return svc.list_rows(
-            spec,
+            resolved,
             db,
             filters=filters,
             keyword=keyword,
@@ -310,33 +339,42 @@ def build_router(spec: LedgerSpec) -> APIRouter:
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(read_perm),
     ):
-        return svc.get_detail(db, spec, row_id)
+        resolved = resolve_spec(db, spec)
+        return svc.get_detail(db, resolved, row_id)
 
     @router.post("", summary=f"{spec.title}-新建", status_code=201, response_model=None)
     def create_item(
-        payload: schema_with_tasks = Body(...),  # type: ignore[valid-type]
+        payload: dict[str, Any] = Body(...),
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(write_dep),
     ):
-        data = payload.model_dump(exclude_unset=True)
+        resolved = resolve_spec(db, spec)
+        InSchema = build_in_schema(resolved)
+        schema_with_tasks = _build_with_tasks_schema(spec, InSchema)
+        validated = _validate_body(schema_with_tasks, payload)
+        data = validated.model_dump(exclude_unset=True)
         task_ids = data.pop("task_ids", None)
-        row = svc.create_row(db, spec, data, user, task_ids=task_ids)
+        row = svc.create_row(db, resolved, data, user, task_ids=task_ids)
         db.commit()
         db.refresh(row)
-        return svc.get_detail(db, spec, row.id)
+        return svc.get_detail(db, resolved, row.id)
 
     @router.put("/{row_id}", summary=f"{spec.title}-更新", response_model=None)
     def update_item(
         row_id: int,
-        payload: patch_with_tasks = Body(...),  # type: ignore[valid-type]
+        payload: dict[str, Any] = Body(...),
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(write_dep),
     ):
-        data = payload.model_dump(exclude_unset=True)
+        resolved = resolve_spec(db, spec)
+        PatchSchema = build_in_schema(resolved, partial=True)
+        patch_with_tasks = _build_with_tasks_schema(spec, PatchSchema)
+        validated = _validate_body(patch_with_tasks, payload)
+        data = validated.model_dump(exclude_unset=True)
         task_ids = data.pop("task_ids", None)
-        svc.update_row(db, spec, row_id, data, user, task_ids=task_ids)
+        svc.update_row(db, resolved, row_id, data, user, task_ids=task_ids)
         db.commit()
-        return svc.get_detail(db, spec, row_id)
+        return svc.get_detail(db, resolved, row_id)
 
     @router.delete("/{row_id}", summary=f"{spec.title}-删除", response_model=None)
     def delete_item(
@@ -344,7 +382,8 @@ def build_router(spec: LedgerSpec) -> APIRouter:
         db: Session = Depends(get_db),
         user: CurrentUser = Depends(delete_dep),
     ):
-        svc.delete_row(db, spec, row_id, user)
+        resolved = resolve_spec(db, spec)
+        svc.delete_row(db, resolved, row_id, user)
         db.commit()
         return {"ok": True, "id": row_id}
 

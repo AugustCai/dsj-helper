@@ -43,6 +43,9 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     # 同前缀下"静态在前"是本项目的固定写法（查看端的 `/tabs` 与 `rows/export` 挂在各宿主
     # base 下，由 `ledger.router._mount_all()` 保证先于框架的 `/{row_id}`）。
     ("app.modules.ledger_dynamic.router_settings", "router", "/api/v1", "ledger-dynamic"),
+    # ---- 内置台账配置端（docs/33 P1）----
+    # 同样必须排在 `ledger.router` 之前：`/ledger/builtin/settings*` 与 `/ledger/{base}` 同前缀。
+    ("app.modules.ledger_config.router", "router", "/api/v1", "ledger-builtin"),
     ("app.modules.ledger.router", "router", "/api/v1", "ledger"),
     # ---- 告警事件（批次层，docs/06 §4.0）----
     ("app.modules.alert.event_router", "router", "/api/v1", "alert-event"),

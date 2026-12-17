@@ -373,7 +373,7 @@ def test_category_stats_does_not_500(b3):
     resp = b3.client().get(f"{BASE}/task-categories/stats", headers=b3.headers("admin"))
     assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert len(data["items"]) == 12
+    assert len(data["items"]) == 13
 
 
 def test_category_stats_accepts_from_to_window(b3):

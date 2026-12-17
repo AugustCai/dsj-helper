@@ -27,6 +27,7 @@ from app.core.permissions import CurrentUser, get_current_user, require_page
 from app.db.session import get_db
 from app.modules.ledger.router_base import build_router
 from app.modules.ledger.spec import REGISTRY, SPECS, get_spec
+from app.modules.ledger_config.resolver import resolve_spec
 
 logger = get_logger(__name__)
 
@@ -71,7 +72,8 @@ def ledger_meta(
                 403,
                 {"page_key": spec.page_key, "code": spec.code},
             )
-    meta = spec.meta()
+    resolved = resolve_spec(db, spec)
+    meta = resolved.meta()
     if spec.task_link is not None:
         meta["taskLink"]["categoryName"] = _category_name_of(db, spec.task_link.task_category_code)
     return meta

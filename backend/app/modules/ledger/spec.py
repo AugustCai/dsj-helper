@@ -132,6 +132,10 @@ class FieldDef:
     # ---- 行为开关（决定公式层怎么处理这一列）----
     importable: bool = True
     exportable: bool = True
+    #: 只读展示列（如 `id` / 审计列 `created_at` / `updated_at`）：可展示、导出、排序、筛选，
+    #: 但**不进入写接口 schema / 表单 / 导入模板**（由框架自动维护，写接口传了即 422）。
+    #: 与 `kind in FIELD_KIND_DERIVED` 的区别：派生列库里没有这一列，只读列是模型真实存在的列。
+    readonly: bool = False
     #: None = 按 kind 自动推导；显式 True/False 优先
     text_export: bool | None = None
     filterable: bool = True
@@ -148,6 +152,11 @@ class FieldDef:
     @property
     def is_time(self) -> bool:
         return self.kind in TIME_KINDS
+
+    @property
+    def is_writable(self) -> bool:
+        """是否可写（写接口 / 表单 / 导入）：派生列与只读列都不可写。"""
+        return self.kind not in FIELD_KIND_DERIVED and not self.readonly
 
     @property
     def resolved_text_export(self) -> bool:
@@ -393,6 +402,14 @@ class LedgerSpec:
                     problems.append(f"{where}：派生列不能 required")
                 if f.filterable or f.sortable:
                     problems.append(f"{where}：派生列不能 filterable/sortable（库里没有这一列）")
+            # 只读列（审计列 etc.）：不允许必填/导入/默认值（值只由框架/数据库维护）
+            if f.readonly:
+                if f.required:
+                    problems.append(f"{where}：只读列不能 required")
+                if f.importable:
+                    problems.append(f"{where}：只读列必须 importable=False（不能从导入/写接口回写）")
+                if f.default is not None:
+                    problems.append(f"{where}：只读列不能有 default（值由框架维护）")
             if f.hint and f.kind != KIND_CHOICE and len(f.hint) > 200:
                 problems.append(f"{where}：hint 过长（>200 字）")
         # 默认排序必须能在白名单里解析（否则列表排序会永远退化为 id）
@@ -470,6 +487,7 @@ def field_meta(f: FieldDef) -> dict[str, Any]:
         "searchable": bool(f.searchable),
         "importable": bool(f.importable),
         "exportable": bool(f.exportable),
+        "readonly": bool(f.readonly),
         "textExport": f.resolved_text_export,
         "hint": f.hint,
         "default": f.default,

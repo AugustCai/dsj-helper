@@ -347,6 +347,11 @@ def _run_claimed(
         # 未注册的 biz_type：在认领环节就失败（走下方 except → job=FAILED），不静默去跑资源导入
         adapter = get_adapter(job.biz_type)
         _reset_adapter(adapter)
+        # 可选钩子（docs/33 P1）：让适配器按当次任务会话解析"运行期配置"（如内置台账字段显隐）。
+        # 资源适配器无此方法，行为不变。必须在 open() 之前调用（表头匹配已依赖生效字段）。
+        bind_db = getattr(adapter, "bind_db", None)
+        if callable(bind_db):
+            bind_db(db)
         opened = file_stream or _open_job_file(job)
         ws, col_index, wb = adapter.open(opened)
         errors: list[dict[str, Any]] = []

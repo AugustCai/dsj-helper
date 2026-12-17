@@ -82,6 +82,7 @@ CODE_OPS_INSPECTION = "ops_inspection"
 CODE_OPS_PLATFORM = "ops_platform"
 CODE_OPS_DELIVERY = "ops_delivery"
 CODE_OPS_AUTH = "ops_auth"
+CODE_OPS_ERRATA = "ops_errata"        # 数据勘误（勘误台账挂接分类）
 CODE_OPS_OTHER = "ops_other"          # 存量任务回填的兜底分类（运维任务）
 CODE_PROJECT_OTHER_FALLBACK = CODE_PROJECT_OTHER  # 存量专项任务的兜底分类
 
@@ -434,7 +435,7 @@ def append_to_result_section(content_md: str, note: str, when: str = "") -> str:
     return "\n".join(lines) + ("\n" if not md.endswith("\n") else "")
 
 
-# ====================================================================== 内置分类（§3.2：8 + 4 = 12 条）
+# ====================================================================== 内置分类（§3.2：8 + 4 = 12 条；后增「数据勘误」→ 9 + 4 = 13 条）
 def _var(name: str, label: str, type_: str = "text", required: bool = False, placeholder: str = "") -> dict[str, Any]:
     item: dict[str, Any] = {"name": name, "label": label, "type": type_, "required": required}
     if placeholder:
@@ -506,6 +507,17 @@ _OPS_AUTH_TPL = """申请人：{{applicant}}
 _OPS_AUTH_VARS = [
     _var("applicant", "申请人", "text", True, "如：张伟（交易组）"),
     _var("effective_date", "生效时间", "date", False),
+]
+
+_OPS_ERRATA_TPL = """涉及地市：{{city_name}}
+数据来源：{{data_source}}
+勘误证件号码：{{cert_no}}
+问题说明：（原数据 / 勘误后数据 / 影响范围）
+备注："""
+_OPS_ERRATA_VARS = [
+    _var("city_name", "地市名称", "text", True, "如：某某市"),
+    _var("data_source", "数据来源", "text", False),
+    _var("cert_no", "勘误证件号码", "text", False),
 ]
 
 _PROJECT_GOVERNANCE_TPL = """# {{title}}
@@ -599,7 +611,7 @@ BUILTIN_TASK_CATEGORIES: list[dict[str, Any]] = [
         "variables": [],
         "sort": 4,
     },
-    # ---------------------------------------------------------------- 运维任务（ops）8 条
+    # ---------------------------------------------------------------- 运维任务（ops）9 条
     {
         "task_type": TYPE_OPS,
         "code": CODE_OPS_INGEST,
@@ -665,12 +677,21 @@ BUILTIN_TASK_CATEGORIES: list[dict[str, Any]] = [
     },
     {
         "task_type": TYPE_OPS,
+        "code": CODE_OPS_ERRATA,
+        "name": "数据勘误",
+        "description": "数据勘误处理、证件信息更正",
+        "content_template": _OPS_ERRATA_TPL,
+        "variables": _OPS_ERRATA_VARS,
+        "sort": 8,
+    },
+    {
+        "task_type": TYPE_OPS,
         "code": CODE_OPS_OTHER,
         "name": "其他工作",
         "description": "未归入上述运维分类的其他工作（存量任务默认归入本分类）",
         "content_template": "",
         "variables": [],
-        "sort": 8,
+        "sort": 9,
     },
 ]
 
@@ -821,6 +842,7 @@ __all__ = [
     "CODE_OPS_PLATFORM",
     "CODE_OPS_DELIVERY",
     "CODE_OPS_AUTH",
+    "CODE_OPS_ERRATA",
     "CODE_OPS_OTHER",
     "CODE_PROJECT_OTHER_FALLBACK",
     "DEFAULT_CATEGORY_CODE",

@@ -311,15 +311,29 @@ class TestApiSweep:
         assert api.delete(f"/api/v1/boards/{bid}").status_code == 200
         assert api.get("/api/v1/boards/ensure-default").status_code in (200, 404)
 
-    def test_07_reports_flow(self, api):
-        r = api.post("/api/v1/reports", json={"report_type": "weekly", "scope_type": "all"})
-        assert r.status_code in (200, 201), r.text
-        rid = r.json()["id"]
+    def test_07_reports_flow(self, api, mysql_db):
+        """报告中心（docs/27）：`POST /reports` 只入队（202），worker 消费后才有正文。
+
+        旧用例仍传 `report_type` / `scope_type`（已被 `ReportCreateIn` 的 `extra="forbid"` 拒成 422，
+        且报告已下线月报/团队范围）——这里按新契约改为：入参 `{}` → 202 → drain worker → 读详情/导出。
+        """
+        from tests.report_fixtures import drain_worker
+
+        r = api.post("/api/v1/reports", json={})
+        assert r.status_code == 202, r.text
+        body = r.json()
+        rid = body["report_id"]
+        assert rid and body["job_id"] and body["queue_status"] == "queued"
+
+        drain_worker(mysql_db)
         detail = api.get(f"/api/v1/reports/{rid}")
-        assert detail.status_code == 200 and detail.json().get("content_md")
+        assert detail.status_code == 200, detail.text
+        d = detail.json()
+        assert d.get("content_md"), f"worker 消费后应有周报正文：{d}"
+        assert d.get("queue_status") == "success", d
         for fmt in ("md", "html"):
             rr = api.get(f"/api/v1/reports/{rid}/export", params={"format": fmt})
-            assert rr.status_code == 200, f"export {fmt} -> {rr.status_code}"
+            assert rr.status_code == 200, f"export {fmt} -> {rr.status_code}: {rr.text[:200]}"
 
     def test_08_alert_flow(self, api):
         alerts = api.get("/api/v1/alerts").json()

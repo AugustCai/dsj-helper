@@ -141,12 +141,14 @@ def _time_cell(f: Any, raw: Any, on_value: Any = None) -> date | datetime | str:
     if kind == KIND_DATETIME:
         if isinstance(raw, datetime):
             # 库里存的是 UTC naive → 先按 UTC 补时区再转业务时区（`to_local` 内部按 UTC 解读 naive）
-            return to_local(raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw)
+            # openpyxl 不支持带时区的 datetime（Excel 无时区概念）→ 去掉 tzinfo
+            return to_local(raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw).replace(tzinfo=None)
         if isinstance(raw, date):
             return raw
         if isinstance(raw, str) and raw.strip():
             try:
-                return to_local(datetime.fromisoformat(raw.replace("Z", "+00:00")))
+                dt = to_local(datetime.fromisoformat(raw.replace("Z", "+00:00")))
+                return dt.replace(tzinfo=None)
             except ValueError:
                 return raw
         return ""

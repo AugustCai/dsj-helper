@@ -105,7 +105,7 @@ def _close(ctx, task: dict) -> None:
 # ====================================================================== 12 条全部返回
 def test_all_12_categories_returned_including_zero(b3):
     stats = _stats(b3)
-    assert len(stats["items"]) == 12, "LEFT JOIN 保证 0 任务的分类也要返回（§4.5.3）"
+    assert len(stats["items"]) == 13, "LEFT JOIN 保证 0 任务的分类也要返回（§4.5.3）"
     codes = {i["category_code"] for i in stats["items"]}
     assert codes == {c["code"] for c in cat.BUILTIN_TASK_CATEGORIES}
     assert all(i["total"] == 0 for i in stats["items"])
@@ -120,7 +120,7 @@ def test_stats_ordering_project_first(b3):
     stats = _stats(b3)
     types = [i["task_type"] for i in stats["items"]]
     assert types[:4] == ["project"] * 4
-    assert types[4:] == ["ops"] * 8
+    assert types[4:] == ["ops"] * 9
 
 
 # ====================================================================== 口径
@@ -196,7 +196,7 @@ def test_stats_task_type_filter(b3):
     assert len(stats["items"]) == 4
     assert {i["task_type"] for i in stats["items"]} == {"project"}
     ops_stats = _stats(b3, task_type="ops")
-    assert len(ops_stats["items"]) == 8
+    assert len(ops_stats["items"]) == 9
 
 
 def test_stats_keyword_filter(b3):

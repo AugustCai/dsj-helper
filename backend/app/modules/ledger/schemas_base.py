@@ -172,9 +172,12 @@ def build_in_schema(spec: LedgerSpec, *, name: str | None = None, partial: bool 
     """按 spec 生成入参模型（**`extra="forbid"`**）。
 
     - `partial=True` 生成 `XxxPatchIn`（全部字段可选，用于 PUT 局部更新 / 导入）；
-    - 生成结果按 `(code, partial)` 缓存，重复调用返回同一个类（`isinstance` 判定稳定）。
+    - 生成结果按 `(code, 配置指纹, partial)` 缓存，重复调用返回同一个类（`isinstance` 判定稳定）。
+      **配置指纹**来自 `ResolvedLedger.config_fingerprint`（docs/33 P1）：字段显示/隐藏/新增变化后
+      缓存 key 自动变化，不会拿旧 schema 校验新配置（不能只按 code 缓存）。
     """
-    cache_key = f"{spec.code}:{'patch' if partial else 'full'}"
+    cfg_fp = getattr(spec, "config_fingerprint", None) or "default"
+    cache_key = f"{spec.code}:{cfg_fp}:{'patch' if partial else 'full'}"
     cached = _SCHEMA_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -182,8 +185,9 @@ def build_in_schema(spec: LedgerSpec, *, name: str | None = None, partial: bool 
     model_name = name or (_pascal(spec.code) + ("PatchIn" if partial else "In"))
     fields: dict[str, Any] = {}
     for f in spec.fields:
-        # 派生列（link/multilink）是"导出/展示"用的，库里没有这一列，**不进写接口**
-        if f.kind in FIELD_KIND_DERIVED:
+        # 派生列（link/multilink）与只读列（审计列 id/created_at/updated_at）都不进写接口：
+        # 前者库里没有这一列，后者由框架自动维护（提交了应显式 422，而不是静默丢弃）。
+        if not f.is_writable:
             continue
         py = _python_type(f)
         kwargs = _field_kwargs(f)

@@ -506,6 +506,16 @@ ACTIONS: list[ActionDef] = [
     _a("sys.ledger_setting.write", "新建 / 编辑 / 停用台账", "ledger_dynamic:write", "sys.ledger_setting", "决定源库数据能否被搬到页面上", no_default=True),
     _a("sys.ledger_setting.delete", "删除台账定义", "ledger_dynamic:delete", "sys.ledger_setting", "列映射一并删除", no_default=True),
     _a("sys.ledger_setting.verify", "试跑台账 SQL", "ledger_dynamic:verify", "sys.ledger_setting", "在只读闸门下执行一次 SELECT", no_default=True),
+    # 内置台账配置（docs/33）：改 Tab 文案/字段显示名/显隐/顺序/排序筛选开关。
+    # 默认只给 admin（进 `SYS_ONLY_CODES`）；与 `ledger_dynamic:write`（能否从源库搬数）语义分开。
+    _a(
+        "sys.ledger_setting.builtin_write",
+        "配置内置台账",
+        "ledger_builtin:write",
+        "sys.ledger_setting",
+        "内置台账字段显示/显隐/顺序/排序筛选开关",
+        no_default=True,
+    ),
     # ------------------------------------------------------------------ 权限配置
     _a("sys.perm.grant", "角色授权编辑", "role:manage", "sys.perm", "保存后立即生效"),
     _a("sys.perm.menu_edit", "维护菜单树", "access:menu_manage", "sys.perm", "受「最后一个不可剥夺」保护"),
@@ -1088,6 +1098,8 @@ SYS_ONLY_CODES: set[str] = {
     "ledger_dynamic:write",
     "ledger_dynamic:delete",
     "ledger_dynamic:verify",
+    # 内置台账配置（docs/33）：默认只给 admin（仅改展示/字段开关，不授予业务读者）
+    "ledger_builtin:write",
 }
 
 # 页面码默认授权（leader / operator 共同的部分）

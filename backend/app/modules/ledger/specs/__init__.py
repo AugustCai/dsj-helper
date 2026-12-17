@@ -15,12 +15,14 @@ from __future__ import annotations
 from app.modules.ledger.spec import SPECS as _REGISTERED  # noqa: F401  (兼容旧导入路径)
 from app.modules.ledger.spec import LedgerSpec, register
 from app.modules.ledger.specs.delivery import DELIVERY_SPEC
+from app.modules.ledger.specs.erratum import ERRATUM_SPEC
 from app.modules.ledger.specs.tiansuan import TIANSUAN_SPEC
 
 # ⚠️ 每张台账在这里登记一次。顺序 = 菜单顺序。
 _SPEC_LIST: list[LedgerSpec] = [
     DELIVERY_SPEC,  # 下发台账（docs/23）—— S2 首张台账
     TIANSUAN_SPEC,  # 天算台账
+    ERRATUM_SPEC,  # 勘误台账（2026-12-17 新增）
 ]
 
 

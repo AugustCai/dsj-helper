@@ -56,10 +56,10 @@ def test_migration_revision_chain(migration):
 
 
 def test_builtin_snapshot_matches_runtime_constant(migration):
-    """迁移里的字面量快照 == `BUILTIN_TASK_CATEGORIES`（12 条、顺序与内容逐字一致）。"""
+    """迁移里的字面量快照 == `BUILTIN_TASK_CATEGORIES`（13 条、顺序与内容逐字一致）。"""
     snapshot = migration.BUILTIN_CATEGORIES
     runtime = cat.BUILTIN_TASK_CATEGORIES
-    assert len(snapshot) == len(runtime) == 12
+    assert len(snapshot) == len(runtime) == 13
     keys = ("task_type", "code", "name", "description", "content_template", "variables", "sort")
     for idx, (snap, live) in enumerate(zip(snapshot, runtime)):
         for key in keys:
@@ -75,9 +75,9 @@ def test_builtin_snapshot_codes_and_types(migration):
     snapshot = migration.BUILTIN_CATEGORIES
     codes = [c["code"] for c in snapshot]
     assert codes.count("ops_other") == 1 and codes.count("project_other") == 1, "兜底分类各一份（Q1）"
-    assert sum(1 for c in snapshot if c["task_type"] == "ops") == 8
+    assert sum(1 for c in snapshot if c["task_type"] == "ops") == 9
     assert sum(1 for c in snapshot if c["task_type"] == "project") == 4
-    assert len(set(codes)) == 12, "内置 code 全局唯一（3.1 注）"
+    assert len(set(codes)) == 13, "内置 code 全局唯一（3.1 注）"
     assert codes[:4] == ["project_governance", "project_advance", "project_data_access", "project_other"]
 
 
@@ -390,4 +390,4 @@ class TestMigrationOnMySQL:
         assert "category" not in cols
         with bind.connect() as conn:
             count = conn.execute(sa.text("SELECT COUNT(*) FROM task_category WHERE is_system = 1")).scalar()
-        assert int(count or 0) == 12, f"MySQL 上内置分类应为 12 条，实际 {count}"
+        assert int(count or 0) == 13, f"MySQL 上内置分类应为 13 条，实际 {count}"

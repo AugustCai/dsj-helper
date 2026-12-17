@@ -107,6 +107,7 @@ TIANSUAN_FIELDS = (
         "text",
         required=True,
         max_len=2000,
+        filterable=False,
         searchable=True,
         hint="本次天算工作的具体内容",
     ),
@@ -116,6 +117,7 @@ TIANSUAN_FIELDS = (
         "text",
         required=True,
         max_len=2000,
+        filterable=False,
         searchable=True,
         hint="多行填写涉及的数据资源（库表 / 接口 / 看板等），每行一项",
     ),
@@ -190,7 +192,7 @@ TIANSUAN_FIELDS = (
         searchable=True,
         hint="审核本次申请的人员姓名",
     ),
-    FieldDef("remark", "备注", "text", max_len=2000, searchable=True),
+    FieldDef("remark", "备注", "text", max_len=2000, filterable=False, searchable=True),
     # ⚠️ 派生列：导出写 =HYPERLINK(...) 多行，导入时显式忽略
     FieldDef(
         "tasks",

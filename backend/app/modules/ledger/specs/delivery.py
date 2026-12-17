@@ -177,7 +177,7 @@ DELIVERY_FIELDS = (
         hint="按北京时间选择日期，**精确到日**（不记时分）",
     ),
     # ---------------------------------------------------------------- 备选/派生
-    FieldDef("remark", "备注", "text", max_len=2000, searchable=True),
+    FieldDef("remark", "备注", "text", max_len=2000, filterable=False, searchable=True),
     # ⚠️ 派生列：导出写 =HYPERLINK(...) 多行，导入时显式忽略（docs/23 §1 R6 / §7.2）
     FieldDef(
         "tasks",

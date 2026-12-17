@@ -13,7 +13,7 @@ Create Date: 2026-12-09
 | # | 动作 |
 |---|------|
 | 1 | `CREATE TABLE task_category`（含 `uk_task_category_type_code` / `idx_task_category_type_sort`） |
-| 2 | 写入 12 条内置分类（8 运维 + 4 专项，`is_system=1`，正文模板与变量来自 `task.categories`） |
+| 2 | 写入内置分类（运维 9 + 专项 4；`is_system=1`，正文模板与变量来自 `task.categories`） |
 | 3 | `task` 加列 `category_id BIGINT NULL` |
 | 4 | 回填：`project` → `project_other`；其余（含 `task_type` 空值）→ `ops_other` |
 | 5 | `task.template_code` 同步为分类 `code`（审计快照，不重渲染正文） |
@@ -141,6 +141,12 @@ _OPS_AUTH_TPL = """申请人：{{applicant}}
 回收要求：（临时权限到期是否回收）
 """
 
+_OPS_ERRATA_TPL = """涉及地市：{{city_name}}
+数据来源：{{data_source}}
+勘误证件号码：{{cert_no}}
+问题说明：（原数据 / 勘误后数据 / 影响范围）
+备注："""
+
 _PROJECT_GOVERNANCE_TPL = """# {{title}}
 
 #### 背景
@@ -233,9 +239,14 @@ BUILTIN_CATEGORIES: list[dict] = [
          description="授权申请、权限变更、回收", content_template=_OPS_AUTH_TPL,
          variables=[_v("applicant", "申请人", "text", True, "如：张伟（交易组）"),
                     _v("effective_date", "生效时间", "date")], sort=7),
+    dict(task_type=TASK_TYPE_OPS, code="ops_errata", name="数据勘误",
+         description="数据勘误处理、证件信息更正", content_template=_OPS_ERRATA_TPL,
+         variables=[_v("city_name", "地市名称", "text", True, "如：某某市"),
+                    _v("data_source", "数据来源", "text", False),
+                    _v("cert_no", "勘误证件号码", "text", False)], sort=8),
     dict(task_type=TASK_TYPE_OPS, code=CODE_OPS_OTHER, name="其他工作",
          description="未归入上述运维分类的其他工作（存量任务默认归入本分类）",
-         content_template="", variables=[], sort=8),
+         content_template="", variables=[], sort=9),
 ]
 
 
@@ -717,7 +728,7 @@ def upgrade() -> None:
 
     # --- ① DDL 段：建表 + 内置分类 + 新列（每步都幂等，重复执行安全）
     _create_category_table(bind)          # 1) CREATE TABLE task_category
-    _insert_categories(bind)              # 2) 12 条内置分类
+    _insert_categories(bind)              # 2) 13 条内置分类（含后增的「数据勘误」）
     _add_category_id_column(bind)         # 3) task.category_id（先可空）
 
     # --- ② 数据前置：把「仍被用到 / 被改过」的旧模板转成已停用的自定义分类（必须在回填之前，

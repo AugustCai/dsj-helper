@@ -65,6 +65,8 @@ export interface LedgerFieldMeta {
   searchable: boolean
   importable: boolean
   exportable: boolean
+  /** 只读展示列（如 Id / 创建时间 / 更新时间）：展示/导出/排序/筛选可用，**不进表单与写请求** */
+  readonly?: boolean
   /** 导出是否强制文本化（防 Excel 把 `12-3` 转成日期） */
   textExport: boolean
   /** F1 术语自解释文案；`choice` 必填，其余可选 */
@@ -465,7 +467,7 @@ export function toPayloadValue(field: LedgerFieldMeta, value: unknown): unknown 
 export function rowToForm(fields: LedgerFieldMeta[], row: LedgerRow | null): Record<string, unknown> {
   const form: Record<string, unknown> = {}
   for (const f of fields) {
-    if (isDerived(f.kind)) continue
+    if (isDerived(f.kind) || f.readonly) continue
     if (!row) {
       form[f.key] = f.default ?? (f.kind === 'bool' ? false : null)
       continue

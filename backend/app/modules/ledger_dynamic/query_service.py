@@ -826,11 +826,19 @@ def tabs(db: Session, spec: LedgerSpec, *, user: Any = None) -> dict[str, Any]:
     defs = cfg.defs_of_host(db, spec.code, only_enabled=True)
     colmap = cfg.columns_of(db, [int(d.id) for d in defs]) if defs else {}
 
+    # 宿主 Tab 文案：可被「台账设置 → 内置台账」覆盖（docs/33 §5.1）；仅影响 Tab，不改 meta.title/菜单
+    try:
+        from app.modules.ledger_config.resolver import resolve_spec
+
+        tab_name = resolve_spec(db, spec).tab_name
+    except Exception:  # noqa: BLE001 - 配置层异常不拖垮动态台账 Tab 栏
+        tab_name = spec.title
+
     items: list[dict[str, Any]] = [
         {
             "kind": "builtin",
             "code": spec.code,
-            "name": spec.title,
+            "name": tab_name,
             "description": "",
             "sort": 0,
             "columns": [],
@@ -855,7 +863,7 @@ def tabs(db: Session, spec: LedgerSpec, *, user: Any = None) -> dict[str, Any]:
     return {
         "host": {
             "code": spec.code,
-            "title": spec.title,
+            "title": tab_name,
             "base_path": spec.base_path,
             "page_key": spec.page_key,
             "can_export": can_export,

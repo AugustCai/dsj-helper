@@ -70,6 +70,7 @@ const routes: RouteRecordRaw[] = [
       // `meta.page_key` 必须与后端 `PageDef.key` 完全一致（`test_page_route_paths_exist_in_frontend_router` 守）。
       { path: 'ledger/delivery', name: 'ledger-delivery', component: () => import('@/views/ledger/LedgerPage.vue'), props: { code: 'ledger_delivery' }, meta: { title: '下发台账', page_key: 'ledger.delivery' } },
       { path: 'ledger/tiansuan', name: 'ledger-tiansuan', component: () => import('@/views/ledger/LedgerPage.vue'), props: { code: 'ledger_tiansuan' }, meta: { title: '天算台账', page_key: 'ledger.tiansuan' } },
+      { path: 'ledger/erratum', name: 'ledger-erratum', component: () => import('@/views/ledger/LedgerPage.vue'), props: { code: 'ledger_erratum' }, meta: { title: '勘误台账', page_key: 'ledger.erratum' } },
       { path: 'system/users', name: 'sys-users', component: () => import('@/views/system/UserView.vue'), meta: { title: '用户与角色', page_key: 'sys.user' } },
       { path: 'system/orgs', name: 'sys-orgs', component: () => import('@/views/system/OrgView.vue'), meta: { title: '组织架构', page_key: 'sys.org' } },
       { path: 'system/datasources', name: 'sys-datasources', component: () => import('@/views/system/DatasourceView.vue'), meta: { title: '数据源', page_key: 'sys.datasource' } },

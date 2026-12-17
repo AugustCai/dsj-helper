@@ -173,8 +173,8 @@ const linkedTasks = ref<LedgerLinkedTask[]>([])
 
 const isEdit = computed(() => !!props.row?.id)
 const fields = computed(() => props.meta?.fields || [])
-/** 可编辑字段：**排除派生列**（link/multilink 库里没有这一列） */
-const editableFields = computed(() => fields.value.filter((f) => !isDerived(f.kind)))
+/** 可编辑字段：**排除派生列**（link/multilink 库里没有这一列）与**只读列**（Id / 审计时间等） */
+const editableFields = computed(() => fields.value.filter((f) => !isDerived(f.kind) && !f.readonly))
 
 /** 校验规则：required / maxLen / pattern —— 与后端 `build_in_schema()` 的约束一一对应 */
 const rules = computed<FormRules>(() => {

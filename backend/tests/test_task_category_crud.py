@@ -50,6 +50,7 @@ _BUILTIN_OPS = [
     "ops_platform",
     "ops_delivery",
     "ops_auth",
+    "ops_errata",
     "ops_other",
 ]
 
@@ -98,10 +99,10 @@ def _add_user_with_perms(ctx, *, username: str, perm_codes: list[str]) -> dict[s
 def test_list_returns_all_12_builtin_categories(b3):
     data = api_ok(b3.client().get(f"{BASE}/task-categories", headers=b3.headers("alice")))
     items = data["items"]
-    assert data["total"] == 12
+    assert data["total"] == 13
     codes = [i["code"] for i in items]
-    assert codes == _BUILTIN_PROJECT + _BUILTIN_OPS, "顺序：project 4 条在前、ops 8 条在后，各自按 sort"
-    assert all(i["is_system"] is True for i in items), "12 条内置分类 is_system 必须为 True"
+    assert codes == _BUILTIN_PROJECT + _BUILTIN_OPS, "顺序：project 4 条在前、ops 9 条在后，各自按 sort"
+    assert all(i["is_system"] is True for i in items), "13 条内置分类 is_system 必须为 True"
     assert all(i["enabled"] is True for i in items)
     assert all(i["variable_count"] <= 5 for i in items)
     # 兜底分类「其他工作」**故意不预填正文**（§3.2 末注）：硬套模板反而要用户删字
@@ -122,7 +123,7 @@ def test_list_filter_by_task_type(b3):
     ops = api_ok(client.get(f"{BASE}/task-categories?task_type=ops", headers=headers))
     assert [i["code"] for i in ops["items"]] == _BUILTIN_OPS
     # all / 空 = 不过滤
-    assert api_ok(client.get(f"{BASE}/task-categories?task_type=all", headers=headers))["total"] == 12
+    assert api_ok(client.get(f"{BASE}/task-categories?task_type=all", headers=headers))["total"] == 13
 
 
 def test_list_filter_include_disabled(b3):
@@ -147,7 +148,7 @@ def test_list_grouped_for_cascader(b3):
     assert [g["task_type"] for g in groups] == ["project", "ops"]
     assert groups[0]["label"] == "专项任务"
     assert groups[1]["label"] == "运维任务"
-    assert len(groups[0]["items"]) == 4 and len(groups[1]["items"]) == 8
+    assert len(groups[0]["items"]) == 4 and len(groups[1]["items"]) == 9
 
 
 def test_list_task_count_counts_referencing_tasks(b3):

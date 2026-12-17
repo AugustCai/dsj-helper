@@ -67,6 +67,8 @@ class LedgerImportAdapter:
     """
 
     def __init__(self, spec: LedgerSpec) -> None:
+        #: 注册时的 spec（可能被 `bind_db()` 换成按当次配置解析的 `ResolvedLedger`）
+        self.base_spec = spec
         self.spec = spec
         self.biz_type = biz_type_of(spec.code)
         self.action_code = spec.action_code("import")
@@ -75,9 +77,26 @@ class LedgerImportAdapter:
         #: 上一次导入使用的 `biz_type`（保持 spec.code，测试可断言）
         self._last_col_index: dict[str, int] | None = None
 
+    # ------------------------------------------------------------ 内置台账配置（docs/33 P1）
+    def bind_db(self, db: Any) -> None:
+        """把当次任务会话绑定到适配器，并按**当前**内置台账配置解析生效字段。
+
+        导入 worker 是长驻进程、适配器在启动时注册一次；而台账设置里的显隐/改名/顺序
+        可以随时改（配置即生效）。`importer._run_claimed` 认领任务后会调用本钩子（若存在），
+        因此每次导入都按执行时的生效字段解析（隐藏列不进匹配表 → 被忽略）。
+        """
+        from app.modules.ledger_config.resolver import ResolvedLedger, resolve_spec
+
+        base = self.base_spec.spec if isinstance(self.base_spec, ResolvedLedger) else self.base_spec
+        self.spec = resolve_spec(db, base)
+
     # ------------------------------------------------------------ 生命周期
     def reset(self) -> None:
-        """每个任务开始时清上下文（importer 在 `_run_claimed` 开头调用一次）。"""
+        """每个任务开始时清上下文（importer 在 `_run_claimed` 开头调用一次）。
+
+        ⚠️ 不清 `self.spec`：`bind_db()` 在 `reset()` 之后调用，会按当次配置重新解析；
+        直接驱动适配器的单测（不调 `bind_db`）继续用构造时的 spec。
+        """
         self.stats = {"created": 0, "updated": 0, "failed": 0}
         self._last_col_index = None
 
@@ -141,25 +160,32 @@ class LedgerImportAdapter:
 
                 svc.validate_required(self.spec, merged)
                 model = self.spec.resolve_model()
+                builtin_payload, custom_payload = svc.split_custom_payload(self.spec, merged)
                 existing = self._find_existing(db, model, merged)
                 if existing is not None:
-                    for key, value in merged.items():
+                    for key, value in builtin_payload.items():
                         setattr(existing, key, value)
                     existing.updated_by = getattr(user, "id", None)
                     from app.core.timeutil import now_utc
 
                     existing.updated_at = now_utc()
+                    db.flush()
+                    if custom_payload:
+                        svc.write_custom_values(db, self.spec, int(existing.id), custom_payload)
                     self.stats["updated"] += 1
                 else:
                     from app.core.timeutil import now_utc
 
                     created = model(
-                        **merged,
+                        **builtin_payload,
                         created_by=getattr(user, "id", None),
                         created_at=now_utc(),
                         updated_at=now_utc(),
                     )
                     db.add(created)
+                    db.flush()
+                    if custom_payload:
+                        svc.write_custom_values(db, self.spec, int(created.id), custom_payload)
                     self.stats["created"] += 1
                 db.flush()
             return {"ok": True, "error": None}
@@ -177,11 +203,22 @@ class LedgerImportAdapter:
         return [f"{f.label}*" if f.required else f.label for f in self.spec.importable_fields]
 
     def column_aliases(self) -> dict[str, str]:
-        """表头 → 字段 key 的匹配表（中文 label / 英文 key / 旧表头别名）。"""
+        """表头 → 字段 key 的匹配表（中文显示名 / 英文 key / 旧表头别名）。
+
+        - 内置字段改显示名后，**原 spec label 继续作为别名**（旧模板仍可导入，docs/33 §5.2）；
+        - `spec.import_header_aliases` 保持不变（如台账业务别名）。
+        """
         out: dict[str, str] = {}
-        for f in self.spec.importable_fields:
+        current = self.spec.importable_fields
+        for f in current:
             out[f.label] = f.key
             out[f.key] = f.key
+        orig = getattr(self.spec, "orig_spec", None)
+        if orig is not None and orig is not self.spec:
+            current_keys = {f.key for f in current}
+            for f in orig.fields:
+                if f.key in current_keys:
+                    out.setdefault(f.label, f.key)
         for alias, target in (self.spec.import_header_aliases or {}).items():
             out[alias] = target
         return out
@@ -268,15 +305,21 @@ class LedgerImportAdapter:
         return db.execute(select(model).where(and_(*clauses)).limit(1)).scalars().first()
 
     def dedup_keys(self) -> tuple[str, ...]:
-        """去重键：必填的「文本/choice」列 + 第一个时间列（每张台账自动推导，spec 不写死）。"""
+        """去重键：必填的**内置**「文本/choice/int」列 + 第一个**内置**时间列（自定义字段不参与去重）。"""
         from app.modules.ledger.spec import KIND_DATE, KIND_DATETIME, KIND_STR, KIND_TEXT
 
+        custom_keys = set(getattr(self.spec, "custom_defs", None) or {})
         keys = [
             f.key
             for f in self.spec.fields
-            if f.required and f.importable and f.kind in (KIND_STR, KIND_TEXT, KIND_CHOICE, KIND_INT)
+            if f.key not in custom_keys
+            and f.required
+            and f.importable
+            and f.kind in (KIND_STR, KIND_TEXT, KIND_CHOICE, KIND_INT)
         ]
         for f in self.spec.fields:
+            if f.key in custom_keys:
+                continue
             if f.importable and f.kind in (KIND_DATE, KIND_DATETIME):
                 keys.append(f.key)
                 break
