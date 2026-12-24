@@ -149,7 +149,7 @@ def task_board(
     end: str | None = Query(default=None, description="range=custom 时的结束日 YYYY-MM-DD"),
     category_id: int | None = Query(default=None, description="任务二级分类"),
     project_id: int | None = Query(default=None, description="所属专项"),
-    priority: str | None = Query(default=None, description="P1,P2,P3（可逗号分隔）"),
+    priority: str | None = Query(default=None, description="优先级（支持内部码 P1,P2,P3 或展示名 高,中,低，可逗号分隔）"),
     member_id: int | None = Query(default=None, description="只看某个成员"),
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_page("board.task")),

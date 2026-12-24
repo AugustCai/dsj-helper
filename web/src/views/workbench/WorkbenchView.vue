@@ -64,7 +64,7 @@
           <div class="head-extra">
             <el-radio-group v-model="taskFilter" size="small">
               <el-radio-button value="all">全部</el-radio-button>
-              <el-radio-button value="p1">P1</el-radio-button>
+              <el-radio-button value="p1">高</el-radio-button>
               <el-radio-button value="overdue">超期</el-radio-button>
               <el-radio-button value="confirm">待确认</el-radio-button>
             </el-radio-group>
@@ -92,7 +92,7 @@
             </template>
           </el-table-column>
           <el-table-column label="优先级" width="72" align="center">
-            <template #default="{ row }"><SeverityTag :value="row.priority" /></template>
+            <template #default="{ row }"><SeverityTag :value="row.priority" kind="task" /></template>
           </el-table-column>
           <el-table-column label="状态" width="96">
             <template #default="{ row }"><TaskStatusTag :value="row.status" /></template>
@@ -288,8 +288,8 @@ import TaskFunnelBoard from './components/TaskFunnelBoard.vue'
  * **设计原则：任务订单权重放高，预警权重放低**，并按新增功能补两块看板。
  *
  * 版面自上而下（数字 = 视觉权重）：
- *   ① 任务 KPI 六宫格（最高）——待办 / 今日到期 / 超期 / P1 / 待我确认 / 本周完成
- *   ② 左 2/3：**待办任务大表**（单号·标题·分类·优先级·状态·进度·截止，可切 P1/超期/待确认）
+ *   ① 任务 KPI 六宫格（最高）——待办 / 今日到期 / 超期 / 高优先级 / 待我确认 / 本周完成
+ *   ② 左 2/3：**待办任务大表**（单号·标题·分类·优先级·状态·进度·截止，可切 高/超期/待确认）
  *      右 1/3：**预警摘要窄栏**（只有 3 个数字 + 7 天趋势小图，不再占主区）
  *   ③ 新增看板：**任务状态漏斗**（7 态分布 + 进度分桶 + 平均处理时长）、**专项任务进展**（各专项任务完成度 + 活跃期）
  *   ④ 辅助小卡：资源 / 巡检 / 今日值班与休假（最低权重，一行）
@@ -411,7 +411,7 @@ const kpis = computed(() => {
       help: '截止时间已过但还没有关闭的任务',
     },
     {
-      label: 'P1 紧急',
+      label: '高优先级',
       value: fmtNumber(k.p1_open),
       sub: '影响业务，需立即处理',
       color: k.p1_open ? '#DC2626' : '#16A34A',
@@ -420,7 +420,7 @@ const kpis = computed(() => {
       badgeType: 'danger',
       go: '/task/mine?priority=P1',
       page: 'task.list',
-      help: '优先级 P1 的未闭环任务',
+      help: '优先级为「高」的未闭环任务',
     },
     {
       label: '待我确认',

@@ -38,6 +38,9 @@ from app.modules.task.models import (
     MEMBER_ROLE_COLLABORATOR,
     MEMBER_ROLE_OWNER,
     PRIORITIES,
+    parse_priority,
+    priority_filter_codes,
+    priority_label,
     SAVE_TYPE_AI_GENERATE,
     SAVE_TYPE_AI_POLISH,
     SAVE_TYPE_AUTOSAVE,
@@ -1703,7 +1706,7 @@ def _detach_files(db: Session, task_id: int, file_ids: list[int]) -> None:
 # ====================================================================== 列表 / 创建
 # ---------------------------------------------------------------- 排序口径（需求 v2.1）
 # 任务列表的排序是**业务语义**，不能直接丢给 apply_sort 按字符串排：
-# - 优先级 P1 < P2 < P3 是自定义顺序（字符串序碰巧对，但语义脆弱、将来加 P0 就错）
+# - 优先级内部码 P1 < P2 < P3（展示为 高/中/低）是自定义顺序（字符串序碰巧对，但语义脆弱、将来加 P0 就错）
 # - 截止日期为空表示"未设置"，必须固定排在**最后**（否则 NULL 在 MySQL 排最前，
 #   会让一堆"没设截止"的任务顶到列表头）
 # - 置顶优先于一切：置顶的任务永远在最前，置顶内部再按同样的业务顺序
@@ -1831,7 +1834,8 @@ def list_tasks(
     if statuses:
         stmt = stmt.where(Task.status.in_(statuses))
     if priority:
-        stmt = stmt.where(Task.priority.in_([p.strip() for p in priority.split(",") if p.strip()]))
+        codes = priority_filter_codes(priority)
+        stmt = stmt.where(Task.priority.in_(codes)) if codes else stmt.where(False)
     if owner_id:
         stmt = stmt.where(Task.owner_id == owner_id)
     if project_id:
@@ -1939,7 +1943,7 @@ def create_task(
     - **模板正文的落点**：ops 任务合并进「问题描述」（`description`，即 `content_md` 兼容字段 +
       首条处理记录）；project 任务作为 `content_md` 初值（Markdown 编辑器打开即是模板）。
     """
-    priority = priority if priority in PRIORITIES else "P3"
+    priority = parse_priority(priority, default="P3") or "P3"
     task_type = task_type if task_type in TASK_TYPES else TASK_TYPE_OPS
     # 兼容旧调用方 / 专项任务：显式传了旧 6 态之一时按 project 处理（docs/18 §6.3「对 task_type=project 仍走旧逻辑」）
     if status in LEGACY_TASK_STATUSES:
@@ -2410,7 +2414,7 @@ def get_task(db: Session, user: CurrentUser, task_id: int) -> dict[str, Any]:
     return serialize_detail(db, row, user)
 
 
-PRIORITY_RANK: dict[str, int] = {p: i for i, p in enumerate(PRIORITIES)}  # P1=0 < P2=1 < P3=2
+PRIORITY_RANK: dict[str, int] = {p: i for i, p in enumerate(PRIORITIES)}  # 内部码 P1=0 < P2=1 < P3=2（展示为 高 < 中 < 低）
 
 
 def _priority_rank(value: str | None) -> int:
@@ -2428,7 +2432,7 @@ def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict
 
     1. **标题可改**（需求 2）：`title` 非空、≤255 字；改标题写活动流 + 审计，
        并通知相关人（"任务被改名为 X"），否则别人的列表里会突然出现一个不认识的名字。
-    2. **优先级只能升不能降**（需求 3：P2 → P1 允许，P1 → P2 拒绝，只能越来越紧急）：
+    2. **优先级只能升不能降**（需求 3：中 → 高 允许，高 → 中 拒绝，只能越来越紧急；内部码 P2→P1 允许、P1→P2 拒绝）：
        返回 422 `PRIORITY_DOWNGRADE`，`detail` 带 `from/to/allowed`。
        为什么不允许降级：优先级决定了 SLA 与排期，事后"降级"等于把已经承诺的紧急度
        悄悄撤掉；确实不紧急了应该是停止/关闭，而不是偷偷改优先级。
@@ -2442,12 +2446,14 @@ def update_task_meta(db: Session, user: CurrentUser, task_id: int, payload: dict
             old = getattr(row, field)
             new = payload[field]
             if field == "priority":
-                if new not in PRIORITIES:
-                    raise validation_error("优先级只能是 P1/P2/P3")
-                # 只能越来越紧急（数值越小越紧急）：new_rank 必须 <= old_rank
+                code = parse_priority(new)
+                if not code:
+                    raise validation_error("优先级只能是 高/中/低")
+                new = code
+                # 只能越来越紧急（rank 越小越紧急）：new_rank 必须 <= old_rank
                 if _priority_rank(new) > _priority_rank(old):
                     raise validation_error(
-                        f"优先级只能升级不能降级（当前 {old}，请求改为 {new}）。"
+                        f"优先级只能升级不能降级（当前 {priority_label(old)}，请求改为 {priority_label(new)}）。"
                         f"如已不紧急，请使用「停止任务」关闭或用「挂起」暂时搁置",
                         {"error": "PRIORITY_DOWNGRADE", "from": old, "to": new, "allowed": [p for p in PRIORITIES if _priority_rank(p) <= _priority_rank(old)]},
                     )
@@ -2498,7 +2504,7 @@ def _notify_meta_change(db: Session, row: Task, user: CurrentUser, before: dict[
     为什么必须通知：标题与优先级都是**列表里一眼看到**的属性，被别人悄悄改掉会造成
     "我明明看的是这张单，怎么名字变了 / 怎么忽然变成 P1"。规则：
     - **改名**：通知所有相关人（责任人/处理人/创建人/协作者），排除操作人自己；
-    - **升优先级**：额外把新优先级写进通知标题，P1 时加「【紧急】」前缀；
+    - **升优先级**：额外把新优先级写进通知标题，最高优先级（高）时加「【高优先级】」前缀；
     - 一次操作两张都改时**只发一条**（合并），避免同一件事刷两条消息。
     """
     parts: list[str] = []
@@ -2507,7 +2513,7 @@ def _notify_meta_change(db: Session, row: Task, user: CurrentUser, before: dict[
         parts.append(f"任务已改名为「{after['title']}」（原名「{before.get('title')}」）")
         title_extra = "任务已改名"
     if "priority" in after:
-        parts.append(f"优先级由 {before.get('priority')} 升级为 {after['priority']}")
+        parts.append(f"优先级由 {priority_label(before.get('priority'))} 升级为 {priority_label(after['priority'])}")
         title_extra = "任务优先级已升级"
     if not parts:
         return
@@ -2516,7 +2522,7 @@ def _notify_meta_change(db: Session, row: Task, user: CurrentUser, before: dict[
     targets = flow_service._flow_notify_targets(db, row, {int(user.id)})  # noqa: SLF001 - 通知对象口径复用
     if not targets:
         return
-    prefix = "【紧急】" if after.get("priority") == "P1" else ""
+    prefix = "【高优先级】" if after.get("priority") == "P1" else ""
     _notify(
         db,
         user_ids=targets,
@@ -3532,8 +3538,9 @@ def _alert_category_of(alert: Any) -> str:
 
 def _alert_severity_priority(alert: Any) -> str:
     sev = getattr(alert, "severity", None)
-    if isinstance(sev, str) and sev.upper() in PRIORITIES:
-        return sev.upper()
+    code = parse_priority(sev)
+    if code in PRIORITIES:
+        return code
     return "P2"
 
 

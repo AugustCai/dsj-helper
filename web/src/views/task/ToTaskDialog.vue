@@ -34,11 +34,11 @@
       </el-form-item>
       <el-form-item label="优先级">
         <el-radio-group v-model="form.priority">
-          <el-radio-button v-for="p in SEVERITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
+          <el-radio-button v-for="p in TASK_PRIORITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
         </el-radio-group>
         <div class="form-hint term-hint">
           <el-icon><InfoFilled /></el-icon>
-          <span>{{ SEVERITY_HELP[form.priority] }}</span>
+          <span>{{ TASK_PRIORITY_HELP[form.priority] }}</span>
         </div>
       </el-form-item>
       <el-form-item label="协作者">
@@ -64,7 +64,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 import { get, post } from '@/api/http'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
-import { SEVERITY_HELP, SEVERITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
+import { TASK_PRIORITY_HELP, TASK_PRIORITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
 
 const props = defineProps<{ modelValue: boolean; alert: any }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; created: [number] }>()

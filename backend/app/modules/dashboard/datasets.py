@@ -725,6 +725,10 @@ def _ds_dist_task(db: Session, user: CurrentUser, config: dict, start: date, end
         "suspended": "已挂起",
         "resolved": "待确认",
         "closed": "已关闭",
+        # 任务优先级：内部码 P1/P2/P3，分布图展示为 高/中/低
+        "P1": "高",
+        "P2": "中",
+        "P3": "低",
     }
     data = [{"name": label_map.get(r[0], r[0]) or "未分类", "value": int(r[1])} for r in rows]
     return {"type": "pie", "data": data, "meta": _meta(unit="个")}

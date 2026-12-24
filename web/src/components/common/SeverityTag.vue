@@ -5,11 +5,22 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-import { SEVERITY_META } from '@/utils/constants'
+import { SEVERITY_META, TASK_PRIORITY_META } from '@/utils/constants'
 
-/** P1 红 / P2 橙 / P3 蓝（docs/11 §2.1） */
-const props = withDefaults(defineProps<{ value?: string | null; dot?: boolean }>(), { value: null, dot: true })
-const meta = computed(() => SEVERITY_META[props.value || ''] || { label: props.value || '-', color: '#6b7280' })
+/**
+ * 级别/优先级徽标。
+ * - `kind="alert"`（默认）：预警级别 P1 红 / P2 橙 / P3 蓝；
+ * - `kind="task"`：任务优先级（内部码 P1/P2/P3）展示为 高 / 中 / 低，颜色同口径。
+ */
+const props = withDefaults(defineProps<{ value?: string | null; dot?: boolean; kind?: 'alert' | 'task' }>(), {
+  value: null,
+  dot: true,
+  kind: 'alert',
+})
+const meta = computed(() => {
+  const table = props.kind === 'task' ? TASK_PRIORITY_META : SEVERITY_META
+  return table[props.value || ''] || { label: props.value || '-', color: '#6b7280' }
+})
 const label = computed(() => meta.value.label)
 const color = computed(() => meta.value.color)
 </script>

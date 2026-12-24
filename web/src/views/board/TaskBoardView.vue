@@ -28,9 +28,7 @@
         <el-option v-for="c in categories" :key="c.id" :label="c.name" :value="c.id" />
       </el-select>
       <el-select v-model="priority" size="small" clearable placeholder="全部优先级" style="width: 120px" @change="reload">
-        <el-option label="P1（紧急）" value="P1" />
-        <el-option label="P2（普通）" value="P2" />
-        <el-option label="P3（较低）" value="P3" />
+        <el-option v-for="p in TASK_PRIORITY_OPTIONS" :key="p.value" :label="p.label" :value="p.value" />
       </el-select>
       <el-button :icon="Refresh" size="small" :loading="loading" @click="reload">刷新</el-button>
     </template>
@@ -143,8 +141,8 @@
           </el-table-column>
           <el-table-column label="优先级" width="82">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.priority === 'P1' ? 'danger' : row.priority === 'P2' ? 'warning' : 'info'" effect="plain">
-                {{ row.priority }}
+              <el-tag size="small" :type="TASK_PRIORITY_META[row.priority]?.type || 'info'" effect="plain">
+                {{ taskPriorityLabel(row.priority) }}
               </el-tag>
             </template>
           </el-table-column>
@@ -188,7 +186,7 @@ import { get } from '@/api/http'
 import { listTaskCategories } from '@/api/taskCategory'
 import PageContainer from '@/components/common/PageContainer.vue'
 import StatCard from '@/components/common/StatCard.vue'
-import { TASK_STATUS } from '@/utils/constants'
+import { TASK_PRIORITY_META, TASK_PRIORITY_OPTIONS, TASK_STATUS, taskPriorityLabel } from '@/utils/constants'
 
 interface BoardRow {
   user_id: number

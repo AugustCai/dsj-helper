@@ -58,7 +58,7 @@ import * as echarts from 'echarts'
 import EChart from '@/components/charts/EChart.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { fmtDate } from '@/utils/format'
-import { SEVERITY_COLORS, statusHex } from '@/utils/constants'
+import { TASK_PRIORITY_META, statusHex } from '@/utils/constants'
 import type { MapLeaf, MapNode } from '@/api/taskMap'
 
 type TreeNode = MapNode | MapLeaf
@@ -113,7 +113,7 @@ function nodeDotColor(n: TreeNode): string {
   const status = (n as MapNode).status
   if (status) return statusHex(status)
   const prio = (n as MapNode).priority
-  if (prio) return SEVERITY_COLORS[prio] || '#2f6bff'
+  if (prio) return TASK_PRIORITY_META[prio]?.color || '#2f6bff'
   return '#2f6bff'
 }
 

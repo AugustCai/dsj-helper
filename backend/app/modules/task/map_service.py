@@ -30,6 +30,8 @@ from app.core.timeutil import as_iso, now_utc, today_local
 from app.modules.task import categories as cat
 from app.modules.task import service
 from app.modules.task.models import (
+    PRIORITIES,
+    priority_label as task_priority_label,
     LEGACY_TASK_STATUSES,
     OPS_STATUSES,
     TASK_STATUS_ACTIVE,
@@ -50,8 +52,8 @@ TYPE_ORDER: tuple[str, ...] = (TASK_TYPE_OPS, TASK_TYPE_PROJECT)
 #: 状态节点顺序：ops 7 态在前，project 旧态在后（前端图例按这个顺序取色）
 STATUS_ORDER: tuple[str, ...] = tuple(dict.fromkeys([*OPS_STATUSES, *LEGACY_TASK_STATUSES]))
 
-#: 优先级顺序（与 models.PRIORITIES 一致：P1 → P3）
-PRIORITY_ORDER: tuple[str, ...] = ("P1", "P2", "P3")
+#: 优先级内部码顺序（与 models.PRIORITIES 一致：P1 → P3；界面展示为 高/中/低）
+PRIORITY_ORDER: tuple[str, ...] = tuple(PRIORITIES)
 
 #: 截断硬上限（docs/21 §5.2）
 LEAF_LIMIT_MAX = 100
@@ -436,8 +438,8 @@ def build_map(
 
 
 def _priority_label(prio: str) -> str:
-    """优先级中文名（F1：代号必须带中文）。"""
-    return {"P1": "P1 · 紧急", "P2": "P2 · 重要", "P3": "P3 · 一般"}.get(prio, prio)
+    """优先级展示名：高 / 中 / 低（F1：不向用户暴露内部代号）。"""
+    return task_priority_label(prio) or prio
 
 
 def _apply_counts(node: dict[str, Any], percents: list[int]) -> None:

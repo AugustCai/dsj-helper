@@ -59,9 +59,9 @@
       </el-form-item>
       <el-form-item label="优先级" prop="priority">
         <el-radio-group v-model="form.priority">
-          <el-radio-button v-for="p in SEVERITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
+          <el-radio-button v-for="p in TASK_PRIORITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
         </el-radio-group>
-        <div class="form-hint term-hint">{{ SEVERITY_HELP[form.priority] }}</div>
+        <div class="form-hint term-hint">{{ TASK_PRIORITY_HELP[form.priority] }}</div>
       </el-form-item>
 
       <!-- ② 谁报的、什么时候要 -->
@@ -158,7 +158,7 @@ import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
 import ReporterPicker from '@/components/task/ReporterPicker.vue'
 import { useAuthStore } from '@/stores/auth'
-import { ATTACHMENT_LIMIT, SEVERITY_HELP, SEVERITY_OPTIONS } from '@/utils/constants'
+import { ATTACHMENT_LIMIT, TASK_PRIORITY_HELP, TASK_PRIORITY_OPTIONS } from '@/utils/constants'
 
 const props = defineProps<{
   modelValue: boolean

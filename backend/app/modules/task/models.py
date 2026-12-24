@@ -19,6 +19,7 @@ FK 兜住脏数据，模型侧不声明 ForeignKey）；时间列存 UTC naive�
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Any
 
 from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
@@ -133,7 +134,53 @@ FLOW_ACTIONS = [
 # 待接收/已接收 不允许直接跳到 resolved/closed（docs/18 §4.4 关键约束，对应差距 G5）——
 # 唯一例外是创建人对 pending_receive 的 cancel。
 
+# 任务优先级：**内部码仍为 P1 / P2 / P3**（DB 存量值、接口、排序、预警映射均按内部码流转），
+# 界面上统一展示为「高 / 中 / 低」。所有面向用户的文案必须经 `priority_label()` 转成中文名，
+# 不要把 P1/P2/P3 直接渲染给用户。
 PRIORITIES = ["P1", "P2", "P3"]
+PRIORITY_LABELS: dict[str, str] = {"P1": "高", "P2": "中", "P3": "低"}
+_PRIORITY_ALIASES: dict[str, str] = {
+    "高": "P1",
+    "中": "P2",
+    "低": "P3",
+    "高优先级": "P1",
+    "中优先级": "P2",
+    "低优先级": "P3",
+    "HIGH": "P1",
+    "MEDIUM": "P2",
+    "LOW": "P3",
+}
+
+
+def parse_priority(value: Any, default: str | None = None) -> str | None:
+    """把入参（内部码 P1/P2/P3 或中文名 高/中/低）归一为内部码；非法返回 default。"""
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text:
+        return default
+    upper = text.upper()
+    if upper in PRIORITY_LABELS:
+        return upper
+    return _PRIORITY_ALIASES.get(text) or _PRIORITY_ALIASES.get(upper) or default
+
+
+def priority_label(value: Any) -> str:
+    """内部码 → 界面展示名（高/中/低）；未知值原样返回，避免吞信息。"""
+    code = parse_priority(value)
+    if code in PRIORITY_LABELS:
+        return PRIORITY_LABELS[code]
+    return "" if value is None else str(value)
+
+
+def priority_filter_codes(value: Any) -> list[str]:
+    """筛选参数（逗号分隔，支持 P1/P2/P3 或 高/中/低）→ 内部码列表。"""
+    out: list[str] = []
+    for part in str(value or "").split(","):
+        code = parse_priority(part)
+        if code and code not in out:
+            out.append(code)
+    return out
 
 # ---------------------------------------------------------------- 任务分类（docs/22 §3）：一级 = task_type
 # 二级分类的编码/名称/正文模板见 `app/modules/task/categories.py` 的 BUILTIN_TASK_CATEGORIES；
@@ -197,7 +244,7 @@ class Task(PkMixin, TimestampMixin, Base):
         server_default=TASK_STATUS_PENDING_RECEIVE,
         comment="ops: pending_receive/received/assigned/processing/resolved/closed；project: draft/open/in_progress/pending/resolved/closed",
     )
-    priority: Mapped[str] = mapped_column(String(8), nullable=False, default="P3", server_default="P3", comment="P1/P2/P3")
+    priority: Mapped[str] = mapped_column(String(8), nullable=False, default="P3", server_default="P3", comment="内部码 P1/P2/P3（展示为高/中/低）")
     # 任务分类（docs/22 §3.3）：业务以 id 为准，名称/说明走 join 实时取（管理员改了分类名要立刻生效）。
     # 迁移 0013 回填后 NOT NULL（DB 层兜底「分类必填」）；此处不声明 ForeignKey——FK 由迁移显式建，
     # 避免 SQLite 单测 create_all 时的外键顺序问题（与本项目其它表一致）。

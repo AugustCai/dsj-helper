@@ -12,10 +12,10 @@
       <span class="mono text-3">{{ task.task_no }}</span>
       <el-tag size="small" type="primary" effect="plain">运维任务</el-tag>
       <TaskStatusTag :value="task.status" />
-      <el-tooltip :content="SEVERITY_HELP[task.priority] || '优先级'" placement="top">
+      <el-tooltip :content="TASK_PRIORITY_HELP[task.priority] || '优先级'" placement="top">
         <span class="prio-wrap">
-          <SeverityTag :value="task.priority" />
-          <!-- 优先级只能升级（第 13 轮需求 3）：P3→P2→P1，降级被后端 422 拒绝 -->
+          <SeverityTag :value="task.priority" kind="task" />
+          <!-- 优先级只能升级（第 13 轮需求 3）：低→中→高，降级被后端 422 拒绝 -->
           <el-button
             v-if="canEditMeta && upgradeTargets.length > 1 && task.status !== 'closed'"
             class="prio-up"
@@ -544,8 +544,8 @@
       />
       <el-form label-width="88px">
         <el-form-item label="当前优先级">
-          <SeverityTag :value="task.priority" />
-          <span class="text-3 ml-8">{{ SEVERITY_HELP[task.priority] || '' }}</span>
+          <SeverityTag :value="task.priority" kind="task" />
+          <span class="text-3 ml-8">{{ TASK_PRIORITY_HELP[task.priority] || '' }}</span>
         </el-form-item>
         <el-form-item label="升级为" required>
           <el-radio-group v-model="priorityDraft" class="prio-options">
@@ -555,11 +555,11 @@
               :value="opt"
               border
             >
-              {{ SEVERITY_OPTIONS.find((o) => o.value === opt)?.label || opt }}
+              {{ TASK_PRIORITY_OPTIONS.find((o) => o.value === opt)?.label || opt }}
             </el-radio>
           </el-radio-group>
           <div v-if="!upgradeTargets.filter((p) => p !== task.priority).length" class="text-3 form-hint">
-            已是最高优先级 P1，无法再升级
+            已是最高优先级「高」，无法再升级
           </div>
         </el-form-item>
       </el-form>
@@ -732,8 +732,8 @@ import TaskProgressList from '@/components/task/TaskProgressList.vue'
 import TaskSubtaskPanel from '@/components/task/TaskSubtaskPanel.vue'
 import {
   ATTACHMENT_LIMIT,
-  SEVERITY_HELP,
-  SEVERITY_OPTIONS,
+  TASK_PRIORITY_HELP,
+  TASK_PRIORITY_OPTIONS,
   isPriorityUpgrade,
   upgradeablePriorities,
 } from '@/utils/constants'
@@ -1030,7 +1030,7 @@ const upgradeTargets = computed<string[]>(() => upgradeablePriorities(task.value
 function openPriorityDialog() {
   const candidates = upgradeTargets.value.filter((p) => p !== task.value?.priority)
   if (!candidates.length) {
-    ElMessage.info('已是最高优先级 P1，无需升级')
+    ElMessage.info('已是最高优先级「高」，无需升级')
     return
   }
   priorityDraft.value = candidates[0]
@@ -1048,7 +1048,7 @@ async function savePriority() {
   busy.value = 'priority'
   try {
     await patch(`/tasks/${task.value.id}`, { priority: to })
-    ElMessage.success(`优先级已升级为 ${to}`)
+    ElMessage.success(`优先级已升级为「${TASK_PRIORITY_OPTIONS.find((o) => o.value === to)?.label || to}」`)
     priorityGuard.closeSilently()
     emit('updated')
   } catch {

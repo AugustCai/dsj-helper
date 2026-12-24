@@ -1351,9 +1351,10 @@ def to_task(
         raise not_implemented("任务模块未提供 create_task 接口")
 
     due_at = _parse_dt(payload.get("due_at"))
-    priority = str(payload.get("priority") or alert.severity or "P2").upper()
-    if priority not in SEVERITIES:
-        priority = "P2"
+    # 任务优先级入参兼容「高/中/低」与内部码 P1/P2/P3（落库统一内部码）
+    from app.modules.task.models import parse_priority
+
+    priority = parse_priority(payload.get("priority")) or parse_priority(alert.severity) or "P2"
     # 任务分类（docs/22 §4.4）：显式 `category_id` 优先；不传则**按预警类别映射**默认分类
     # （`CATEGORY_FOR_ALERT_CATEGORY`：VOLUME_ABNORMAL → 运维/数据治理 等）。
     # 映射放在这里而不是 task 模块内部，是因为本入口用的是通用 `create_task`（不知道预警类别）。

@@ -74,7 +74,7 @@ PROMPT_IMAGE_RECOGNIZE = """你是资深大数据/数据平台运维工程师，
   "problem": "一句话问题摘要",
   "detail": "问题详细经过（尽量还原原文，可多行）",
   "category": "data_missing | data_wrong | data_delay | job_failed | perf | permission | other",
-  "priority": "P1 | P2 | P3",
+  "priority": "高 | 中 | 低",
   "related_tables": ["图片中出现的库名.表名 / 主题名 / 任务名，没有就空数组"],
   "expected": "反馈人期望的结果（如：什么时候要恢复），没有就空字符串",
   "confidence": 0.0
@@ -82,7 +82,7 @@ PROMPT_IMAGE_RECOGNIZE = """你是资深大数据/数据平台运维工程师，
 
 要求：
 1. **只依据图片中真实可见的内容**，不要编造人名、表名、时间；看不清的字段留空字符串；
-2. `priority` 判断：生产数据完全不可用/影响关键报表 = P1；部分数据异常/时效延迟 = P2；小问题/咨询 = P3；
+2. `priority` 判断：生产数据完全不可用/影响关键报表 = 高；部分数据异常/时效延迟 = 中；小问题/咨询 = 低；
 3. `detail` 要保留聊天的先后顺序（谁说了什么），便于复盘；
 4. `confidence` 用 0~1 表示你对识别结果的把握。
 """
@@ -101,7 +101,7 @@ ${info}
 3. "二、起因" 根据反馈内容归纳可能原因，每条标注"（待确认）"，不要断言；
 4. "三、经过" 按时间顺序还原聊天/事件经过（谁在什么时候说了什么）；
 5. "四、结果" 留空待填写（处理中），不要编造处理结果；
-6. 输出 JSON：{"title": "...", "priority": "P1|P2|P3", "summary": "一句话", "content_md": "Markdown 正文", "suggested_steps": ["..."]}。
+6. 输出 JSON：{"title": "...", "priority": "高|中|低", "summary": "一句话", "content_md": "Markdown 正文", "suggested_steps": ["..."]}。
 只输出 JSON，不要代码围栏。"""
 
 PROMPT_SUBTASK_SPLIT = """你是运维工单的实施步骤拆解助手。用户会给你一个运维任务的标题和「问题描述」。

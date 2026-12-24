@@ -32,7 +32,7 @@ class TaskCreateIn(BaseModel):
     """
 
     title: str | None = Field(default=None, max_length=255, description="标题（转任务时为空则取预警标题）")
-    priority: str = Field(default="P2", description="P1/P2/P3")
+    priority: str = Field(default="P2", description="任务优先级：高/中/低（也兼容内部码 P1/P2/P3；落库统一内部码）")
     # 任务分类（docs/22 §4.4 R5）：**必填**，三处校验之一（另外两处：service 里校验存在/启用，DB 列 NOT NULL）。
     # 只有 `task_type` 与分类一级一致才允许建单（不一致 → 422 CATEGORY_TYPE_MISMATCH）。
     category_id: int = Field(description="任务分类 id（必填，来自 GET /task-categories）")
@@ -118,7 +118,7 @@ class TaskMetaIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str | None = Field(default=None, min_length=1, max_length=255, description="任务标题（可修改）")
-    priority: str | None = Field(default=None, description="P1/P2/P3；只能升级（P3→P2→P1），降级 422 PRIORITY_DOWNGRADE")
+    priority: str | None = Field(default=None, description="任务优先级：高/中/低（也兼容内部码 P1/P2/P3）；只能升级（低→中→高），降级 422 PRIORITY_DOWNGRADE")
     category_id: int | None = Field(default=None, description="任务分类 id（受单向约束：ops→project 允许，反向 409 仅例外）")
     owner_id: int | None = None
     due_at: datetime | None = None

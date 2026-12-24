@@ -45,7 +45,7 @@
       </el-cascader>
 
       <el-select v-model="query.priority" placeholder="优先级" clearable style="width: 150px" @change="reload">
-        <el-option v-for="s in SEVERITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
+        <el-option v-for="s in TASK_PRIORITY_OPTIONS" :key="s.value" :label="s.label" :value="s.value">
           <div class="opt-row">
             <span>{{ s.label }}</span>
             <span class="opt-help">{{ s.help }}</span>
@@ -297,7 +297,7 @@
           </template>
         </el-table-column>
         <el-table-column label="优先级" width="80" align="center">
-          <template #default="{ row }"><SeverityTag :value="row.priority" /></template>
+          <template #default="{ row }"><SeverityTag :value="row.priority" kind="task" /></template>
         </el-table-column>
         <el-table-column label="反馈人" width="110" show-overflow-tooltip>
           <template #default="{ row }">
@@ -498,7 +498,7 @@
                 </template>
               </el-table-column>
               <el-table-column label="优先级" width="70" align="center">
-                <template #default="{ row }"><SeverityTag :value="row.priority" /></template>
+                <template #default="{ row }"><SeverityTag :value="row.priority" kind="task" /></template>
               </el-table-column>
               <el-table-column label="截止日期" width="140">
                 <template #default="{ row }">
@@ -625,11 +625,11 @@
         </el-form-item>
         <el-form-item label="优先级" prop="priority">
           <el-radio-group v-model="createForm.priority">
-            <el-radio-button v-for="p in SEVERITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
+            <el-radio-button v-for="p in TASK_PRIORITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
           </el-radio-group>
           <div class="form-hint term-hint">
             <el-icon><InfoFilled /></el-icon>
-            <span>{{ SEVERITY_HELP[createForm.priority] }}</span>
+            <span>{{ TASK_PRIORITY_HELP[createForm.priority] }}</span>
           </div>
         </el-form-item>
 
@@ -909,8 +909,8 @@ import ImageTaskDialog from '@/views/task/ImageTaskDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 import {
   ATTACHMENT_LIMIT,
-  SEVERITY_HELP,
-  SEVERITY_OPTIONS,
+  TASK_PRIORITY_HELP,
+  TASK_PRIORITY_OPTIONS,
   TASK_ACTIVE_STATUSES,
   TASK_CATEGORY_TYPE_OPTIONS,
   TASK_CATEGORY_TYPE_TAG,
@@ -1022,7 +1022,7 @@ const viewMode = ref<'list' | 'group'>('list')
 const SORT_OPTIONS = [
   { value: 'priority,due_at', label: '优先级 → 截止日期', help: '默认：高优先级在前，同级按截止日期由近到远' },
   { value: 'due_at', label: '截止日期', help: '按截止日期由近到远；未设置截止的排最后' },
-  { value: 'priority', label: '仅优先级', help: '只按 P1/P2/P3 排，同级保持更新顺序' },
+  { value: 'priority', label: '仅优先级', help: '只按高/中/低排，同级保持更新顺序' },
   { value: 'updated_at', label: '最近更新', help: '按最后更新时间' },
   { value: 'created_at', label: '创建时间', help: '按创建时间' },
 ]

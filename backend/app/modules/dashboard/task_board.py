@@ -42,7 +42,7 @@ from app.core.logging import get_logger
 from app.core.permissions import SCOPE_ALL, SCOPE_TEAM, CurrentUser
 from app.core.timeutil import as_iso, local_day_start_utc, now_utc, today_local
 from app.modules.dashboard.datasets import has_table
-from app.modules.task.models import TASK_STATUS_ACTIVE
+from app.modules.task.models import TASK_STATUS_ACTIVE, priority_filter_codes
 
 logger = get_logger(__name__)
 
@@ -196,7 +196,8 @@ def _apply_filters(stmt, category_id: int | None, project_id: int | None, priori
     if project_id:
         stmt = stmt.where(Task.project_id == int(project_id))
     if priority:
-        stmt = stmt.where(Task.priority.in_([p.strip() for p in str(priority).split(",") if p.strip()]))
+        codes = priority_filter_codes(priority)
+        stmt = stmt.where(Task.priority.in_(codes)) if codes else stmt.where(False)
     return stmt
 
 

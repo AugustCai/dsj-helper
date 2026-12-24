@@ -95,9 +95,10 @@ def _normalize(data: dict[str, Any]) -> dict[str, Any]:
     category = _s("category", 32) or "other"
     if category not in {"data_missing", "data_wrong", "data_delay", "job_failed", "perf", "permission", "other"}:
         category = "other"
-    priority = _s("priority", 4).upper()
-    if priority not in {"P1", "P2", "P3"}:
-        priority = "P2"
+    from app.modules.task.models import parse_priority
+
+    # AI 按提示词输出「高/中/低」，同时兼容旧提示词/历史输出 P1/P2/P3；统一落内部码
+    priority = parse_priority(_s("priority", 8), default="P2") or "P2"
     tables_raw = data.get("related_tables") or []
     if isinstance(tables_raw, str):
         tables_raw = [t for t in re.split(r"[,，\s]+", tables_raw) if t]

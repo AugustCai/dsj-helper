@@ -107,7 +107,7 @@ import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 
 import type { KpiItem, SeriesItem, TableColumn, WidgetQueryResult } from '@/api/board'
-import { RESOURCE_STATES } from '@/utils/constants'
+import { RESOURCE_STATES, TASK_PRIORITY_META, taskPriorityLabel } from '@/utils/constants'
 import { fmtNumber, fmtTime } from '@/utils/format'
 
 import EChart from '@/components/charts/EChart.vue'
@@ -446,6 +446,7 @@ function tagColor(key: string, v: any) {
   const s = String(v)
   if (key === 'state') return stateColor(s)
   if (key === 'severity') return s === 'P1' ? '#DC2626' : s === 'P2' ? '#F59E0B' : '#2F6BFF'
+  if (key === 'priority') return TASK_PRIORITY_META[s]?.color || '#6B7280'
   if (key === 'status') {
     const map: Record<string, string> = {
       open: '#DC2626',
@@ -479,6 +480,7 @@ const TAG_TEXT: Record<string, string> = {
 function tagText(key: string, v: any) {
   const s = String(v)
   if (key === 'severity') return s
+  if (key === 'priority') return taskPriorityLabel(s)
   if (key === 'state') return stateLabel(s)
   return TAG_TEXT[s] || s
 }

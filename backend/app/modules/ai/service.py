@@ -293,7 +293,7 @@ async def generate_task_draft(
         "template_markdown": content_tpl,
         "output_schema": {
             "title": "string",
-            "priority": "P1|P2|P3",
+            "priority": "高|中|低",
             "summary": "一句话结论",
             "content_md": "Markdown 正文（遵循模板章节）",
             "suggested_steps": ["string"],
@@ -330,9 +330,9 @@ async def generate_task_draft(
     suggested = data.get("suggested_steps") or []
     if not isinstance(suggested, list):
         suggested = []
-    priority = data.get("priority")
-    if priority not in ("P1", "P2", "P3"):
-        priority = getattr(task, "priority", None) or "P2"
+    from app.modules.task.models import parse_priority
+
+    priority = parse_priority(data.get("priority")) or parse_priority(getattr(task, "priority", None)) or "P2"
 
     return {
         "content_md": content_md,
@@ -884,9 +884,9 @@ async def generate_task_from_image(
     if not content_md:
         content_md = fallback_md
         degraded = True
-    priority = data.get("priority")
-    if priority not in ("P1", "P2", "P3"):
-        priority = info.get("priority") or "P2"
+    from app.modules.task.models import parse_priority
+
+    priority = parse_priority(data.get("priority")) or parse_priority(info.get("priority")) or "P2"
     return {
         "title": str(data.get("title") or title)[:255],
         "content_md": content_md,

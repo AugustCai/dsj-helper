@@ -181,6 +181,7 @@
     新值 rank 必须 **≤** 旧值 rank，否则 422 `PRIORITY_DOWNGRADE`（`detail.allowed` 给出可选值）。
     理由：优先级决定 SLA 与排期，事后悄悄降级 = 撤回已承诺的紧急度；不紧急了应该「停止」或「挂起」。
     前端 `upgradeablePriorities()` **只渲染同级或更高**的选项，降级选项根本不出现（后端仍是最终裁决）。
+  - **界面展示为「高 / 中 / 低」，内部码仍是 `P1 / P2 / P3`**：DB 列、排序、`PRIORITY_RANK`、预警级别→任务优先级映射、报表 `URGENT_PRIORITIES` 全部继续用内部码；**任何面向用户的输出都必须经过映射**，不得直接展示 `row.priority`。后端统一入口 `task/models.py` 的 `parse_priority()` / `priority_label()` / `priority_filter_codes()`（入参与筛选兼容 `高/中/低` 与 `P1/P2/P3`）；前端统一入口 `web/src/utils/constants.ts` 的 `TASK_PRIORITY_OPTIONS` / `TASK_PRIORITY_HELP` / `TASK_PRIORITY_META` / `taskPriorityLabel()`，标签组件用 `<SeverityTag kind="task">`。**注意** `SEVERITY_*` 那套仅供预警级别使用，不可与任务优先级混用（任务侧曾因共用 `SEVERITY_OPTIONS` 把 P1/P2/P3 露给用户）
   - **停止任务**（`POST /tasks/{id}/stop`，动作 `stop`，权限码 `task:stop`）：**责任人（接收人）或创建人**
     可从任意未闭环状态直接关闭，组长/管理员兜底；**理由必填**。与「确认完成」都落 `closed`，但
     `task.stop_reason` 区分来源：`confirm` 确认通过 / `stop` 直接停止 / `cancel` 撤销（**空=历史数据**）。
@@ -631,7 +632,7 @@ dsj-helper/
 
 | # | 约定 | 做法 |
 |---|------|------|
-| **F1 术语必须自解释** | 界面上出现**字母/代码/缩写**（`A/B/C` 更新模式、`P1/P2/P3` 优先级、`auto/exact/estimate` 计数策略、`SELF/TEAM/ALL`、`NO_UPDATE` 等）时，**必须同时给出中文名称 + 一句话说明**，不得只显示代号 | 术语元数据统一放 `web/src/utils/constants.ts`（如 `UPDATE_MODES[].detail`、`SEVERITY_OPTIONS[].help`、`SEVERITY_HELP`、`COUNT_STRATEGIES[].help`）；下拉用 `.opt-row/.opt-help` 双列，表单项用 `.term-hint`；**新增任何代号枚举必须在这里同时补中文与说明** |
+| **F1 术语必须自解释** | 界面上出现**字母/代码/缩写**（`A/B/C` 更新模式、`auto/exact/estimate` 计数策略、`SELF/TEAM/ALL`、`NO_UPDATE` 等）时，**必须同时给出中文名称 + 一句话说明**，不得只显示代号（任务优先级已统一展示为「高/中/低」+ 说明，见 `TASK_PRIORITY_*`；预警级别仍保留 `P1/P2/P3`） | 术语元数据统一放 `web/src/utils/constants.ts`（如 `UPDATE_MODES[].detail`、`TASK_PRIORITY_OPTIONS[].help`、`SEVERITY_OPTIONS[].help`、`COUNT_STRATEGIES[].help`）；下拉用 `.opt-row/.opt-help` 双列，表单项用 `.term-hint`；**新增任何代号枚举必须在这里同时补中文与说明** |
 | **F2 卡片必须对齐** | 同一排的卡片（KPI 卡、指标卡、统计卡）**内容行数不同也必须等高、文字基线对齐** | 复用 `.kpi-card` / `StatCard.vue` 的等高样式（已内置 `height:100% + space-between + 最小行高`）；容器加 `align-items: stretch`；**不要自己另写一套卡片**。<br>⚠️ **`.card + .card { margin-top:16px }` 会命中网格里的同类兄弟**——同在 `.grid` 里的第 2 张卡被多推 16px，表现为「高度一样但顶边错开」（工作台实拍：「最新预警」top=338 / 「我的待办任务」top=354）。已用 `.grid > .card + .card { margin-top: 0 }` 清零，**网格间距一律靠 `.grid{gap}`**，不要再在网格卡片上加外边距 |
 | **F3 新增页面/权限必须进权限体系** | **任何新增页面、菜单、按钮级功能，都必须同时定义权限点并接入角色权限矩阵**，否则"配不了权限" | ① 后端 `app/modules/user/permissions_def.py` 的 `PERMISSIONS` 加权限点（**必须带 `group`**）；② 加入 `ROLE_MATRIX` 对应角色；③ 路由 `meta.perm` / 菜单 `perm` 用同一 code；④ 前端**不得硬编码权限目录**——权限矩阵从 `GET /roles/permissions` 拉取（`groupPermissions()` 分组渲染）。⑤ `tests/test_permission_catalog.py` 会校验"每个权限点都有分组且接口能返回"，新增权限点漏了会红 |
 | **F4 工作台权重：任务主、预警辅** | 工作台（`views/workbench/WorkbenchView.vue`）是**运维任务的主战场**：任务订单永远第一屏、第一权重，**预警只做摘要** | 版面自上而下固定为 ① 任务 KPI 六宫格 → ② 左 2/3 待办任务大表 + 右 1/3 **预警摘要窄栏**（只给 3 个数字 + 7 天趋势小图，**不得拉预警明细列表**）→ ③ 新看板（任务状态漏斗 / 专项进展）→ ④ 资源·巡检·值班小卡 → ⑤ 人员负载（仅团队口径）。<br>**数据一律来自 `GET /home/board` 一次请求**（任务表另走 `/tasks` 取其列表字段），**禁止在前端拼口径**；新增块必须先在 `dashboard/home_view.py` 里做，并保证**单块失败只降级该块、接口仍 200**（工作台白屏=用户第一印象崩）。口径复用 `my_tasks_clause/scope_clause/progress_of_task/derive_status`，不要另写一套。 |

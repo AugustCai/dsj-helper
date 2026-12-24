@@ -145,13 +145,13 @@
           </el-col>
           <el-col :span="12">
             <el-form-item label="优先级">
-              <!-- P1P2P3 必须带中文与说明，否则新用户不知道选哪个 -->
+              <!-- 高/中/低必须带一句话说明，否则新用户不知道选哪个 -->
               <el-radio-group v-model="form.priority">
-                <el-radio-button v-for="p in SEVERITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
+                <el-radio-button v-for="p in TASK_PRIORITY_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</el-radio-button>
               </el-radio-group>
               <div class="form-hint term-hint">
                 <el-icon><InfoFilled /></el-icon>
-                <span>{{ SEVERITY_HELP[form.priority] }}</span>
+                <span>{{ TASK_PRIORITY_HELP[form.priority] }}</span>
               </div>
             </el-form-item>
           </el-col>
@@ -217,7 +217,7 @@ import { get, post } from '@/api/http'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
 import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
-import { ATTACHMENT_LIMIT, SEVERITY_HELP, SEVERITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
+import { ATTACHMENT_LIMIT, TASK_PRIORITY_HELP, TASK_PRIORITY_OPTIONS, TASK_CATEGORY_TYPE_OPTIONS } from '@/utils/constants'
 
 /** 识别输入图上限（Vision 输入限制，**不是**任务附件上限 —— 见 `ATTACHMENT_LIMIT.image`） */
 const MAX_IMAGES = ATTACHMENT_LIMIT.image

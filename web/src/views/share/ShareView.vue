@@ -72,7 +72,7 @@
               <h1 class="doc-title">{{ data.title }}</h1>
               <div class="doc-meta">
                 <span v-if="data.owner_name">负责人 <b>{{ data.owner_name }}</b></span>
-                <span v-if="data.priority">优先级 <b>{{ data.priority }}</b></span>
+                <span v-if="data.priority">优先级 <b>{{ taskPriorityLabel(data.priority) }}</b></span>
                 <span v-if="data.created_at">创建 {{ fmtTime(data.created_at) }}</span>
                 <span v-if="data.updated_at">更新 {{ fmtTime(data.updated_at) }}</span>
                 <span v-if="data.allow_download" class="dl">
@@ -135,7 +135,7 @@ import { useRoute } from 'vue-router'
 
 import { get, post } from '@/api/http'
 import ShareWatermark from '@/components/markdown/ShareWatermark.vue'
-import { TASK_STATUS, labelOf } from '@/utils/constants'
+import { TASK_STATUS, labelOf, taskPriorityLabel } from '@/utils/constants'
 import { fmtTime } from '@/utils/format'
 
 /**

@@ -267,19 +267,22 @@ export const JOB_ERROR_TYPES = [
 ]
 
 /**
- * 优先级（预警级别 / 任务优先级共用）——**P1 最严重**。
+ * 预警级别（仅用于预警模块）——**P1 最严重**。
  * docs/11 §2.1：P1 红（需立即处理，会升级给值班人）、P2 橙（当天处理）、P3 蓝（可排期）。
+ *
+ * ⚠️ 任务优先级（task.priority）**不再复用这套展示**：任务紧急度界面展示为 高/中/低
+ * （内部码仍为 P1/P2/P3），请用下方 `TASK_PRIORITY_*` 常量。
  */
 export const SEVERITIES = ['P1', 'P2', 'P3']
 
-/** 优先级说明（下拉/单选旁必须展示，避免用户只看到 P1P2P3 不知所云） */
+/** 预警级别说明（下拉/单选旁必须展示，避免用户只看到 P1P2P3 不知所云） */
 export const SEVERITY_HELP: Record<string, string> = {
   P1: '紧急：影响业务，需立即处理（超过时限自动升级给值班人/组长）',
   P2: '重要：当天内处理',
   P3: '一般：可排期处理',
 }
 
-/** 优先级完整元数据（label 用于选项文本，help 用于提示） */
+/** 预警级别完整元数据（label 用于选项文本，help 用于提示） */
 export const SEVERITY_OPTIONS = [
   { value: 'P1', label: 'P1 · 紧急', help: SEVERITY_HELP.P1 },
   { value: 'P2', label: 'P2 · 重要', help: SEVERITY_HELP.P2 },
@@ -287,13 +290,51 @@ export const SEVERITY_OPTIONS = [
 ]
 
 /**
- * 优先级**只能升级不能降级**（第 13 轮需求 3：「P2 升级到 P1，只能越来越紧急」）。
+ * 任务优先级（紧急度）——**界面展示为 高 / 中 / 低，内部码仍为 P1 / P2 / P3**。
+ * 所有展示任务优先级的地方都必须走这里（不要直接输出 `row.priority`）。
+ */
+export const TASK_PRIORITY_LABELS: Record<string, string> = {
+  P1: '高',
+  P2: '中',
+  P3: '低',
+}
+
+/** 任务优先级展示名（兼容内部码或中文名输入；未知值原样返回） */
+export function taskPriorityLabel(value?: string | null): string {
+  if (!value) return '—'
+  const key = String(value).trim()
+  return TASK_PRIORITY_LABELS[key.toUpperCase()] || TASK_PRIORITY_LABELS[key] || key
+}
+
+/** 任务优先级说明（下拉/单选旁必须展示；高/中/低必须附一句话解释） */
+export const TASK_PRIORITY_HELP: Record<string, string> = {
+  P1: '高：影响业务，需立即处理（超过时限自动升级给值班人/组长）',
+  P2: '中：当天内处理',
+  P3: '低：可排期处理',
+}
+
+/** 任务优先级完整元数据（label 用于选项文本，help 用于提示） */
+export const TASK_PRIORITY_OPTIONS = [
+  { value: 'P1', label: '高', help: TASK_PRIORITY_HELP.P1 },
+  { value: 'P2', label: '中', help: TASK_PRIORITY_HELP.P2 },
+  { value: 'P3', label: '低', help: TASK_PRIORITY_HELP.P3 },
+]
+
+/** 任务优先级色彩（高=红 / 中=橙 / 低=蓝） */
+export const TASK_PRIORITY_META: Record<string, { label: string; type: string; color: string }> = {
+  P1: { label: '高', type: 'danger', color: '#dc2626' },
+  P2: { label: '中', type: 'warning', color: '#f59e0b' },
+  P3: { label: '低', type: 'primary', color: '#2f6bff' },
+}
+
+/**
+ * 优先级**只能升级不能降级**（第 13 轮需求 3：中 → 高，只能越来越紧急）。
  *
  * 为什么不允许降级：优先级决定 SLA 与排期，事后悄悄降级等于撤掉已承诺的紧急度；
  * 真不紧急了应当「停止」或「挂起」，而不是改回去（后端同样 422 `PRIORITY_DOWNGRADE`）。
  *
  * ⚠️ 这是**前端预判**（用于置灰选项 + 给出解释），后端才是最终裁决；
- * 两边口径一致：`rank(P1)=0 < rank(P2)=1 < rank(P3)=2`，新值 rank 必须 ≤ 旧值 rank。
+ * 两边口径一致：`rank(P1)=0 < rank(P2)=1 < rank(P3)=2`（展示为 高 < 中 < 低），新值 rank 必须 ≤ 旧值 rank。
  */
 export const SEVERITY_RANK: Record<string, number> = { P1: 0, P2: 1, P3: 2 }
 
@@ -513,6 +554,7 @@ export const PROJECT_CAPABILITY_LABEL: Record<string, string> = {
   link_task: '专项内建任务 / 关联任务',
 }
 
+/** 预警级别徽标（仅预警模块；任务优先级请用 TASK_PRIORITY_META） */
 export const SEVERITY_META: Record<string, { label: string; type: string; color: string }> = {
   P1: { label: 'P1', type: 'danger', color: '#dc2626' },
   P2: { label: 'P2', type: 'warning', color: '#f59e0b' },

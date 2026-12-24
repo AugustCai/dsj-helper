@@ -29,7 +29,7 @@ const items = computed(() => [
   { label: '待确认', value: props.kpi.resolved, sub: '等接收人确认', color: 'var(--dsj-success)' },
   { label: '已关闭', value: props.kpi.closed, sub: '本期已闭环', color: 'var(--dsj-text-2)' },
   { label: '逾期', value: props.kpi.overdue, sub: '已过截止未关闭', color: 'var(--dsj-danger)' },
-  { label: 'P1 未闭环', value: props.kpi.p1_open, sub: '紧急且未闭环', color: 'var(--dsj-danger)' },
+  { label: '高优先级未闭环', value: props.kpi.p1_open, sub: '高优先级且未闭环', color: 'var(--dsj-danger)' },
 ])
 </script>
 

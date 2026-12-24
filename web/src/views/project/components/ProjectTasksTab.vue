@@ -85,8 +85,8 @@
       </el-table-column>
       <el-table-column label="优先级" width="86">
         <template #default="{ row }">
-          <!-- P1/P2/P3 的含义已在「新建任务」表单里用 term-hint 说明（F1），行内标签不再重复解释 -->
-          <el-tag size="small" :type="priorityType(row.priority)" effect="plain">{{ row.priority || '—' }}</el-tag>
+          <!-- 高/中/低的含义已在「新建任务」表单里用 term-hint 说明（F1），行内标签不再重复解释 -->
+          <el-tag size="small" :type="priorityType(row.priority)" effect="plain">{{ taskPriorityLabel(row.priority) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="处理人" width="110">
@@ -147,7 +147,7 @@ import { listProjectTasks, type ProjectPhase, type ProjectTaskRow } from '@/api/
 import EmptyState from '@/components/common/EmptyState.vue'
 import CreateTaskDialog from '@/components/task/CreateTaskDialog.vue'
 import RelativeTime from '@/components/common/RelativeTime.vue'
-import { SEVERITY_META, TASK_STATUS, TASK_STATUS_HELP } from '@/utils/constants'
+import { TASK_PRIORITY_META, TASK_STATUS, TASK_STATUS_HELP, taskPriorityLabel } from '@/utils/constants'
 import { fmtDate } from '@/utils/format'
 import { TOOLTIP_DENSE } from '@/utils/tooltip'
 
@@ -209,7 +209,7 @@ function taskLabel(s?: string | null) {
 function taskType(s?: string | null): 'info' | 'primary' | 'success' | 'danger' | 'warning' {
   return (TASK_STATUS.find((x) => x.value === s)?.type as 'info' | 'primary' | 'success') || 'info'
 }
-const priorityMeta = (p?: string | null) => SEVERITY_META[p || ''] || { label: p || '—', type: 'info', color: '' }
+const priorityMeta = (p?: string | null) => TASK_PRIORITY_META[p || ''] || { label: taskPriorityLabel(p), type: 'info', color: '' }
 function priorityType(p?: string | null): 'danger' | 'warning' | 'primary' | 'info' {
   return (priorityMeta(p).type as 'danger' | 'warning' | 'primary') || 'info'
 }
