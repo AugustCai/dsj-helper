@@ -1,6 +1,6 @@
 """0031：天算台账 涉及资源 / 备注列放宽为 LONGTEXT
 
-Revision ID: 0031_ledger_tiansuan_long_text_cols
+Revision ID: 0031_tiansuan_longtext
 Revises: 0030_erratum_long_text_cols
 Create Date: 2026-12-22
 
@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0031_ledger_tiansuan_long_text_cols"
+revision = "0031_tiansuan_longtext"
 down_revision = "0030_erratum_long_text_cols"
 branch_labels = None
 depends_on = None

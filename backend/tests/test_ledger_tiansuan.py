@@ -271,7 +271,7 @@ class TestTiansuanExcel:
 
 
 # ====================================================================== 5. 长文本列（迁移 0031）
-MIGRATION_0031_PATH = Path(__file__).resolve().parent.parent / "migrations" / "versions" / "0031_ledger_tiansuan_long_text_cols.py"
+MIGRATION_0031_PATH = Path(__file__).resolve().parent.parent / "migrations" / "versions" / "0031_tiansuan_longtext.py"
 
 
 class TestTiansuanLongText:
@@ -307,11 +307,11 @@ class TestTiansuanLongText:
         from sqlalchemy import create_engine
         from sqlalchemy.pool import StaticPool
 
-        spec = importlib.util.spec_from_file_location("mig_0031_ledger_tiansuan_long_text_cols", MIGRATION_0031_PATH)
+        spec = importlib.util.spec_from_file_location("mig_0031_tiansuan_longtext", MIGRATION_0031_PATH)
         m = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(m)
-        assert m.revision == "0031_ledger_tiansuan_long_text_cols"
+        assert m.revision == "0031_tiansuan_longtext"
         assert m.down_revision == "0030_erratum_long_text_cols"
         assert {c for c, *_ in m.COLUMNS} == {"involved_resources", "remark"}
 
