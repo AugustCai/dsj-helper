@@ -750,18 +750,6 @@
             />
           </el-form-item>
 
-          <!-- ⑤ 我怎么跟进 -->
-          <el-form-item label="由我负责处理">
-            <el-switch v-model="createForm.receive_by_self" />
-            <span class="text-3" style="margin-left: 8px">
-              {{ createForm.receive_by_self ? '创建后我即接收人，可直接派发或处理' : '不勾选 → 落到「待接收」，等待他人认领' }}
-            </span>
-          </el-form-item>
-          <el-form-item v-if="createForm.receive_by_self" label="指派处理人">
-            <el-select v-model="createForm.assignee_id" clearable filterable placeholder="不填则稍后派发（填自己=立即开始处理）" style="width: 100%">
-              <el-option v-for="u in userOptionsAll" :key="u.id" :label="u.display_name" :value="u.id" />
-            </el-select>
-          </el-form-item>
         </template>
 
         <!--
@@ -784,6 +772,19 @@
             <el-input v-model="createForm.description" type="textarea" :rows="3" placeholder="补充说明（可选）；创建后会进入 Markdown 正文编辑器" />
           </el-form-item>
         </template>
+
+        <!-- ⑤ 我怎么跟进（两类任务共用：新建专项任务也要能选择自行处理 / 指派他人） -->
+        <el-form-item label="由我负责处理">
+          <el-switch v-model="createForm.receive_by_self" />
+          <span class="text-3" style="margin-left: 8px">
+            {{ createForm.receive_by_self ? '创建后我即接收人，可直接派发或处理' : '不勾选 → 落到「待接收」，等待他人认领' }}
+          </span>
+        </el-form-item>
+        <el-form-item v-if="createForm.receive_by_self" label="指派处理人">
+          <el-select v-model="createForm.assignee_id" clearable filterable placeholder="不填则稍后派发（填自己=立即开始处理）" style="width: 100%">
+            <el-option v-for="u in userOptionsAll" :key="u.id" :label="u.display_name" :value="u.id" />
+          </el-select>
+        </el-form-item>
 
         <!-- 两类任务共用：关联与协作 -->
         <el-form-item label="关联资源">
@@ -2335,6 +2336,9 @@ async function doCreate() {
       project_id: createForm.project_id || undefined,
       phase_id: createForm.phase_id || undefined,
     }
+    // ⑤ 由我负责处理 / 指派处理人：两类任务共用（新建专项任务也可自行处理或建单即派发）
+    payload.receive_by_self = createForm.receive_by_self
+    payload.assignee_id = createForm.receive_by_self ? createForm.assignee_id || undefined : undefined
     if (isOps) {
       // docs/18 §13.4：运维任务结构化字段（无 Markdown）
       payload.reporter_name = createForm.reporter_name?.trim() || ''
@@ -2343,8 +2347,6 @@ async function doCreate() {
       payload.reporter_contact = createForm.reporter_contact?.trim() || undefined
       payload.reporter_user_id = createForm.reporter_user_id || undefined
       payload.description = createForm.problem?.trim() || undefined
-      payload.receive_by_self = createForm.receive_by_self
-      payload.assignee_id = createForm.receive_by_self ? createForm.assignee_id || undefined : undefined
       payload.file_ids = createForm.file_ids
     } else {
       // docs/22 §5.2：专项任务**删除 template_code / ai_generate**（模板已并入分类）

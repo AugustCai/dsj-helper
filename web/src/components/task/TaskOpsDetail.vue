@@ -637,9 +637,14 @@
           <span v-else class="text-3">暂无（还没有指派任何实施步骤）</span>
         </el-form-item>
 
-        <!-- ② 手动添加的旁观者：可移除 -->
+        <!-- ② 手动添加的旁观者：可移除；主责人只读展示（后端自动保留、不可移除） -->
         <el-form-item label="手动添加">
-          <div v-if="memberManual.length" class="member-source-list">
+          <div v-if="memberManual.length || memberOwner" class="member-source-list">
+            <el-tag v-if="memberOwner" size="small" type="info" effect="plain" class="member-source-tag">
+              <UserAvatar :name="memberOwner.name" :size="16" class="tag-av" />
+              {{ memberOwner.name }}
+              <span class="tag-role">主责人</span>
+            </el-tag>
             <el-tag
               v-for="m in memberManual"
               :key="m.user_id"
@@ -894,9 +899,17 @@ const memberLoading = ref(false)
 /** 来自步骤指派的协作者（只读展示） */
 const memberFromSubtask = computed<any[]>(() => collaborators.value.filter((m: any) => m.from_subtask))
 
-/** 手动添加的协作者（可移除）—— 初始集合来自后端，用户移除后同步收窄 */
+/** 主责人（只读展示：后端自动保留，不可在「编辑协作人」里移除） */
+const memberOwner = computed<any | null>(
+  () => collaborators.value.find((m: any) => m.is_owner && !m.from_subtask) || null,
+)
+
+/** 手动添加的协作者（可移除）—— 初始集合来自后端，用户移除后同步收窄（不含主责人） */
 const memberManual = computed<any[]>(() =>
-  collaborators.value.filter((m: any) => !m.from_subtask && memberManualIds.value.includes(Number(m.user_id))),
+  collaborators.value.filter(
+    (m: any) =>
+      !m.from_subtask && !m.is_owner && memberManualIds.value.includes(Number(m.user_id)),
+  ),
 )
 
 /** 下拉候选：排除已在协作者里的人 */
@@ -909,9 +922,9 @@ const memberAddCandidates = computed(() => {
 })
 
 function openMemberDialog() {
-  // 只装"手动"的那部分；步骤派生的人不进入可编辑集合（后端会自行保留）
+  // 只装"手动"的那部分（不含主责人）；步骤派生的人不进入可编辑集合（后端会自行保留）
   memberManualIds.value = collaborators.value
-    .filter((m: any) => !m.from_subtask)
+    .filter((m: any) => !m.from_subtask && !m.is_owner)
     .map((m: any) => Number(m.user_id))
     .filter(Boolean)
   memberToAdd.value = []
@@ -936,7 +949,10 @@ async function loadMemberCandidates() {
 async function saveMembers() {
   busy.value = 'member'
   try {
-    const ids = [...new Set([...memberManualIds.value, ...memberToAdd.value])]
+    // 步骤派生的协作者也一并回传：后端已按"不可在此移除"保留它们，这里再显式带上，
+    // 避免"只想加一个协作人，原来的协作人却被整体设置删掉"（本 bug 的回归保障）
+    const derivedIds = memberFromSubtask.value.map((m: any) => Number(m.user_id)).filter(Boolean)
+    const ids = [...new Set([...derivedIds, ...memberManualIds.value, ...memberToAdd.value])]
     await put(`/tasks/${task.value.id}/members`, { user_ids: ids })
     ElMessage.success('协作人已更新')
     memberGuard.closeSilently()
@@ -1817,6 +1833,11 @@ async function doConvert() {
 
   .tag-av {
     margin-right: 2px;
+  }
+
+  .tag-role {
+    margin-left: 4px;
+    color: var(--el-text-color-secondary, #909399);
   }
 }
 

@@ -292,3 +292,72 @@ def test_removed_collaborator_stops_receiving_notifications(b3):
     # "新进展"这条通知没有发给 bob
     recent = [r for r in logs if "进展" in (r.title or "") or "新进展" in (r.title or "")]
     assert all(r.recipient_id != bob for r in recent), [r.recipient_id for r in recent]
+
+
+# ====================================================================== 8. 编辑协作人不得误删步骤派生的协作者（回归）
+def test_set_members_add_new_keeps_subtask_derived_collaborator(b3):
+    """**回归**：在「编辑协作人」里只添加一个新人，不能把原有「来自步骤指派」的协作人删掉。
+
+    旧实现：前端保存时只回传「手动列表 + 新增」，后端 `set_members` 按整表差集删除
+    未出现的人（只保留主责人），于是 `from_subtask` 的协作者被一并清掉。
+    """
+    tid = _create(b3)["id"]
+    bob, admin = b3.users["bob"]["id"], b3.users["admin"]["id"]
+    _sub(b3, tid, [bob])  # bob 由步骤指派派生
+
+    # 模拟旧前端只传「新增的 admin」，不带 bob
+    api_ok(
+        b3.client().put(f"{BASE}/tasks/{tid}/members", json={"user_ids": [admin]}, headers=b3.headers("alice"))
+    )
+    d = _detail(b3, tid)
+    by_id = {int(m["user_id"]): m for m in d["members_detail"]["collaborators"]}
+    assert bob in by_id and by_id[bob]["from_subtask"] is True, "步骤派生的原有协作者不能被误删"
+    assert admin in by_id and by_id[admin]["from_subtask"] is False, "新增的手动协作人应加入"
+
+
+def test_set_members_empty_keeps_subtask_derived_collaborator(b3):
+    """传空列表 / 只传手动子集：步骤派生成员仍保留（主责人同理）。"""
+    tid = _create(b3)["id"]
+    bob = b3.users["bob"]["id"]
+    _sub(b3, tid, [bob])
+
+    api_ok(b3.client().put(f"{BASE}/tasks/{tid}/members", json={"user_ids": []}, headers=b3.headers("alice")))
+    ids = _collab_ids(b3, tid)
+    assert bob in ids, "步骤派生的协作者只能通过改派步骤移出，不能被编辑协作人清空"
+
+
+def test_set_members_still_removes_manual_collaborator(b3):
+    """回归同时守住原有语义：手动添加的协作人仍可被「编辑协作者」移除。"""
+    tid = _create(b3)["id"]
+    bob, admin = b3.users["bob"]["id"], b3.users["admin"]["id"]
+    _sub(b3, tid, [bob])
+    api_ok(
+        b3.client().put(f"{BASE}/tasks/{tid}/members", json={"user_ids": [bob, admin]}, headers=b3.headers("alice"))
+    )
+    assert admin in _collab_ids(b3, tid)
+
+    # 前端保存时回传「派生 bob + 手动集合（已移除 admin）」
+    api_ok(
+        b3.client().put(f"{BASE}/tasks/{tid}/members", json={"user_ids": [bob]}, headers=b3.headers("alice"))
+    )
+    ids = _collab_ids(b3, tid)
+    assert bob in ids and admin not in ids, "手动协作人应能被正常移除"
+
+
+def test_set_members_with_derived_ids_no_activity_when_unchanged(b3):
+    """模拟新前端把派生成员一并回传：无变化时不产生重复活动记录（幂等）。"""
+    tid = _create(b3)["id"]
+    bob = b3.users["bob"]["id"]
+    _sub(b3, tid, [bob])
+    d0 = _detail(b3, tid)
+    master_id = d0["owner_id"]
+    before = len([a for a in d0["activity"] if a.get("action") == "member"])
+    api_ok(
+        b3.client().put(
+            f"{BASE}/tasks/{tid}/members",
+            json={"user_ids": [bob, master_id]},
+            headers=b3.headers("alice"),
+        )
+    )
+    after = len([a for a in _detail(b3, tid)["activity"] if a.get("action") == "member"])
+    assert after == before

@@ -117,7 +117,7 @@
       </el-form-item>
 
       <!-- ④ 我怎么跟进 -->
-      <el-form-item label="由我负责">
+      <el-form-item label="由我负责处理">
         <el-switch v-model="form.receive_by_self" />
         <span class="form-hint inline-hint">
           {{ form.receive_by_self ? '创建即接收（默认，适合自己发现的问题）' : '不接收，进入「待接收」等运维认领' }}

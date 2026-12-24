@@ -161,3 +161,46 @@ def test_first_progress_record_holds_problem_description(b3):
     progs = task["progress"]
     assert progs and progs[0]["action"] == "process"
     assert progs[0]["content"] == "昨日交易明细表数据未更新"
+
+
+# ====================================================================== 专项任务：建单即自行处理 / 指派他人（v1.19）
+def test_project_receive_by_self_default_true(b3):
+    """新建专项任务默认「由我负责处理」→ received 且 received_by=创建人。"""
+    task = _create(b3, task_type="project", category_id=b3.categories["project_other"])
+    assert task["status"] == "received"
+    assert task["received_by"] == b3.users["alice"]["id"]
+    assert task["received_at"], "接收时间应随创建写入"
+    assert task["assignee_id"] is None
+
+
+def test_project_receive_by_self_false_goes_pending_receive(b3):
+    task = _create(b3, task_type="project", category_id=b3.categories["project_other"], receive_by_self=False)
+    assert task["status"] == "pending_receive"
+    assert task["received_by"] is None
+    assert task["received_at"] is None
+
+
+def test_project_assign_to_self_goes_processing(b3):
+    task = _create(
+        b3,
+        task_type="project",
+        category_id=b3.categories["project_other"],
+        assignee_id=b3.users["alice"]["id"],
+    )
+    assert task["status"] == "processing"
+    assert task["assignee_id"] == b3.users["alice"]["id"]
+    assert task["assigned_at"]
+
+
+def test_project_assign_to_other_goes_assigned(b3):
+    """新建专项任务指派他人 → assigned、处理人进协作者、落 received_by=创建人。"""
+    task = _create(
+        b3,
+        task_type="project",
+        category_id=b3.categories["project_other"],
+        assignee_id=b3.users["bob"]["id"],
+    )
+    assert task["status"] == "assigned"
+    assert task["received_by"] == b3.users["alice"]["id"]
+    assert task["assignee_id"] == b3.users["bob"]["id"]
+    assert b3.users["bob"]["id"] in [m["user_id"] for m in task["members"]]

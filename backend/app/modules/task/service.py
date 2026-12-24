@@ -1923,12 +1923,12 @@ def create_task(
 ) -> Task:
     """建任务（docs/18 §4.2 / §6.5，分类改造见 docs/22 §4.4）。
 
-    **「谁创建谁负责」（D5）**：
+    **「谁创建谁负责」（D5，ops 与 project 两类任务统一）**：
     - `receive_by_self=True`（默认）→ 创建人即接收人，初始 `received`；
-      若同时 `assignee_id` 指定：自己 → 直接 `processing`；他人 → 直接 `assigned`；
-    - `receive_by_self=False` → `pending_receive`（代录待认领，仅 ops）。
-
-    `task_type=project` 仍走旧逻辑（status 默认 open）。
+      若同时 `assignee_id` 指定：自己 → 直接 `processing`；他人 → 直接 `assigned`
+      （处理人自动加协作者并收到派发通知）；
+    - `receive_by_self=False` → `pending_receive`（代录待认领）。
+    - 仅当调用方**显式传入 `status`**（老调用方兼容）时不按上述口径改写状态。
 
     **任务分类（docs/22 §4.4）**：
     - `category_id` 校验三项：存在（否则 422 `CATEGORY_NOT_FOUND`）、启用（422 `CATEGORY_DISABLED`）、
@@ -1956,6 +1956,7 @@ def create_task(
     # `receive_by_self=True` → 直接 `received`；否则 `pending_receive` 等人认领。
     _LEGACY_STATUS_ALIAS = {"open": TASK_STATUS_PENDING_RECEIVE, "draft": TASK_STATUS_PENDING_RECEIVE,
                             "in_progress": TASK_STATUS_PROCESSING, "pending": TASK_STATUS_PROCESSING}
+    explicit_status = status is not None
     if status is not None:
         # 兼容老前端/老调用方仍传旧 6 态：**显式映射**到 7 态，而不是让任务卡在 `open`
         # （否则建出来的任务不属于任何合法状态，后续所有流转都会 INVALID_TRANSITION）
@@ -2029,13 +2030,10 @@ def create_task(
         db.flush()
         _mark_alert_tasked(db, from_alert_id, row.id)
 
-    # 运维任务（D13）：不再生成 Markdown 正文，问题描述落到结构化字段 + 首条处理记录
-    # 分类模板正文（docs/22 §4.4）：ops 任务**合并进问题描述**（description 为空则直接用渲染结果，
-    # 否则 description + "\n\n" + 渲染正文，保住用户手写内容在前）；project 任务作为 content_md 初值。
-    problem = (description or "").strip()
-    if is_ops:
-        now = now_utc()
-        row.due_at = due_at or default_due_at()
+    # 「谁创建谁负责 / 建单即指派」（D5）：ops 与 project 两类任务同一口径。
+    # 仅显式传入 status 的老调用方（历史专项任务传 open/draft）保留其状态映射结果。
+    now = now_utc()
+    if is_ops or not explicit_status:
         if receive_by_self:
             row.received_by = user.id
             row.received_at = now
@@ -2047,12 +2045,20 @@ def create_task(
                 row.status = TASK_STATUS_RECEIVED
         else:
             row.status = TASK_STATUS_PENDING_RECEIVE
+    # 指派给他人：自动加入协作者（否则对方看不到任务，也收不到下方派发通知）
+    if assignee_id and int(assignee_id) != int(user.id):
+        _insert_members(db, row.id, [int(assignee_id)], role=MEMBER_ROLE_COLLABORATOR)
+
+    # 运维任务（D13）：不再生成 Markdown 正文，问题描述落到结构化字段 + 首条处理记录
+    # 分类模板正文（docs/22 §4.4）：ops 任务**合并进问题描述**（description 为空则直接用渲染结果，
+    # 否则 description + "\n\n" + 渲染正文，保住用户手写内容在前）；project 任务作为 content_md 初值。
+    problem = (description or "").strip()
+    if is_ops:
+        row.due_at = due_at or default_due_at()
         problem = _merge_problem_with_template(problem, template_text)
         if problem:
             # 兼容只读旧字段：问题描述即纯文本，不渲染 Markdown 模板（content_md 与处理记录同源）
             row.content_md = problem
-        if assignee_id and int(assignee_id) != int(user.id):
-            _insert_members(db, row.id, [int(assignee_id)], role=MEMBER_ROLE_COLLABORATOR)
         # 问题描述附件（建单上传，独立于处理记录，§13.2 / v1.8 附件化：≤10 个，不限图片）
         for fid in _assert_files_attachable(db, file_ids, limit=MAX_TASK_ATTACHMENTS, label="问题描述"):
             _attach_file_to_task(db, fid, row.id, user.id)
@@ -2539,6 +2545,10 @@ def set_members(
     规则：
     - **保留 `owner` 角色的成员**（主责人不能通过"编辑协作者"被顺手删掉）；
       若 `task.owner_id` 不在传入列表里，会被**自动保留**并在返回值中体现；
+    - **保留「来自步骤指派」的成员**（被指派到任一实施步骤的人，`from_subtask`）：
+      这类协作人的来源是子任务指派，前端「编辑协作人」里也只读展示、不可移除
+      （要减少请到「实施步骤」里改派）。此前这里按整表差集把它们一起删掉，
+      导致"只想加一个协作人，原来的协作人却全没了"（前端保存时只回传手动列表 + 新增）。
     - **保留操作人自己**吗？不保留——用户有权限把自己移出协作者（"我不想再跟这张单了"），
       但创建人/责任人不在此列（他们本来就不只靠 `task_member` 才可见）；
     - 新增的人发通知（"你被加入任务"），被移除的人发通知（"你已被移出任务"）；
@@ -2555,8 +2565,9 @@ def set_members(
     owners = {int(r.user_id) for r in rows if r.role == MEMBER_ROLE_OWNER}
     if row.owner_id:
         owners.add(int(row.owner_id))
-    # 主责人不可被"编辑协作者"移除
-    keep = want | owners
+    # 主责人不可被"编辑协作者"移除；步骤派生的协作人同理（只能改派步骤移出）
+    derived = _subtask_assignee_ids(db, task_id)
+    keep = want | owners | derived
     if len(keep) > MAX_COLLABORATORS:
         raise validation_error(f"协作人最多 {MAX_COLLABORATORS} 人", {"max": MAX_COLLABORATORS})
     to_add = sorted(keep - current)
