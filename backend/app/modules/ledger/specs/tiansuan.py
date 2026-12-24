@@ -17,7 +17,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Index, String
+from sqlalchemy import BigInteger, DateTime, Index, String, Text
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.timeutil import now_utc
@@ -32,6 +33,12 @@ TIANSUAN_LINK_TABLE = "ledger_tiansuan_task"
 
 #: 单条台账最多挂几个任务（与下发台账同口径 = 10；属于 spec 不属于全局常量）
 TIANSUAN_TASK_LIMIT = 10
+
+#: 长文本列类型：MySQL 用 LONGTEXT（4GB），SQLite（测试）落 TEXT
+_LONG_TEXT = Text().with_variant(LONGTEXT(), "mysql")
+#: 长文本应用层上限：按 utf8mb4 最坏 4 字节/字估算约 4MB，远低于 MySQL LONGTEXT 与
+#: 默认 max_allowed_packet（64MB），同时足以承接 Excel 单元格上限（32767 字）与长文本粘贴
+_LONG_TEXT_MAX_LEN = 1_000_000
 
 
 class TiansuanLedger(LedgerBase):
@@ -49,8 +56,8 @@ class TiansuanLedger(LedgerBase):
     involved_unit: Mapped[str] = mapped_column(String(255), nullable=False)
     #: 工作内容（多行文本）
     work_content: Mapped[str] = mapped_column(String(2000), nullable=False)
-    #: 涉及资源（多行文本内容）
-    involved_resources: Mapped[str] = mapped_column(String(2000), nullable=False)
+    #: 涉及资源（多行文本内容，LONGTEXT；迁移 0031）
+    involved_resources: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
     #: 资源数量
     resource_count: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     #: 退回数量
@@ -65,8 +72,8 @@ class TiansuanLedger(LedgerBase):
     applicant: Mapped[str] = mapped_column(String(128), nullable=False)
     #: 审核人
     reviewer: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    #: 备注
-    remark: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    #: 备注（LONGTEXT；迁移 0031）
+    remark: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
 
 
 class TiansuanLedgerTask(Base):
@@ -116,7 +123,7 @@ TIANSUAN_FIELDS = (
         "涉及资源",
         "text",
         required=True,
-        max_len=2000,
+        max_len=_LONG_TEXT_MAX_LEN,
         filterable=False,
         searchable=True,
         hint="多行填写涉及的数据资源（库表 / 接口 / 看板等），每行一项",
@@ -192,7 +199,7 @@ TIANSUAN_FIELDS = (
         searchable=True,
         hint="审核本次申请的人员姓名",
     ),
-    FieldDef("remark", "备注", "text", max_len=2000, filterable=False, searchable=True),
+    FieldDef("remark", "备注", "text", max_len=_LONG_TEXT_MAX_LEN, filterable=False, searchable=True),
     # ⚠️ 派生列：导出写 =HYPERLINK(...) 多行，导入时显式忽略
     FieldDef(
         "tasks",

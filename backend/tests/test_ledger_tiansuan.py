@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import sys
 from datetime import date
@@ -28,7 +29,7 @@ from app.modules.ledger import excel  # noqa: E402
 from app.modules.ledger import service_base as svc  # noqa: E402
 from app.modules.ledger.import_adapter import build_import_template  # noqa: E402
 from app.modules.ledger.spec import get_spec  # noqa: E402
-from app.modules.ledger.specs.tiansuan import TIANSUAN_SPEC  # noqa: E402
+from app.modules.ledger.specs.tiansuan import TIANSUAN_SPEC, TiansuanLedger  # noqa: E402
 from app.modules.task.models import Task, TaskCategory  # noqa: E402
 
 
@@ -267,3 +268,57 @@ class TestTiansuanExcel:
         assert "授权时间" in headers
         assert "关联任务名称" not in headers  # 派生列不参与导入
         assert "关联任务名称*" not in headers
+
+
+# ====================================================================== 5. 长文本列（迁移 0031）
+MIGRATION_0031_PATH = Path(__file__).resolve().parent.parent / "migrations" / "versions" / "0031_ledger_tiansuan_long_text_cols.py"
+
+
+class TestTiansuanLongText:
+    def test_long_text_fields_are_longtext(self):
+        """涉及资源 / 备注 两列：模型为 MySQL LONGTEXT（SQLite 落 TEXT），应用层上限 1_000_000。"""
+        from sqlalchemy import Text
+        from sqlalchemy.dialects import mysql
+        from sqlalchemy.dialects.sqlite import dialect as sqlite_dialect
+
+        from app.modules.ledger.import_service import parse_cell
+
+        long_text = "A" * 10000
+        for key in ("involved_resources", "remark"):
+            f = TIANSUAN_SPEC.field_map[key]
+            assert f.max_len == 1_000_000, f"{key} max_len 应放宽到 1_000_000"
+            col_type = TiansuanLedger.__table__.c[key].type
+            assert isinstance(col_type, Text), f"{key} 列必须是长文本类型"
+            assert col_type.compile(dialect=mysql.dialect()) == "LONGTEXT"
+            assert col_type.compile(dialect=sqlite_dialect()) == "TEXT"
+            assert parse_cell(f, long_text) == long_text  # 导入解析：10000 字通过
+            with pytest.raises(AppError) as ei:
+                parse_cell(f, "A" * 1_000_001)
+            assert ei.value.status_code == 422 and "超长" in str(ei.value)
+
+    def test_non_long_text_fields_unchanged(self):
+        assert TIANSUAN_SPEC.field_map["work_content"].max_len == 2000
+        assert TIANSUAN_SPEC.field_map["involved_unit"].max_len == 255
+        assert TIANSUAN_SPEC.field_map["applicant"].max_len == 128
+
+    def test_migration_0031_chain_and_sqlite_noop(self):
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+        from sqlalchemy import create_engine
+        from sqlalchemy.pool import StaticPool
+
+        spec = importlib.util.spec_from_file_location("mig_0031_ledger_tiansuan_long_text_cols", MIGRATION_0031_PATH)
+        m = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(m)
+        assert m.revision == "0031_ledger_tiansuan_long_text_cols"
+        assert m.down_revision == "0030_erratum_long_text_cols"
+        assert {c for c, *_ in m.COLUMNS} == {"involved_resources", "remark"}
+
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        with engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                m.upgrade()
+                m.downgrade()
+        engine.dispose()
