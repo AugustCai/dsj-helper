@@ -290,6 +290,18 @@ def report_plain(
     return service.plain_payload(db, current, report_id)
 
 
+@router.get("/reports/{report_id}/qrcode")
+def report_qrcode(
+    report_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page(REPORT_PAGE)),
+) -> dict[str, Any]:
+    """「生成二维码」：把周报纯文本全文编成二维码，返回文本 + 内联 SVG（扫码直接看纯文本）。"""
+    from app.modules.report import share
+
+    return share.qrcode_payload(db, current, report_id)
+
+
 @router.put("/reports/{report_id}/content")
 def update_report_content(
     report_id: int,
@@ -449,7 +461,7 @@ def preview_template(
         # 旧变量兼容
         "done_tasks": sections["done_summary"],
         "ai_summary": sections["weekly_summary"],
-        "pain_points": placeholders.PAIN_POINTS_DEFAULT,
+        "pain_points": sections.get("pain_points") or placeholders.PAIN_POINTS_DEFAULT,
         "task_total": counts["task_total"],
         "task_done": counts["task_done"],
         "task_carry": counts["task_carry"],

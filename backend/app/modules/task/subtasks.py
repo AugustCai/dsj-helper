@@ -584,6 +584,19 @@ _SUBTASK_STATUS_LABELS = {
     SUBTASK_STATUS_CANCELED: "已取消",
 }
 
+#: 子任务状态机（任务详情优化）：
+#: - 未开始 → 进行中（开始）/ 已完成（兼容老接口直接勾完成）/ 已取消
+#: - 进行中 → 已完成 / 已取消
+#: - 已完成 → 进行中（任务可能重新开始）/ 已取消
+#: - 已取消 → 进行中（取消后可重新开始，避免误点取消无法恢复）
+#: 非法跳转一律 409 INVALID_TRANSITION，避免前端/脚本把状态改成"倒流"或跳过必要环节。
+SUBTASK_STATUS_TRANSITIONS: dict[str, set[str]] = {
+    SUBTASK_STATUS_TODO: {SUBTASK_STATUS_DOING, SUBTASK_STATUS_DONE, SUBTASK_STATUS_CANCELED},
+    SUBTASK_STATUS_DOING: {SUBTASK_STATUS_DONE, SUBTASK_STATUS_CANCELED},
+    SUBTASK_STATUS_DONE: {SUBTASK_STATUS_DOING, SUBTASK_STATUS_CANCELED},
+    SUBTASK_STATUS_CANCELED: {SUBTASK_STATUS_DOING},
+}
+
 
 def _diff_note(old: str | None, new: str | None) -> str:
     """备注变更的一句话描述：简短直接把内容贴出来，太长只标"已修改"。"""
@@ -775,6 +788,14 @@ def update_subtask(
         if status not in SUBTASK_STATUSES:
             raise validation_error(f"非法步骤状态：{status}")
         if status != row.status:
+            allowed = SUBTASK_STATUS_TRANSITIONS.get(row.status, set())
+            if status not in allowed:
+                raise conflict(
+                    "INVALID_TRANSITION",
+                    f"步骤状态不能从「{_SUBTASK_STATUS_LABELS.get(row.status, row.status)}」直接变为"
+                    f"「{_SUBTASK_STATUS_LABELS.get(status, status)}」",
+                    {"from": row.status, "to": status, "allowed": sorted(allowed)},
+                )
             change_parts.append(f"步骤状态 {_SUBTASK_STATUS_LABELS.get(row.status, row.status)} → {_SUBTASK_STATUS_LABELS.get(status, status)}")
             row.status = status
             row.finished_at = now_utc() if status == SUBTASK_STATUS_DONE else None

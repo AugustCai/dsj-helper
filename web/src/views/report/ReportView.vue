@@ -152,6 +152,15 @@
               <el-button v-if="!editing" size="small" type="primary" plain :icon="DocumentCopy" :loading="copying" @click="copyAll">
                 复制全文
               </el-button>
+              <el-button
+                v-if="!editing && current.content_md"
+                size="small"
+                :icon="Share"
+                :loading="qrcodeLoading"
+                @click="openQrcode"
+              >
+                二维码
+              </el-button>
               <el-dropdown v-if="!editing && current.content_md" trigger="click" @command="doExport">
                 <el-button size="small" :icon="Download">
                   导出 <el-icon style="margin-left: 2px"><ArrowDown /></el-icon>
@@ -204,7 +213,7 @@
           <!-- 编辑模式 -->
           <div v-else-if="editing" class="detail-body">
             <div class="edit-tip text-3">
-              按章节填写（推荐）：日期与三段正文由系统按任务自动生成，可以逐段修改；只有「难题与痛点」需要你确认。
+              按章节填写（推荐）：日期与正文四段都由系统按任务自动生成（「难题与痛点」取耗时较长任务的最后处理记录），可以逐段修改。
               <el-button link type="primary" size="small" @click="toggleSource">
                 {{ sourceMode ? '切换为按章节填写' : '切换为源码编辑' }}
               </el-button>
@@ -239,7 +248,7 @@
               <div class="section-block">
                 <div class="sb-title">
                   本周工作中遇到的难题与痛点 <span class="req">*</span>
-                  <span class="text-3 req-help">无难题时保留「无」即可</span>
+                  <span class="text-3 req-help">系统自动取耗时较长任务的最后处理记录，可改</span>
                 </div>
                 <el-input v-model="form.pain_points" type="textarea" :rows="3" />
               </div>
@@ -320,11 +329,28 @@
       </el-alert>
       <el-input v-model="manualCopyText" type="textarea" :rows="16" readonly />
     </el-dialog>
+
+    <!-- 周报二维码：内容就是周报纯文本全文，扫码直接显示文字（不是网页） -->
+    <el-dialog v-model="qrVisible" title="周报二维码" width="440px">
+      <div v-if="qr" class="qr-wrap">
+        <div class="qr-img" v-html="qr.svg" />
+        <div class="qr-title">{{ qr.title }}</div>
+        <div class="qr-tip text-3">
+          手机扫码直接显示周报纯文本全文（{{ qr.bytes }} / {{ qr.capacity }} 字节）
+        </div>
+        <el-input :model-value="qr.text" type="textarea" :rows="5" readonly class="qr-text" />
+        <div class="qr-ops">
+          <el-button size="small" :icon="DocumentCopy" @click="copyQrText">复制文本</el-button>
+          <el-button size="small" :icon="Download" @click="downloadQrSvg">下载二维码</el-button>
+        </div>
+      </div>
+      <el-skeleton v-else :rows="6" animated />
+    </el-dialog>
   </PageContainer>
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowLeft, DocumentCopy, Download, Edit, Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowLeft, DocumentCopy, Download, Edit, Plus, Refresh, Share } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -337,6 +363,7 @@ import {
   fetchJobs,
   fetchPlain,
   fetchReport,
+  fetchReportQrcode,
   fetchReports,
   fetchSchedule,
   plainFromMd,
@@ -345,6 +372,7 @@ import {
   updateReportContent,
   type Report,
   type ReportJob,
+  type ReportQrcode,
   type ReportScheduleInfo,
 } from '@/api/report'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -424,6 +452,11 @@ const jobDrawer = ref(false)
 const jobDetail = ref<ReportJob | null>(null)
 const manualCopyVisible = ref(false)
 const manualCopyText = ref('')
+
+// ---- 二维码（扫码看周报全文）
+const qrVisible = ref(false)
+const qrcodeLoading = ref(false)
+const qr = ref<ReportQrcode | null>(null)
 
 /* ------------------------------------------------------------------ 工具 */
 function statusMeta(r: Report) {
@@ -693,6 +726,43 @@ async function copyAll() {
   } finally {
     copying.value = false
   }
+}
+
+/* ------------------------------------------------------------------ 二维码 */
+async function openQrcode() {
+  if (!current.value) return
+  qrVisible.value = true
+  qrcodeLoading.value = true
+  qr.value = null
+  try {
+    qr.value = await fetchReportQrcode(current.value.id)
+  } catch {
+    // 拦截器已提示
+    qrVisible.value = false
+  } finally {
+    qrcodeLoading.value = false
+  }
+}
+
+async function copyQrText() {
+  if (!qr.value) return
+  const channel = await copyText(qr.value.text)
+  if (channel === 'failed') {
+    manualCopyText.value = qr.value.text
+    manualCopyVisible.value = true
+    return
+  }
+  ElMessage.success('周报文本已复制')
+}
+
+function downloadQrSvg() {
+  if (!qr.value) return
+  const blob = new Blob([qr.value.svg], { type: 'image/svg+xml;charset=utf-8' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = `${qr.value.title || '周报'}-二维码.svg`
+  a.click()
+  URL.revokeObjectURL(a.href)
 }
 
 /* ------------------------------------------------------------------ 导出 */
@@ -983,5 +1053,43 @@ onUnmounted(() => {
 }
 .job-detail-head {
   font-size: 12px;
+}
+.qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.qr-img {
+  width: 240px;
+  height: 240px;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  :deep(svg) {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+}
+.qr-title {
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+}
+.qr-tip {
+  font-size: 12px;
+}
+.qr-text {
+  width: 100%;
+  :deep(textarea) {
+    font-size: 12px;
+    line-height: 1.6;
+  }
+}
+.qr-ops {
+  display: flex;
+  gap: 8px;
 }
 </style>

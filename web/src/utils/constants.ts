@@ -424,9 +424,9 @@ export const REPORT_SECTIONS: { key: string; title: string; source: string; requ
   {
     key: 'pain_points',
     title: '本周工作中遇到的难题与痛点',
-    source: 'user',
+    source: 'system',
     required: true,
-    help: '带 * 必填；本周无难题时保留默认「无」即可',
+    help: '系统自动取耗时较长任务（历时 ≥ 3 天或处理记录 ≥ 5 条）的最后一条处理记录；无符合条件的任务时为「无」，可改',
   },
 ]
 

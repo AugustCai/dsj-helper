@@ -250,6 +250,15 @@
     **没有步骤时保留整单派发**（兜底"一个人干完"的简单单子）；**步骤全取消 = 视同没有步骤**。
     列表/详情返回 `has_subtasks`，前端据此隐藏「派发」并提示"去步骤里指派"。
     批量派发同样生效（`batch_precheck` 里全部有子任务时剔除 assign；执行时逐条拒绝但单条失败）。
+  - **子任务状态按钮化 + 状态机（任务详情优化）**：`TaskSubtaskPanel` **不再提供状态下拉框 / 完成勾选框**，
+    改为按当前状态只显示推进按钮：`todo` → 「开始」(doing)、`doing` → 「完成」(done)、
+    `done`/`canceled` → 「重新开始」(doing)；任何未取消状态可「取消」(canceled，二次确认)。
+    后端 `subtasks.SUBTASK_STATUS_TRANSITIONS` 校验跳转（`todo→{doing,done,canceled}`、`doing→{done,canceled}`、
+    `done→{doing,canceled}`、`canceled→{doing}`；`todo→done` 保留兼容老接口），非法跳转 **409 `INVALID_TRANSITION`**；
+    `done→doing` 会清空 `finished_at` 并触发 `_auto_advance_main`（主任务回到处理中）。
+  - **处理记录简化版（任务详情优化）**：`TaskProgressList` 默认只展示**重要记录**——带附件（上传文档）、
+    手工「添加处理记录」、含备注的步骤记录、问题描述修改、主任务流转动作；过滤 `【自动流转】`（子任务状态变化）、
+    `【实施步骤】` 的状态变更 / AI 拆解 / 指派、`action='assign'`（派发/指派）。顶部显示隐藏条数并可一键「查看全部」。
   - **内置角色可编辑（v2.5）**：`admin/leader/operator` 的**名称/说明/数据范围可以改**，
     只有 `code` 不可改。前端 `roleRules.code` 的"内置标识"校验**必须只在新建时生效**
     （`if (roleEditing.value) return cb()`）——无条件拦会让用户根本改不了内置角色（真实踩到）。
@@ -271,7 +280,9 @@
   - **重新生成不会再入队一次**：已 `queued` → 复用；`running` → 置 `rerun_requested`，本轮结束后立刻再排一次
     （既不浪费运行、也不静默吞掉用户的点击）；`success/failed` → 重新置 queued。
   - **正文由模板渲染，AI 只写「本周工作总结」一段**：`工作周报日期`（`period_label()` 中文周次）/
-    `本周完成工作`（`render_done_table()`）系统给；`下周工作计划` 留空待填；`难题与痛点` **默认「无」且不强校验**。
+    `本周完成工作`（`render_done_table()`）系统给；`下周工作计划` 留空待填；
+    `难题与痛点` **系统自动生成**（`narrative.build_pain_points()`：取"做了很久的任务"——历时 ≥ 3 天或处理记录 ≥ 5 条——
+    的**最后一条处理记录内容**，最多 3 条；没有符合条件的任务退回「无」，**不强校验**、本人可改）。
     AI 失败时其余四节仍完整（只该节是占位句）——**不能让 AI 挂掉导致整份周报失败**。
   - **中文周次**：`period_label.py` 按**周内周四**判月（`11-30~12-06` = 十二月第一周），
     按周一/周日判会出现"同月两个第一周"。前端、AI 提示词、导出文件名**全部用它**。
@@ -282,6 +293,14 @@
   - **整篇复制 = 纯文本**：服务端 `render_text.markdown_to_plain()` 单点实现（前端那份 `simpleMarkdown` 是渲染 HTML 用的，不能复用）；
     前端只做 `navigator.clipboard` → `execCommand` → 手动复制框三级降级（**内网 HTTP 下 clipboard API 不可用**，
     全站统一 `web/src/utils/clipboard.ts` 的 `copyText()`）。
+  - **周报二维码（扫码看纯文本全文，不是网页）**：`GET /reports/{id}/qrcode`（登录 + 可见性）返回
+    `{report_id, title, text, bytes, capacity, svg}`；`text` = `markdown_to_plain(正文)` 的**周报纯文本全文**，
+    二维码编码的正是 `text`（**不是链接/网页**；旧的 `/api/v1/public/reports/{token}` 免登录只读页已移除）。
+    纠错等级 **L**（版本 40 上限 2953 字节 UTF-8，`capacity_bytes("L")`，约 900+ 汉字）；**超长返回 422 明确提示、绝不截断**；
+    生成中返回 409 `REPORT_NOT_READY`。不落库：周报编辑后重新打开二维码即最新内容。
+    `report/share.py` 只保留 `qrcode_payload()`；QR 编码器 `report/qrcode_svg.py` 是**纯 Python 实现**
+    （离线环境没有 `qrcode`/`segno`/Pillow 依赖），byte 模式 + 自动版本 1~40 + 8 掩码罚分选优 + SVG 输出，
+    `svg_for_text` 默认 L；改它必须保持能被手机扫码识别（`tests/test_report_share_qrcode.py` 守）。
   - **⚠️ ORM 陷阱（本轮真实踩到）**：`generate_one()` 内部多次 `db.commit()`，`claim_one()` 提交后若继续持有旧 `row` 快照，
     会被后续 flush 把 `period_label/title/done_count` 刷回 NULL/0，**表现为"正文齐全但完成数为 0"**。
     处置：① `claim_one()` 提交后重新取行；② `mark_success()` 把这三个字段**与正文同一事务**写入；

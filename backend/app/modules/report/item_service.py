@@ -149,6 +149,24 @@ def collect_my_week_tasks(db: Session, user_id: int, period_start: date, period_
     cat_map = _category_map(db, [getattr(t, "category_id", None) for t in tasks])
     mine_progress = {tid: progress_by_task.get(tid, []) for tid in task_ids}
     project_names = _project_names(db, tasks)
+    # 全量处理记录（不只本周、不只本人）：给「难题与痛点」取"做了很久的任务的最后一条处理记录"
+    all_logs_by_task: dict[int, list[Any]] = {}
+    if has_table(db, "task_progress"):
+        try:
+            all_rows = (
+                db.execute(
+                    select(TaskProgress)
+                    .where(TaskProgress.task_id.in_(task_ids))
+                    .order_by(TaskProgress.created_at.asc(), TaskProgress.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            for r in all_rows:
+                all_logs_by_task.setdefault(int(r.task_id), []).append(r)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("周报取数：任务全量处理记录读取失败（%s）", exc)
+    now = now_utc()
 
     items: list[dict[str, Any]] = []
     for t in tasks:
@@ -161,6 +179,7 @@ def collect_my_week_tasks(db: Session, user_id: int, period_start: date, period_
             if not _is_directly_responsible(t, user_id):
                 continue
         logs = sorted(mine_progress.get(tid, []), key=lambda r: getattr(r, "created_at", now_utc()))
+        all_logs = all_logs_by_task.get(tid, [])
         project_id = getattr(t, "project_id", None)
         items.append(
             {
@@ -184,6 +203,10 @@ def collect_my_week_tasks(db: Session, user_id: int, period_start: date, period_
                 "result_at": result_at,
                 "hours": round(len(logs) * HOURS_PER_PROGRESS, 1) if logs else None,
                 "progress_summary": _summarize(logs),
+                # 供「难题与痛点」自动生成：耗时长的任务 + 它最后一条处理记录（2026-12-25）
+                "duration_days": _duration_days(t, now=now),
+                "progress_count": len(all_logs),
+                "last_progress": _last_progress_text(all_logs),
                 "_sort": (
                     PRIORITY_RANK.get(getattr(t, "priority", None) or "P3", 9),
                     0 if outcome else 1,
@@ -356,6 +379,38 @@ def _summarize(logs: list[Any], limit: int = 3) -> str | None:
         if plain:
             texts.append(plain if len(plain) <= 120 else plain[:120] + "…")
     return "；".join(texts) if texts else None
+
+
+#: 系统自动产生的记录前缀（不是人工处理内容），取"最后一条处理记录"时跳过：
+#: `【自动流转】` = 子任务状态变化触发的自动推进；`【实施步骤】` = 子任务新增/修改/指派等动作
+_SYSTEM_PROGRESS_PREFIXES = ("【自动流转】", "【实施步骤】")
+
+
+def _duration_days(task: Any, *, now: datetime | None = None) -> float:
+    """任务历时（天）：创建 → 关闭 / 提交 / 当前。用于判定「做了很久的任务」。"""
+    created = getattr(task, "created_at", None)
+    if created is None:
+        return 0.0
+    end = getattr(task, "closed_at", None) or getattr(task, "submitted_at", None) or now or now_utc()
+    try:
+        return round(max((end - created).total_seconds() / 86400.0, 0.0), 1)
+    except Exception:  # noqa: BLE001 - 时间字段异常不影响周报
+        return 0.0
+
+
+def _last_progress_text(logs: list[Any], limit: int = 120) -> str | None:
+    """任务**最后一条**处理记录的正文（纯文本、截断）；跳过空内容与系统记录（自动流转 / 实施步骤）。"""
+    from app.modules.report.render_text import markdown_to_plain
+
+    for row in reversed(logs):
+        raw = getattr(row, "content", None) or getattr(row, "note", None) or getattr(row, "summary", None) or ""
+        text = str(raw).strip()
+        if not text or text.startswith(_SYSTEM_PROGRESS_PREFIXES):
+            continue
+        plain = markdown_to_plain(text).strip()
+        if plain:
+            return plain if len(plain) <= limit else plain[: limit - 1] + "…"
+    return None
 
 
 # ====================================================================== 渲染表格

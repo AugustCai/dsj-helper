@@ -28,6 +28,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.core.logging import get_logger
+from app.modules.report import placeholders
 
 logger = get_logger(__name__)
 
@@ -35,6 +36,13 @@ URGENT_PRIORITIES = {"P1", "P2"}
 
 # 列表最多列几个任务标题（"等几项"之前）
 MAX_TITLES = 3
+
+# ---- 「难题与痛点」自动生成口径（2026-12-25 用户需求）----
+#: 判定「做了很久的任务」：任务历时 ≥ 3 天，或处理记录 ≥ 5 条（满足其一）
+LONG_TASK_MIN_DAYS = 3.0
+LONG_TASK_MIN_PROGRESS = 5
+#: 「难题与痛点」最多列几条任务
+MAX_PAIN_ITEMS = 3
 
 
 def _short(title: str | None, limit: int = 18) -> str:
@@ -243,13 +251,63 @@ def build_weekly_summary(items: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+# ====================================================================== 四、本周工作中遇到的难题与痛点
+def build_pain_points(items: list[dict[str, Any]]) -> str:
+    """「本周工作中遇到的难题与痛点」：**系统自动生成**（2026-12-25 用户需求）。
+
+    口径：挑出「做了很久的任务」（任务历时 ≥ `LONG_TASK_MIN_DAYS` 天，或处理记录 ≥
+    `LONG_TASK_MIN_PROGRESS` 条，满足其一），把**该任务最后一条处理记录的内容**填进来；
+    按历时 → 处理记录数倒序，最多 `MAX_PAIN_ITEMS` 条；同标题去重。
+
+    没有符合条件的任务（或这些任务都没有处理记录）→ 返回默认值「无」。
+    本人仍可在编辑器里改写（重新生成时保留人工版本）。
+    """
+    candidates: list[tuple[float, int, dict[str, Any], str]] = []
+    for it in items:
+        last = str(it.get("last_progress") or "").strip()
+        if not last:
+            continue
+        try:
+            days = float(it.get("duration_days") or 0)
+        except (TypeError, ValueError):
+            days = 0.0
+        try:
+            count = int(it.get("progress_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if days >= LONG_TASK_MIN_DAYS or count >= LONG_TASK_MIN_PROGRESS:
+            candidates.append((days, count, it, last))
+    if not candidates:
+        return placeholders.PAIN_POINTS_DEFAULT
+
+    candidates.sort(key=lambda x: (-x[0], -x[1], -(int(x[2].get("task_id") or 0))))
+    lines: list[str] = ["本周耗时较长的任务及最后处理记录："]
+    seen: set[str] = set()
+    for days, count, it, last in candidates:
+        title = _short(it.get("title")) or "未命名任务"
+        if title in seen:
+            continue
+        seen.add(title)
+        if days >= LONG_TASK_MIN_DAYS and count >= LONG_TASK_MIN_PROGRESS:
+            span = f"历时 {days:g} 天、处理记录 {count} 条"
+        elif days >= LONG_TASK_MIN_DAYS:
+            span = f"历时 {days:g} 天"
+        else:
+            span = f"处理记录 {count} 条"
+        lines.append(f"- 「{title}」{span}，最后处理记录：{last}")
+        if len(seen) >= MAX_PAIN_ITEMS:
+            break
+    return "\n".join(lines)
+
+
 # ====================================================================== 统一入口
 def build_sections(items: list[dict[str, Any]]) -> dict[str, str]:
-    """一次算出三段文本（供 `generate_one` 拼进模板变量）。"""
+    """一次算出四段文本（供 `generate_one` 拼进模板变量）。"""
     return {
         "done_summary": build_done_summary(items),
         "next_plan": build_next_plan(items),
         "weekly_summary": build_weekly_summary(items),
+        "pain_points": build_pain_points(items),
     }
 
 
@@ -257,6 +315,10 @@ __all__ = [
     "build_done_summary",
     "build_next_plan",
     "build_weekly_summary",
+    "build_pain_points",
     "build_sections",
     "URGENT_PRIORITIES",
+    "LONG_TASK_MIN_DAYS",
+    "LONG_TASK_MIN_PROGRESS",
+    "MAX_PAIN_ITEMS",
 ]

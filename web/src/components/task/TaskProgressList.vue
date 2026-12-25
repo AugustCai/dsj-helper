@@ -1,9 +1,22 @@
 <template>
   <!-- 运维任务「处理记录」时间线（docs/18 §13.3）：运维任务的核心内容载体 -->
   <div class="progress-list">
-    <el-empty v-if="!items.length" description="暂无处理记录" :image-size="60" />
+    <!--
+      简化版（任务详情优化）：默认只展示有实际内容的关键记录（添加处理记录 / 备注 / 上传文档 / 主任务流转），
+      过滤掉子任务状态变化、AI 拆解步骤、步骤编辑、指派等辅助记录；需要追溯时可一键展开全部。
+    -->
+    <div v-if="items.length" class="progress-toolbar">
+      <span class="progress-summary">
+        共 {{ items.length }} 条记录<template v-if="hiddenCount">，已隐藏 {{ hiddenCount }} 条状态变化 / 指派 / 拆解等辅助记录</template>
+      </span>
+      <el-button v-if="hiddenCount" link size="small" type="primary" @click="showAll = !showAll">
+        {{ showAll ? '仅看重要记录' : `查看全部 ${items.length} 条` }}
+      </el-button>
+    </div>
 
-    <div v-for="(rec, idx) in items" :key="rec.id" class="rec" :class="{ latest: idx === items.length - 1 }">
+    <el-empty v-if="!visibleItems.length" description="暂无处理记录" :image-size="60" />
+
+    <div v-for="(rec, idx) in visibleItems" :key="rec.id" class="rec" :class="{ latest: idx === visibleItems.length - 1 }">
       <div class="rec-head">
         <span class="rec-index">{{ idx + 1 }}</span>
         <span class="rec-time">{{ fmtTime(rec.created_at) }}</span>
@@ -32,6 +45,7 @@
 </template>
 
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import { fmtTime } from '@/utils/format'
 import AttachmentList, { type AttachmentFile } from '@/components/task/AttachmentList.vue'
 import { FLOW_ACTION_LABELS, TASK_STATUS } from '@/utils/constants'
@@ -107,6 +121,40 @@ function tagType(action: string) {
       return 'info'
   }
 }
+
+/* ------------------------------------------------ 处理记录「简化版」 */
+const showAll = ref(false)
+
+/**
+ * 是否为「重要记录」（简化版默认展示）：
+ * - **上传文档 / 附件**：任何带附件的记录都保留（含子任务里上传的附件）；
+ * - **添加处理记录**：手工补记的 `process` 记录（不含系统自动生成的【】前缀记录）；
+ * - **备注**：子任务里补充/修改/清空备注的记录；
+ * - **主任务流转**：接收 / 开始 / 提交 / 确认 / 打回 / 重开 / 撤销 / 停止 / 挂起 / 恢复等主流程动作；
+ * - **问题描述修改**：`【问题描述】…` 记录保留（属于正文重要变更）。
+ *
+ * 过滤掉（不重要、造成刷屏的辅助操作）：
+ * - 子任务状态变化（`【实施步骤】…步骤状态 待处理 → 进行中`）与子任务触发的自动流转（`【自动流转】…`）；
+ * - AI 拆解步骤（`【实施步骤】AI 拆分出 N 个步骤`）；
+ * - 步骤编辑（标题/说明/移除附件等无备注、无附件的变更）；
+ * - 指派（整单派发 `assign`、子任务指派给某人）。
+ */
+function isKeyRecord(rec: TaskProgressItem): boolean {
+  if (filesOf(rec).length) return true
+  const content = (rec.content || '').trim()
+  // 子任务触发的自动流转（主任务状态自动变化）：与「子任务状态变化」同类，简化版不展示
+  if (content.startsWith('【自动流转】')) return false
+  // 整单派发 / 子任务指派：辅助动作，简化版不展示
+  if (rec.action === 'assign') return false
+  if (rec.action !== 'process') return true
+  if (content.startsWith('【实施步骤】')) {
+    return /(补充了备注|修改了备注|清空了备注)/.test(content)
+  }
+  return true
+}
+
+const visibleItems = computed(() => (showAll.value ? props.items : props.items.filter(isKeyRecord)))
+const hiddenCount = computed(() => props.items.length - props.items.filter(isKeyRecord).length)
 </script>
 
 <style scoped>
@@ -114,6 +162,20 @@ function tagType(action: string) {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.progress-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.progress-summary {
+  line-height: 1.5;
 }
 
 .rec {

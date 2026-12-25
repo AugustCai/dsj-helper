@@ -230,3 +230,76 @@ def test_summary_running_section_dedupes():
     items = [_item("[验证] 附件留痕", progress=40) for _ in range(3)] + [_item("其他任务", progress=20)]
     text = build_weekly_summary(items)
     assert text.count("附件留痕」") <= 1, f"进行中列表也应按标题去重：{text}"
+
+
+# ====================================================================== 难题与痛点（2026-12-25 自动生成）
+def _pain_item(
+    title: str,
+    *,
+    days: float = 0,
+    count: int = 1,
+    last: str | None = None,
+    task_id: int = 1,
+) -> dict:
+    item = _item(title)
+    item.update({"task_id": task_id, "duration_days": days, "progress_count": count, "last_progress": last})
+    return item
+
+
+def test_pain_points_default_when_no_long_task():
+    """没有「做了很久」的任务 → 退回默认「无」。"""
+    from app.modules.report.narrative import build_pain_points
+
+    items = [_pain_item("短任务", days=0.5, count=1, last="已处理")]
+    assert build_pain_points(items) == "无"
+    assert build_pain_points([]) == "无"
+
+
+def test_pain_points_uses_last_progress_of_long_task():
+    """做了很久的任务（历时 ≥ 3 天）→ 填它最后一条处理记录的内容。"""
+    from app.modules.report.narrative import build_pain_points
+
+    items = [_pain_item("交易库巡检表未更新排查", days=5, count=2, last="联系业务方确认后切换备用链路，已恢复同步")]
+    text = build_pain_points(items)
+    assert "交易库巡检表未更新排查" in text
+    assert "历时 5 天" in text
+    assert "最后处理记录：联系业务方确认后切换备用链路，已恢复同步" in text
+
+
+def test_pain_points_by_progress_count():
+    """处理记录 ≥ 5 条也算做了很久（即使历时不足 3 天）。"""
+    from app.modules.report.narrative import build_pain_points
+
+    items = [_pain_item("反复排查的同步延迟", days=1, count=6, last="定位为源库长事务，已加索引")]
+    text = build_pain_points(items)
+    assert "反复排查的同步延迟" in text
+    assert "处理记录 6 条" in text
+    assert "定位为源库长事务" in text
+
+
+def test_pain_points_skips_items_without_progress_text():
+    from app.modules.report.narrative import build_pain_points
+
+    items = [_pain_item("老任务无记录", days=10, count=9, last=None)]
+    assert build_pain_points(items) == "无"
+
+
+def test_pain_points_sorted_and_capped():
+    """按历时倒序，最多列 3 条；同名任务去重。"""
+    from app.modules.report.narrative import MAX_PAIN_ITEMS, build_pain_points
+
+    items = [
+        _pain_item("A任务", days=4, count=2, last="A最后记录", task_id=1),
+        _pain_item("B任务", days=9, count=2, last="B最后记录", task_id=2),
+        _pain_item("C任务", days=6, count=2, last="C最后记录", task_id=3),
+        _pain_item("D任务", days=3, count=2, last="D最后记录", task_id=4),
+        _pain_item("B任务", days=8, count=2, last="B重复记录", task_id=5),
+    ]
+    text = build_pain_points(items)
+    lines = [ln for ln in text.splitlines() if ln.startswith("- ")]
+    assert len(lines) == MAX_PAIN_ITEMS
+    assert lines[0].startswith("- 「B任务」")
+    assert "B最后记录" in lines[0] and "B重复记录" not in text
+    assert lines[1].startswith("- 「C任务」")
+    assert lines[2].startswith("- 「A任务」")
+    assert "D任务" not in text

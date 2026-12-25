@@ -304,11 +304,12 @@ async def generate_one(db: Session, report: Report, *, schedule: Any | None = No
         rng = _period_range(period_start, period_end)
         counts = counts_of(items)
         category_md = render_category_table(items)
-        # 规则生成的三段：完成工作 / 下周计划 / 工作总结
+        # 规则生成的四段：完成工作 / 下周计划 / 工作总结 / 难题与痛点（2026-12-25 起痛点也自动生成）
         sections = build_sections(items)
         done_summary = sections["done_summary"]
         next_plan = sections["next_plan"]
         weekly_summary = sections["weekly_summary"]
+        auto_pain_points = sections.get("pain_points") or placeholders.PAIN_POINTS_DEFAULT
         row.period_label = label.split("（")[0] if label else None
         row.done_count = len([i for i in items if i.get("outcome")])
 
@@ -330,7 +331,11 @@ async def generate_one(db: Session, report: Report, *, schedule: Any | None = No
         # 本人已人工编辑过（且保存了计划/痛点）时，重生成**保留人工内容**
         if row.content_edited_md and (row.next_plan or "").strip() and row.next_plan != placeholders.NEXT_PLAN:
             next_plan = row.next_plan or next_plan
-        pain_points = row.pain_points if (row.content_edited_md and row.pain_points) else placeholders.PAIN_POINTS_DEFAULT
+        # 「难题与痛点」系统自动生成（做了很久的任务 + 最后一条处理记录）；人工改过则保留人工版本
+        if row.content_edited_md and (row.pain_points or "").strip():
+            pain_points = row.pain_points
+        else:
+            pain_points = auto_pain_points
 
         # 4) AI 只做**润色**（三段已由规则生成，AI 不负责产出事实）
         ai_status = "skipped"

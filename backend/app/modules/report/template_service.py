@@ -37,7 +37,7 @@
 | 本周完成工作 | system | `render_done_table()` 从 `report_item` 渲染 |
 | 下周工作计划 | **user** | 默认 `（待填写）`，本人写 |
 | 本周工作总结 | **ai** | AI 写 150~300 字，可改；失败填占位句 |
-| 本周工作中遇到的难题与痛点 | user | 默认 `无`，**不强校验**（用户定案） |
+| 本周工作中遇到的难题与痛点 | system | 系统自动取耗时较长任务的最后处理记录，无则 `无`，**不强校验**（可改） |
 
 **AI 只写「本周工作总结」一段**：其余章节都是结构化事实，AI 说得再花哨也改不了事实。
 """
@@ -70,7 +70,7 @@ VARIABLES: dict[str, str] = {
     "done_summary": "本周完成工作（已完成/已关闭的成果与紧急度统计）",
     "next_plan": "下周工作计划（未闭环任务状态 + 专项）",
     "weekly_summary": "本周工作总结（进度 + 角色 + 专项三维度）",
-    "pain_points": "本周工作中的难题与痛点（本人填写，默认「无」）",
+    "pain_points": "本周工作中的难题与痛点（系统自动：耗时较长任务的最后处理记录，无则「无」）",
     # ---- 兼容/辅助 ----
     "done_tasks": "（旧）本周完成工作表格 —— 已不推荐，保留仅为自定义模板兼容",
     "ai_summary": "（旧）AI 单独撰写的总结段 —— 已不推荐，改用 weekly_summary",
@@ -91,7 +91,7 @@ _SECTION_SOURCE: dict[str, tuple[str, str]] = {
     "本周完成工作": ("done_summary", "system"),
     "下周工作计划": ("next_plan", "system"),
     "本周工作总结": ("weekly_summary", "system"),
-    "本周工作中遇到的难题与痛点": ("pain_points", "user"),
+    "本周工作中遇到的难题与痛点": ("pain_points", "system"),
 }
 
 MAX_BODY_LEN = 20000

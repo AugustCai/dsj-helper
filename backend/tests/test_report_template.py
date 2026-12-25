@@ -48,17 +48,17 @@ def test_default_template_has_five_sections():
 
 
 def test_section_sources():
-    """v1.6：三段正文（完成工作 / 下周计划 / 本周总结）**都由系统按规则生成**，只有「难题与痛点」需本人确认。
+    """v1.9：四段正文（完成工作 / 下周计划 / 本周总结 / 难题与痛点）**都由系统生成**。
 
-    背景：用户要求"讲人话、突出成果"，三段不再是"系统给表格 + AI 自由发挥 + 本人填空"，
-    而是规则生成后再由 AI **润色**（AI 不产出事实）。
+    背景：用户要求"讲人话、突出成果"，三段规则生成后再由 AI **润色**（AI 不产出事实）；
+    难题与痛点自 v1.9 起取"做了很久的任务"的最后一条处理记录（本人仍可改写）。
     """
     body = template_service.default_payload()["body_md"]
     by_title = {s["title"]: s for s in extract_sections(body)}
     assert by_title["本周完成工作"]["source"] == "system"
     assert by_title["下周工作计划"]["source"] == "system", "下周计划已改为系统自动生成"
     assert by_title["本周工作总结"]["source"] == "system", "总结已改为系统按状态/角色/专项生成"
-    assert by_title["本周工作中遇到的难题与痛点"]["source"] == "user"
+    assert by_title["本周工作中遇到的难题与痛点"]["source"] == "system", "痛点已改为系统自动生成"
 
 
 def test_extract_variables_with_line_column():

@@ -146,11 +146,6 @@
 
         <div class="step-main">
           <div class="step-title-row">
-            <el-checkbox
-              :model-value="s.status === 'done'"
-              :disabled="!canUpdateStatus(s)"
-              @change="(v: any) => toggleDone(s, !!v)"
-            />
             <span class="step-title">{{ s.title }}</span>
             <el-tag v-if="s.source === 'ai'" size="small" type="success" effect="plain" class="src-tag">AI</el-tag>
             <el-tag :type="statusMeta(s.status).type" size="small" effect="plain">{{ statusMeta(s.status).label }}</el-tag>
@@ -181,16 +176,67 @@
             </span>
             <span v-if="s.finished_at" class="text-3">完成于 {{ fmtTime(s.finished_at) }}</span>
             <span class="step-actions">
-              <!-- 状态：管理者或该步骤处理人都能改 -->
-              <el-select
-                :model-value="s.status"
-                size="small"
-                :disabled="!canUpdateStatus(s)"
-                style="width: 104px"
-                @change="(v: any) => onStatus(s, v)"
-              >
-                <el-option v-for="o in STATUS_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
-              </el-select>
+              <!--
+                状态推进（任务详情优化）：**不再让用户下拉选状态**（容易选错/倒流），
+                按当前状态只给「下一步」按钮，任务按 未开始 → 进行中 → 已完成 一直推进；
+                已完成 / 已取消都可「重新开始」回到进行中；任何未取消状态都可「取消」。
+                与后端 SUBTASK_STATUS_TRANSITIONS 同口径（非法跳转后端 409）。
+              -->
+              <template v-if="canUpdateStatus(s)">
+                <el-button
+                  v-if="s.status === 'todo'"
+                  size="small"
+                  type="primary"
+                  :loading="statusBusy === `${s.id}:doing`"
+                  :disabled="!!statusBusy && statusBusy !== `${s.id}:doing`"
+                  @click="onStatus(s, 'doing')"
+                >
+                  开始
+                </el-button>
+                <el-button
+                  v-else-if="s.status === 'doing'"
+                  size="small"
+                  type="success"
+                  :loading="statusBusy === `${s.id}:done`"
+                  :disabled="!!statusBusy && statusBusy !== `${s.id}:done`"
+                  @click="onStatus(s, 'done')"
+                >
+                  完成
+                </el-button>
+                <el-button
+                  v-else-if="s.status === 'done'"
+                  size="small"
+                  type="warning"
+                  plain
+                  :loading="statusBusy === `${s.id}:doing`"
+                  :disabled="!!statusBusy && statusBusy !== `${s.id}:doing`"
+                  @click="onStatus(s, 'doing')"
+                >
+                  重新开始
+                </el-button>
+                <el-button
+                  v-else-if="s.status === 'canceled'"
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="statusBusy === `${s.id}:doing`"
+                  :disabled="!!statusBusy && statusBusy !== `${s.id}:doing`"
+                  @click="onStatus(s, 'doing')"
+                >
+                  重新开始
+                </el-button>
+                <el-button
+                  v-if="s.status !== 'canceled'"
+                  size="small"
+                  text
+                  type="danger"
+                  :loading="statusBusy === `${s.id}:canceled`"
+                  :disabled="!!statusBusy && statusBusy !== `${s.id}:canceled`"
+                  @click="onCancel(s)"
+                >
+                  取消
+                </el-button>
+              </template>
               <el-button v-if="canEditNote(s) && !canManage" size="small" text type="primary" @click="openNote(s)">
                 备注/附件
               </el-button>
@@ -414,13 +460,6 @@ const stepGuard = useUnsavedGuard({
   }),
 })
 const dialogVisible = stepGuard.visible
-
-const STATUS_OPTIONS = [
-  { value: 'todo', label: '待开始' },
-  { value: 'doing', label: '进行中' },
-  { value: 'done', label: '已完成' },
-  { value: 'canceled', label: '已取消' },
-]
 
 const rules: FormRules = {
   title: [{ required: true, min: 2, message: '请填写步骤（至少 2 个字）', trigger: 'blur' }],
@@ -832,18 +871,32 @@ async function onAssign(s: Subtask, assigneeIds: number[] | null) {
   }
 }
 
+/** 正在提交的状态变更（`${subtaskId}:${targetStatus}`），用于按钮 loading 与防重复点击 */
+const statusBusy = ref('')
+
 async function onStatus(s: Subtask, status: string) {
+  if (statusBusy.value) return
+  if (s.status === status) return
+  statusBusy.value = `${s.id}:${status}`
   try {
     await patch(`/tasks/${props.taskId}/subtasks/${s.id}`, { status })
     await load()
   } catch {
-    // http.ts 已 toast
+    // http.ts 已 toast（含后端 409 INVALID_TRANSITION）
+  } finally {
+    statusBusy.value = ''
   }
 }
 
-/** 勾选框：done ↔ todo（保留快捷方式，与下拉等价） */
-async function toggleDone(s: Subtask, done: boolean) {
-  await onStatus(s, done ? 'done' : 'todo')
+/** 取消步骤：不可逆操作前二次确认，避免误点（取消后仍可「重新开始」） */
+async function onCancel(s: Subtask) {
+  const ok = await ElMessageBox.confirm(`取消步骤「${s.title}」？取消后不再计入完成度，之后可点「重新开始」恢复。`, '取消步骤', {
+    type: 'warning',
+    confirmButtonText: '确认取消',
+    cancelButtonText: '再想想',
+  }).catch(() => false)
+  if (!ok) return
+  await onStatus(s, 'canceled')
 }
 
 async function onDelete(s: Subtask) {

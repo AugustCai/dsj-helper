@@ -343,6 +343,31 @@ def test_invalid_status_rejected(b3):
     assert resp.status_code == 422, resp.text
 
 
+def test_subtask_status_transition_rules(b3):
+    """子任务状态机：待开始→进行中→已完成，已完成可重新开始回到进行中，任何状态可取消、取消后可重新开始。"""
+    task = _create(b3)
+    tid = task["id"]
+    base = f"{BASE}/tasks/{tid}/subtasks"
+    sub = api_ok(b3.client().post(base, json={"title": "状态机步骤"}, headers=b3.headers("alice")), 201)
+    sid = sub["id"]
+    # todo → doing → done
+    assert api_ok(b3.client().patch(f"{base}/{sid}", json={"status": "doing"}, headers=b3.headers("alice")))["status"] == "doing"
+    assert api_ok(b3.client().patch(f"{base}/{sid}", json={"status": "done"}, headers=b3.headers("alice")))["status"] == "done"
+    # done → doing（重新开始）
+    out = api_ok(b3.client().patch(f"{base}/{sid}", json={"status": "doing"}, headers=b3.headers("alice")))
+    assert out["status"] == "doing"
+    assert out["finished_at"] is None, "重新开始后应清空完成时间"
+    # 进行中不能倒回待开始
+    resp = b3.client().patch(f"{base}/{sid}", json={"status": "todo"}, headers=b3.headers("alice"))
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "INVALID_TRANSITION"
+    # 任意状态可取消；取消后可重新开始，但不能直接完成
+    assert api_ok(b3.client().patch(f"{base}/{sid}", json={"status": "canceled"}, headers=b3.headers("alice")))["status"] == "canceled"
+    resp = b3.client().patch(f"{base}/{sid}", json={"status": "done"}, headers=b3.headers("alice"))
+    assert resp.status_code == 409, resp.text
+    assert api_ok(b3.client().patch(f"{base}/{sid}", json={"status": "doing"}, headers=b3.headers("alice")))["status"] == "doing"
+
+
 # ====================================================================== 6. 边界
 def test_pending_receive_task_cannot_split(b3):
     task = _create(b3, receive_by_self=False)
