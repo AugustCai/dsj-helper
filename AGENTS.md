@@ -31,6 +31,7 @@
   - **一次性消费 + 数量对不上 = 假性过期**：登录成功后每次都换了新图、但前端拿到的 `captcha_id` 与图不同步时也会报过期。前端约定：① 回车只绑在用户名/密码/验证码**输入框**上（`el-form` 不绑表单级 `keyup.enter`）；② 用户点图换图必须 toast「已更换验证码」；③ 验证码被拒（`detail.need_captcha`）后自动换图；④ 密码错但已填了验证码时也要换图（那张图已被消费）；⑤ **锁定（423）在消费验证码之前返回**，不消费图片
 - 前端 401 约定：`http.ts` 只在**请求带了 token** 且非 `/auth/login|refresh|logout` 时按"会话过期"处理（清 token + 跳 `#/login`）；登录接口的 401 正常弹 toast，否则用户看不到"用户名或密码错误"
 - 侧边栏约定：分组**手风琴**（任意时刻最多展开一个，`el-menu` 的 `unique-opened`），登录后默认全收起，路由变化时展开项跟随当前页面所在分组；`el-menu-item` **不支持 `#title` 插槽**（仅 `el-sub-menu` 支持），顶层菜单标题必须内联，否则只渲染图标没有文字
+- 平台标识（Logo，2026-12-25 定稿）：主标识 **守护盾 + 巡检脉冲 + 琥珀预警点**（96px 基准网格、圆角 24、主色 `#2F6BFF` 渐变 `#5B93FF→#2F6BFF→#1B3FBF`、预警点 `#FFB020`）。素材：`web/public/favicon.svg`（站点图标 / 侧边栏 26px / 登录页 60px 共用）、`web/public/logo.svg`（主标识副本）、`web/public/logo-lockup.svg`（横版组合，文字为活字）；品牌规范页 `docs/brand/logo-showcase.html`（释义 / 尺寸 / 深浅底 / 单色 / 色彩 / 应用示意）。**不要**把旧版蓝色 "D" 图标改回来
 - **权限模型三层化（第 6 轮，权威口径取代旧的"按动作码"口径）**：权限分 **菜单码 `menu:<menu_key>`** / **页面码 `menu:<page_key>`** / **操作码 `<module>:<verb>`** 三层。
   - 唯一事实来源：`backend/app/modules/user/permission_def.py`（`PAGES` / `ACTIONS` / `DEFAULT_NAV` / `ALIASES` / `ROLE_DEFAULT_CODES`）；`permissions_def.py` 只做兼容重导出。
   - 接口鉴权统一用 **`require_page("task.list")`**（页面级 GET）与 **`require_action("task.detail.confirm")`**（按钮/写操作），**禁止再新增 `require_perm("某个读码")`**——老调用点已全部替换，`require_perm` 仅作兼容保留。

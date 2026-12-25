@@ -173,7 +173,15 @@ async function onSubmit() {
 }
 .brand-inner {
   max-width: 520px;
-  .logo { width: 56px; height: 56px; border-radius: 14px; background: #fff; padding: 6px; }
+  .logo {
+    width: 60px;
+    height: 60px;
+    border-radius: 15px;
+    /* 标识自带蓝色圆角底，放在登录页蓝色渐变背景上需要一圈浅描边 + 投影托开 */
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.35),
+      0 14px 30px -12px rgba(4, 18, 64, 0.55);
+  }
   h1 { font-size: 30px; margin: 20px 0 8px; font-weight: 600; }
   p { opacity: 0.9; font-size: 15px; margin: 0 0 28px; }
   ul { padding-left: 18px; line-height: 2; opacity: 0.92; font-size: 14px; }

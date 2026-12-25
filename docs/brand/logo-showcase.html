@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运维支撑平台 · 品牌标识</title>
+<style>
+  :root{
+    --primary:#2F6BFF; --primary-deep:#1B3FBF; --primary-light:#5B93FF;
+    --amber:#FFB020; --ink:#111827; --ink-2:#4B5563; --ink-3:#9CA3AF;
+    --bg:#F5F7FA; --surface:#FFFFFF; --border:#E5E7EB;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    -webkit-font-smoothing:antialiased;}
+  .page{max-width:1080px;margin:0 auto;padding:48px 32px 72px;}
+  .eyebrow{font-size:12px;letter-spacing:2.4px;color:var(--ink-3);text-transform:uppercase;font-weight:600;}
+  .hero{display:flex;align-items:center;gap:36px;padding:40px 44px;background:var(--surface);
+    border:1px solid var(--border);border-radius:20px;}
+  .hero .mark-lg{width:128px;height:128px;flex-shrink:0;border-radius:28px;
+    box-shadow:0 18px 40px -18px rgba(47,107,255,.55);}
+  .hero h1{margin:0;font-size:38px;letter-spacing:2px;font-weight:600;line-height:1.2;}
+  .hero .en{margin-top:10px;font-size:12px;letter-spacing:4.2px;color:var(--ink-3);font-weight:600;}
+  .hero .tag{margin-top:18px;font-size:14px;color:var(--ink-2);line-height:1.7;}
+  .section{margin-top:44px;}
+  .section-head{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;}
+  .section-head h2{margin:0;font-size:17px;font-weight:600;letter-spacing:.5px;}
+  .section-head span{font-size:12px;color:var(--ink-3);letter-spacing:1.2px;}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:22px 24px;}
+  .meaning .glyph{width:44px;height:44px;border-radius:12px;background:#EAF0FF;color:var(--primary);
+    display:flex;align-items:center;justify-content:center;margin-bottom:14px;}
+  .meaning .glyph svg{width:26px;height:26px;}
+  .meaning h3{margin:0 0 6px;font-size:15px;font-weight:600;}
+  .meaning p{margin:0;font-size:13px;color:var(--ink-2);line-height:1.65;}
+  .sizes{display:flex;align-items:flex-end;gap:30px;flex-wrap:wrap;}
+  .size-item{display:flex;flex-direction:column;align-items:center;gap:10px;font-size:11px;color:var(--ink-3);}
+  .sizes svg{border-radius:24%;box-shadow:0 8px 18px -12px rgba(17,24,39,.45);}
+  .dark-panel{background:#0B1220;border-radius:18px;padding:28px 30px;display:flex;align-items:center;gap:30px;flex-wrap:wrap;}
+  .dark-panel .label{color:#94A3B8;font-size:11px;letter-spacing:1px;text-align:center;}
+  .dark-panel .item{display:flex;flex-direction:column;align-items:center;gap:10px;}
+  .mono-row{display:flex;align-items:center;gap:26px;flex-wrap:wrap;}
+  .mono-box{width:96px;height:96px;border-radius:24px;display:flex;align-items:center;justify-content:center;}
+  .mono-box.light{background:#fff;border:1px solid var(--border);color:var(--primary);}
+  .mono-box.blue{background:var(--primary);color:#fff;}
+  .mono-box.dark{background:#111827;color:#fff;}
+  .mono-box svg{width:54px;height:54px;}
+  .palette{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;}
+  .swatch{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden;}
+  .swatch .chip{height:64px;}
+  .swatch .meta{padding:10px 12px 12px;}
+  .swatch .name{font-size:12px;font-weight:600;}
+  .swatch .hex{font-size:11px;color:var(--ink-3);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin-top:2px;}
+  .lockups{display:grid;grid-template-columns:1fr 1fr;gap:16px;}
+  .lockup-box{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:28px 32px;display:flex;align-items:center;}
+  .lockup-box.dark{background:#0B1220;border-color:#0B1220;}
+  .lockup-box img{width:100%;max-width:330px;display:block;}
+  .lockup-box.dark img{filter:brightness(0) invert(1);}
+  .meta-row{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;}
+  .meta-row .cell{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px;}
+  .meta-row .k{font-size:11px;color:var(--ink-3);letter-spacing:.6px;}
+  .meta-row .v{font-size:13px;font-weight:600;margin-top:4px;}
+  .ui-mock{display:grid;grid-template-columns:250px 1fr;gap:16px;}
+  .side-mock{background:#0F172A;border-radius:16px;padding:0 0 14px;overflow:hidden;border:1px solid #1E293B;}
+  .side-brand{display:flex;align-items:center;gap:10px;height:56px;padding:0 16px;border-bottom:1px solid rgba(255,255,255,.06);}
+  .side-brand svg{width:26px;height:26px;}
+  .side-brand span{color:#F8FAFC;font-size:15px;font-weight:600;letter-spacing:.6px;}
+  .side-item{margin:10px 10px 0;height:36px;border-radius:8px;background:rgba(47,107,255,.16);display:flex;align-items:center;padding:0 12px;gap:10px;}
+  .side-item i{width:8px;height:8px;border-radius:50%;background:#5B93FF;display:block;}
+  .side-item b{height:8px;width:92px;border-radius:4px;background:rgba(148,163,184,.35);display:block;}
+  .side-item.dim{background:transparent;}
+  .side-item.dim i{background:#475569;}
+  .side-item.dim b{width:72px;background:rgba(148,163,184,.18);}
+  .login-mock{background:linear-gradient(135deg,#1B3FBF 0%,#2F6BFF 58%,#5B93FF 100%);border-radius:16px;padding:32px 36px;display:flex;flex-direction:column;justify-content:center;gap:14px;}
+  .login-mock .brandline{display:flex;align-items:center;gap:14px;}
+  .login-mock .brandline svg{width:52px;height:52px;border-radius:14px;box-shadow:0 10px 24px -10px rgba(0,0,0,.45);}
+  .login-mock h3{margin:0;color:#fff;font-size:24px;font-weight:600;letter-spacing:1.5px;}
+  .login-mock p{margin:0;color:rgba(255,255,255,.82);font-size:13px;line-height:1.7;}
+  .foot{margin-top:48px;font-size:12px;color:var(--ink-3);line-height:1.8;border-top:1px solid var(--border);padding-top:20px;}
+  @media (max-width:860px){
+    .hero{flex-direction:column;text-align:center}
+    .grid3,.palette,.lockups,.meta-row,.ui-mock{grid-template-columns:1fr 1fr}
+    .palette{grid-template-columns:repeat(3,1fr)}
+  }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="dsj-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5B93FF"/><stop offset="0.5" stop-color="#2F6BFF"/><stop offset="1" stop-color="#1B3FBF"/>
+    </linearGradient>
+    <symbol id="mark" viewBox="0 0 96 96">
+      <rect width="96" height="96" rx="24" fill="url(#dsj-bg)"/>
+      <path d="M0 24C0 10.75 10.75 0 24 0h48c13.25 0 24 10.75 24 24v5C67 19 29 19 0 38Z" fill="#fff" opacity=".13"/>
+      <path d="M48 22 68.5 30v17.5c0 14.6-8.9 25-20.5 30-11.6-5-20.5-15.4-20.5-30V30Z" fill="none" stroke="#fff" stroke-width="5.2" stroke-linejoin="round"/>
+      <path d="M34.5 49h7l4.4-9.6 5.8 18.6 4.3-9h5" fill="none" stroke="#fff" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="75.5" cy="22" r="6.6" fill="#FFB020" stroke="#2B5AF0" stroke-width="2.6"/>
+    </symbol>
+    <symbol id="mark-mono" viewBox="0 0 96 96">
+      <path d="M48 22 68.5 30v17.5c0 14.6-8.9 25-20.5 30-11.6-5-20.5-15.4-20.5-30V30Z" fill="none" stroke="currentColor" stroke-width="5.2" stroke-linejoin="round"/>
+      <path d="M34.5 49h7l4.4-9.6 5.8 18.6 4.3-9h5" fill="none" stroke="currentColor" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="75.5" cy="22" r="6.6" fill="currentColor"/>
+    </symbol>
+  </defs>
+</svg>
+
+<div class="page">
+  <div class="eyebrow">Brand Identity · 运维支撑平台</div>
+
+  <div class="hero" style="margin-top:18px">
+    <svg class="mark-lg" aria-label="运维支撑平台标识"><use href="#mark"/></svg>
+    <div>
+      <h1>运维支撑平台</h1>
+      <div class="en">OPS SUPPORT PLATFORM</div>
+      <div class="tag">多数据源巡检 · 智能预警 · AI 运维任务 · 可视化看板</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>设计释义</h2><span>MEANING</span></div>
+    <div class="grid3 meaning">
+      <div class="card">
+        <div class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3 19 6v6c0 4.6-2.9 7.9-7 9.3-4.1-1.4-7-4.7-7-9.3V6Z"/></svg></div>
+        <h3>盾形 · 稳定支撑</h3>
+        <p>代表平台对大数据底座与运维流程的守护，是团队日常工作的可靠支点。</p>
+      </div>
+      <div class="card">
+        <div class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/></svg></div>
+        <h3>脉冲 · 巡检感知</h3>
+        <p>贯穿盾心的巡检脉冲，寓意对多数据源更新与波动的持续监测、及时感知。</p>
+      </div>
+      <div class="card">
+        <div class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="8" opacity=".35"/></svg></div>
+        <h3>琥珀点 · 预警触达</h3>
+        <p>右上角预警信号点，对应未更新与数据波动两类预警，一键触达负责人。</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>尺寸与适配</h2><span>SCALE</span></div>
+    <div class="card">
+      <div class="sizes">
+        <div class="size-item"><svg width="96" height="96"><use href="#mark"/></svg><span>96 px</span></div>
+        <div class="size-item"><svg width="56" height="56"><use href="#mark"/></svg><span>56 px · 登录页</span></div>
+        <div class="size-item"><svg width="48" height="48"><use href="#mark"/></svg><span>48 px</span></div>
+        <div class="size-item"><svg width="32" height="32"><use href="#mark"/></svg><span>32 px</span></div>
+        <div class="size-item"><svg width="26" height="26"><use href="#mark"/></svg><span>26 px · 侧边栏</span></div>
+        <div class="size-item"><svg width="16" height="16"><use href="#mark"/></svg><span>16 px · 图标</span></div>
+        <div class="size-item" style="margin-left:8px"><img src="../../web/public/logo-lockup.svg" alt="横版标识" style="height:52px;display:block"><span>横版组合</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>背景与单色版</h2><span>VARIANTS</span></div>
+    <div class="dark-panel">
+      <div class="item"><svg width="72" height="72" style="border-radius:18px"><use href="#mark"/></svg><div class="label">全彩 · 深色背景</div></div>
+      <div class="item"><svg width="32" height="32" style="border-radius:8px"><use href="#mark"/></svg><div class="label">32 px 深色背景</div></div>
+      <div class="item" style="margin-left:auto"><div class="mono-box dark"><svg><use href="#mark-mono"/></svg></div><div class="label">反白单色</div></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="mono-row">
+        <div class="mono-box light"><svg><use href="#mark-mono"/></svg></div>
+        <div class="mono-box blue"><svg><use href="#mark-mono"/></svg></div>
+        <div class="mono-box dark"><svg><use href="#mark-mono"/></svg></div>
+        <div style="font-size:13px;color:var(--ink-2);line-height:1.8;max-width:520px">
+          单色版用于传真、印章、刺绣、低精度打印等场景，保持盾形、脉冲与信号点的相对位置不变，统一使用单一颜色。
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>色彩规范</h2><span>COLOR</span></div>
+    <div class="palette">
+      <div class="swatch"><div class="chip" style="background:linear-gradient(135deg,#5B93FF,#2F6BFF 50%,#1B3FBF)"></div><div class="meta"><div class="name">品牌蓝</div><div class="hex">#2F6BFF</div></div></div>
+      <div class="swatch"><div class="chip" style="background:#5B93FF"></div><div class="meta"><div class="name">浅蓝（渐变起）</div><div class="hex">#5B93FF</div></div></div>
+      <div class="swatch"><div class="chip" style="background:#1B3FBF"></div><div class="meta"><div class="name">深蓝（渐变止）</div><div class="hex">#1B3FBF</div></div></div>
+      <div class="swatch"><div class="chip" style="background:#FFB020"></div><div class="meta"><div class="name">预警琥珀</div><div class="hex">#FFB020</div></div></div>
+      <div class="swatch"><div class="chip" style="background:#F5F7FA"></div><div class="meta"><div class="name">背景灰</div><div class="hex">#F5F7FA</div></div></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>应用示意</h2><span>IN CONTEXT</span></div>
+    <div class="ui-mock">
+      <div class="side-mock">
+        <div class="side-brand">
+          <svg><use href="#mark"/></svg><span>运维支撑平台</span>
+        </div>
+        <div class="side-item"><i></i><b></b></div>
+        <div class="side-item dim"><i></i><b></b></div>
+        <div class="side-item dim"><i></i><b></b></div>
+        <div class="side-item dim"><i></i><b></b></div>
+      </div>
+      <div class="login-mock">
+        <div class="brandline">
+          <svg><use href="#mark"/></svg>
+          <h3>运维支撑平台</h3>
+        </div>
+        <p>多数据源巡检 · 智能预警 · AI 运维任务 · 可视化看板</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>使用规范</h2><span>USAGE</span></div>
+    <div class="meta-row">
+      <div class="cell"><div class="k">安全留白</div><div class="v">≥ 图标宽度的 1/4</div></div>
+      <div class="cell"><div class="k">最小尺寸</div><div class="v">16 px（仅图标）</div></div>
+      <div class="cell"><div class="k">圆角比例</div><div class="v">25%（96 基准 → 24）</div></div>
+      <div class="cell"><div class="k">禁止</div><div class="v">拉伸 / 改色 / 拆散元素</div></div>
+    </div>
+  </div>
+
+  <div class="foot">
+    文件：<code>web/public/favicon.svg</code>（站点图标 / 侧边栏 / 登录页）、<code>web/public/logo.svg</code>（主标识）、<code>web/public/logo-lockup.svg</code>（横版组合）<br>
+    主标识在 96px 基准网格上绘制，可无损缩放至任意尺寸；深色背景优先使用全彩版或反白单色版。
+  </div>
+</div>
+</body>
+</html>
