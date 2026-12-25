@@ -150,11 +150,11 @@
             <div class="pj-sec-head">
               <span class="text-2">存储占用</span>
               <span class="num text-2">
-                <template v-if="hasStorage(p)">{{ fmtCompact(p.storage_bytes) }}<span class="text-3"> / {{ storageCapText }}</span></template>
+                <template v-if="hasStorage(p)">{{ sizeText(p.storage_bytes) }}<span class="text-3"> / {{ storageCapText }}</span></template>
                 <template v-else><span class="text-3">暂未统计</span></template>
               </span>
             </div>
-            <el-tooltip v-if="hasStorage(p)" v-bind="TOOLTIP_DENSE" :content="`已用 ${fmtCompact(p.storage_bytes)} / 上限 ${storageCapText}`" placement="top">
+            <el-tooltip v-if="hasStorage(p)" v-bind="TOOLTIP_DENSE" :content="`已用 ${sizeText(p.storage_bytes)} / 上限 ${storageCapText}`" placement="top">
               <el-progress
                 :percentage="storagePct(p)"
                 :stroke-width="6"
@@ -421,7 +421,8 @@ import {
   labelOf,
   typeOf,
 } from '@/utils/constants'
-import { fmtCompact, fmtDate } from '@/utils/format'
+import { fmtDate } from '@/utils/format'
+import { fmtBytes } from '@/views/project/components/docMeta'
 import { TOOLTIP_DELAY, TOOLTIP_DENSE } from '@/utils/tooltip'
 
 /**
@@ -575,7 +576,7 @@ function hasStorage(p: ProjectRow) {
 
 /** 单专项存储上限（MB，`system_config` 可调；前端不写死，取 doc-kinds 的 `upload_limit_mb` × 20 作展示上限） */
 const storageCapMb = computed(() => (docKind.limits.upload_limit_mb || 200) * 20)
-const storageCapText = computed(() => fmtCompact(storageCapMb.value * 1024 * 1024))
+const storageCapText = computed(() => fmtBytes(storageCapMb.value * 1024 * 1024))
 
 function storagePct(p: ProjectRow) {
   const bytes = Number(p.storage_bytes || 0)
@@ -591,7 +592,7 @@ function storageColor(pct: number) {
 }
 
 function sizeText(bytes?: number | null) {
-  return bytes == null ? '—' : fmtCompact(bytes)
+  return bytes == null ? '—' : fmtBytes(bytes)
 }
 
 /* ------------------------------------------------------------- 展示：成员头像堆叠 */
