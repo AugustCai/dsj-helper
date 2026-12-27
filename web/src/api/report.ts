@@ -337,23 +337,47 @@ export function exportReportUrl(id: number, format: 'md' | 'html' | 'txt' = 'md'
   return `/api/v1/reports/${id}/export?format=${format}`
 }
 
-// ------------------------------------------------------------------ 二维码（扫码看纯文本全文）
-export interface ReportQrcode {
-  report_id: number
+// ------------------------------------------------------------------ 二维码（按模块生成，扫码看纯文本）
+export interface ReportQrcodeSection {
+  /** 模块（章节）标题，如「本周完成工作」 */
   title: string
-  /** 二维码承载的纯文本全文（扫码直接看到的内容，不是链接） */
+  /** 二维码承载的该模块纯文本（标题 + 正文，扫码直接看到的内容，不是链接） */
   text: string
   /** 纯文本 UTF-8 字节数 */
   bytes: number
   /** 二维码容量上限（字节） */
   capacity: number
-  /** 内联 SVG 字符串 */
+  /** 内容超出容量上限时为 true（此时 svg 为空，可删减后重新生成） */
+  over_capacity: boolean
+  /** 内联 SVG 字符串（超容量时为空） */
   svg: string
 }
 
-/** 「生成二维码」：把周报纯文本全文编成二维码（扫码直接看纯文本）。 */
+export interface ReportQrcode {
+  report_id: number
+  title: string
+  capacity: number
+  sections: ReportQrcodeSection[]
+}
+
+/** 改内容后再生成的结果（单个模块） */
+export interface ReportQrcodeItem {
+  report_id: number
+  title: string
+  text: string
+  bytes: number
+  capacity: number
+  svg: string
+}
+
+/** 「生成二维码」：按周报**模块（章节）**生成各模块纯文本二维码（扫码直接看纯文本）。 */
 export function fetchReportQrcode(id: number): Promise<ReportQrcode> {
   return get<ReportQrcode>(`/reports/${id}/qrcode`)
+}
+
+/** 「改内容后再生成」：对编辑后的模块文本重新生成二维码（不修改周报正文）。 */
+export function generateReportQrcode(id: number, payload: { text: string; title?: string }): Promise<ReportQrcodeItem> {
+  return post<ReportQrcodeItem>(`/reports/${id}/qrcode`, payload)
 }
 
 export const DOW_OPTIONS = [

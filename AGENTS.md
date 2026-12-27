@@ -294,14 +294,17 @@
   - **整篇复制 = 纯文本**：服务端 `render_text.markdown_to_plain()` 单点实现（前端那份 `simpleMarkdown` 是渲染 HTML 用的，不能复用）；
     前端只做 `navigator.clipboard` → `execCommand` → 手动复制框三级降级（**内网 HTTP 下 clipboard API 不可用**，
     全站统一 `web/src/utils/clipboard.ts` 的 `copyText()`）。
-  - **周报二维码（扫码看纯文本全文，不是网页）**：`GET /reports/{id}/qrcode`（登录 + 可见性）返回
-    `{report_id, title, text, bytes, capacity, svg}`；`text` = `markdown_to_plain(正文)` 的**周报纯文本全文**，
-    二维码编码的正是 `text`（**不是链接/网页**；旧的 `/api/v1/public/reports/{token}` 免登录只读页已移除）。
-    纠错等级 **L**（版本 40 上限 2953 字节 UTF-8，`capacity_bytes("L")`，约 900+ 汉字）；**超长返回 422 明确提示、绝不截断**；
-    生成中返回 409 `REPORT_NOT_READY`。不落库：周报编辑后重新打开二维码即最新内容。
-    `report/share.py` 只保留 `qrcode_payload()`；QR 编码器 `report/qrcode_svg.py` 是**纯 Python 实现**
+  - **周报二维码（按模块生成，扫码看纯文本，不是网页）**：整篇内容太长会超出二维码容量 → 改为**每个模块（`## 章节`）各生成一个二维码**。
+    `GET /reports/{id}/qrcode`（登录 + 可见性）返回 `{report_id, title, capacity, sections[]}`，每项 = `{title, text, bytes, capacity, svg, over_capacity}`，
+    `text` = 模块标题 + `markdown_to_plain(该节正文)`，二维码编码的正是 `text`（**不是链接/网页**；旧的 `/api/v1/public/reports/{token}` 免登录只读页已移除）；
+    单模块超容量不整体报错：该节 `over_capacity=true, svg=""`，其余模块照常出码。
+    `POST /reports/{id}/qrcode`（body `{text, title?}`，`extra="forbid"`）支持**改内容后再生成**：对编辑后的文本编码并返回 `{report_id, title, text, bytes, capacity, svg}`；
+    空文本 / 超容量返回 422 明确提示、绝不截断；不落库（只影响二维码，不改周报正文）。生成中 GET/POST 均返回 409 `REPORT_NOT_READY`。
+    纠错等级 **L**（版本 40 上限 2953 字节 UTF-8，`capacity_bytes("L")`，约 900+ 汉字）。
+    逻辑在 `report/share.py`（`split_sections` / `qrcode_payload` / `qrcode_for_text`）；QR 编码器 `report/qrcode_svg.py` 是**纯 Python 实现**
     （离线环境没有 `qrcode`/`segno`/Pillow 依赖），byte 模式 + 自动版本 1~40 + 8 掩码罚分选优 + SVG 输出，
     `svg_for_text` 默认 L；改它必须保持能被手机扫码识别（`tests/test_report_share_qrcode.py` 守）。
+    前端「二维码」弹窗按模块 tab 切换，每个模块展示二维码 + 可编辑文本框，点「重新生成二维码」调 POST（`web/src/views/report/ReportView.vue`）。
   - **⚠️ ORM 陷阱（本轮真实踩到）**：`generate_one()` 内部多次 `db.commit()`，`claim_one()` 提交后若继续持有旧 `row` 快照，
     会被后续 flush 把 `period_label/title/done_count` 刷回 NULL/0，**表现为"正文齐全但完成数为 0"**。
     处置：① `claim_one()` 提交后重新取行；② `mark_success()` 把这三个字段**与正文同一事务**写入；

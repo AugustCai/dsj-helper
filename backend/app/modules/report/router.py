@@ -51,6 +51,15 @@ class PlainFromMdin(BaseModel):
     content_md: str = Field(default="")
 
 
+class ReportQrcodeIn(BaseModel):
+    """改内容后再生成二维码：`text` 是要编码的文本（可在原模块内容上修改）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(description="二维码承载的纯文本（可修改后再生成）")
+    title: str | None = Field(default=None, description="模块标题（用于返回/下载文件名）")
+
+
 class TemplateUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -296,10 +305,23 @@ def report_qrcode(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_page(REPORT_PAGE)),
 ) -> dict[str, Any]:
-    """「生成二维码」：把周报纯文本全文编成二维码，返回文本 + 内联 SVG（扫码直接看纯文本）。"""
+    """「生成二维码」：按周报**模块（章节）**各生成一个二维码，返回 `{report_id, title, capacity, sections[]}`。"""
     from app.modules.report import share
 
     return share.qrcode_payload(db, current, report_id)
+
+
+@router.post("/reports/{report_id}/qrcode")
+def report_qrcode_for_text(
+    report_id: int,
+    payload: ReportQrcodeIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_page(REPORT_PAGE)),
+) -> dict[str, Any]:
+    """「改内容后再生成」：对编辑后的模块文本重新生成二维码（纯文本，扫码直接看内容）。"""
+    from app.modules.report import share
+
+    return share.qrcode_for_text(db, current, report_id, payload.text, title=payload.title)
 
 
 @router.put("/reports/{report_id}/content")

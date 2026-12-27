@@ -330,20 +330,50 @@
       <el-input v-model="manualCopyText" type="textarea" :rows="16" readonly />
     </el-dialog>
 
-    <!-- 周报二维码：内容就是周报纯文本全文，扫码直接显示文字（不是网页） -->
-    <el-dialog v-model="qrVisible" title="周报二维码" width="440px">
-      <div v-if="qr" class="qr-wrap">
-        <div class="qr-img" v-html="qr.svg" />
-        <div class="qr-title">{{ qr.title }}</div>
-        <div class="qr-tip text-3">
-          手机扫码直接显示周报纯文本全文（{{ qr.bytes }} / {{ qr.capacity }} 字节）
-        </div>
-        <el-input :model-value="qr.text" type="textarea" :rows="5" readonly class="qr-text" />
-        <div class="qr-ops">
-          <el-button size="small" :icon="DocumentCopy" @click="copyQrText">复制文本</el-button>
-          <el-button size="small" :icon="Download" @click="downloadQrSvg">下载二维码</el-button>
-        </div>
+    <!-- 周报二维码：按模块（章节）分别生成；可先改内容再重新生成（只影响二维码，不改周报正文） -->
+    <el-dialog v-model="qrVisible" title="周报二维码（按模块生成）" width="560px" @closed="onQrClosed">
+      <div v-if="qr && qr.sections.length" class="qr-wrap">
+        <el-alert type="info" :closable="false" show-icon class="qr-hint">
+          整篇内容较长时二维码会放不下，因此按周报的每个模块分别生成。可先在下面修改内容，再点「重新生成二维码」。
+        </el-alert>
+        <el-tabs v-model="qrActiveKey" class="qr-tabs">
+          <el-tab-pane v-for="(sec, i) in qr.sections" :key="`${sec.title}-${i}`" :label="sec.title" :name="String(i)" />
+        </el-tabs>
+        <template v-if="qrActiveSection">
+          <div v-if="qrDisplaySvg" class="qr-img" v-html="qrDisplaySvg" />
+          <el-alert
+            v-else
+            type="warning"
+            :closable="false"
+            show-icon
+            :title="qrActiveSection.over_capacity ? '该模块内容超过二维码容量，请删减下面内容后重新生成' : '暂无二维码'"
+          />
+          <div class="qr-title">{{ qrActiveSection.title }}</div>
+          <div class="qr-tip text-3">
+            手机扫码直接显示该模块纯文本内容（{{ qrDisplayBytes }} / {{ qrActiveSection.capacity }} 字节）
+          </div>
+          <el-alert v-if="qrDirty" type="warning" :closable="false" show-icon class="qr-dirty" title="文本已修改，当前二维码仍是上一次生成的内容，点「重新生成二维码」更新" />
+          <el-input
+            v-model="qrDraft"
+            type="textarea"
+            :rows="6"
+            class="qr-text"
+            placeholder="可在这里修改该模块内容后再生成二维码"
+          />
+          <div class="qr-ops">
+            <el-button type="primary" size="small" :icon="Refresh" :loading="qrRegenerating" @click="regenerateQrcode">
+              重新生成二维码
+            </el-button>
+            <el-button size="small" :icon="DocumentCopy" :disabled="!qrDisplayItem?.text" @click="copyQrText">
+              复制文本
+            </el-button>
+            <el-button size="small" :icon="Download" :disabled="!qrDisplaySvg" @click="downloadQrSvg">
+              下载二维码
+            </el-button>
+          </div>
+        </template>
       </div>
+      <el-empty v-else-if="qr" description="该周报没有可生成二维码的内容" :image-size="60" />
       <el-skeleton v-else :rows="6" animated />
     </el-dialog>
   </PageContainer>
@@ -366,6 +396,7 @@ import {
   fetchReportQrcode,
   fetchReports,
   fetchSchedule,
+  generateReportQrcode,
   plainFromMd,
   regenerateReport,
   resetReportContent,
@@ -373,6 +404,7 @@ import {
   type Report,
   type ReportJob,
   type ReportQrcode,
+  type ReportQrcodeItem,
   type ReportScheduleInfo,
 } from '@/api/report'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -453,10 +485,14 @@ const jobDetail = ref<ReportJob | null>(null)
 const manualCopyVisible = ref(false)
 const manualCopyText = ref('')
 
-// ---- 二维码（扫码看周报全文）
+// ---- 二维码（按模块生成；可先改内容再重新生成）
 const qrVisible = ref(false)
 const qrcodeLoading = ref(false)
 const qr = ref<ReportQrcode | null>(null)
+const qrActiveKey = ref('0')
+const qrDraft = ref('')
+const qrResult = ref<ReportQrcodeItem | null>(null)
+const qrRegenerating = ref(false)
 
 /* ------------------------------------------------------------------ 工具 */
 function statusMeta(r: Report) {
@@ -728,14 +764,46 @@ async function copyAll() {
   }
 }
 
-/* ------------------------------------------------------------------ 二维码 */
+/* ------------------------------------------------------------------ 二维码（按模块生成 / 改内容后再生成） */
+const qrActiveIndex = computed(() => Number(qrActiveKey.value) || 0)
+const qrActiveSection = computed(() => qr.value?.sections[qrActiveIndex.value] || null)
+/** 当前二维码展示的内容：优先用「改内容后重新生成」的结果，否则用该模块默认生成结果 */
+const qrDisplayItem = computed(() => qrResult.value || qrActiveSection.value)
+const qrDisplaySvg = computed(() => qrDisplayItem.value?.svg || '')
+const qrDisplayBytes = computed(() => qrDisplayItem.value?.bytes || 0)
+/** 输入框文本与当前二维码承载文本不一致 → 提示需重新生成 */
+const qrDirty = computed(() => {
+  const sec = qrActiveSection.value
+  return Boolean(sec) && qrDraft.value.trim() !== (qrDisplayItem.value?.text || '').trim()
+})
+
+function syncQrDraft() {
+  qrResult.value = null
+  qrDraft.value = qrActiveSection.value?.text || ''
+}
+
+watch(qrActiveKey, () => {
+  if (qrVisible.value) syncQrDraft()
+})
+
+function onQrClosed() {
+  qr.value = null
+  qrResult.value = null
+  qrDraft.value = ''
+  qrActiveKey.value = '0'
+}
+
 async function openQrcode() {
   if (!current.value) return
   qrVisible.value = true
   qrcodeLoading.value = true
   qr.value = null
+  qrResult.value = null
+  qrDraft.value = ''
+  qrActiveKey.value = '0'
   try {
     qr.value = await fetchReportQrcode(current.value.id)
+    syncQrDraft()
   } catch {
     // 拦截器已提示
     qrVisible.value = false
@@ -744,23 +812,43 @@ async function openQrcode() {
   }
 }
 
+async function regenerateQrcode() {
+  if (!current.value || !qrActiveSection.value) return
+  const text = qrDraft.value.trim()
+  if (!text) {
+    ElMessage.warning('二维码内容不能为空')
+    return
+  }
+  qrRegenerating.value = true
+  try {
+    qrResult.value = await generateReportQrcode(current.value.id, { text, title: qrActiveSection.value.title })
+    ElMessage.success('二维码已生成')
+  } catch {
+    /* 拦截器已提示（如超出容量 422） */
+  } finally {
+    qrRegenerating.value = false
+  }
+}
+
 async function copyQrText() {
-  if (!qr.value) return
-  const channel = await copyText(qr.value.text)
+  const item = qrDisplayItem.value
+  if (!item?.text) return
+  const channel = await copyText(item.text)
   if (channel === 'failed') {
-    manualCopyText.value = qr.value.text
+    manualCopyText.value = item.text
     manualCopyVisible.value = true
     return
   }
-  ElMessage.success('周报文本已复制')
+  ElMessage.success('二维码文本已复制')
 }
 
 function downloadQrSvg() {
-  if (!qr.value) return
-  const blob = new Blob([qr.value.svg], { type: 'image/svg+xml;charset=utf-8' })
+  const item = qrDisplayItem.value
+  if (!item?.svg) return
+  const blob = new Blob([item.svg], { type: 'image/svg+xml;charset=utf-8' })
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
-  a.download = `${qr.value.title || '周报'}-二维码.svg`
+  a.download = `${item.title || qr.value?.title || '周报'}-二维码.svg`
   a.click()
   URL.revokeObjectURL(a.href)
 }
@@ -1060,6 +1148,22 @@ onUnmounted(() => {
   align-items: center;
   gap: 10px;
 }
+.qr-hint {
+  width: 100%;
+  text-align: left;
+}
+.qr-tabs {
+  width: 100%;
+  :deep(.el-tabs__header) {
+    margin-bottom: 10px;
+  }
+  :deep(.el-tabs__item) {
+    font-size: 13px;
+  }
+}
+.qr-dirty {
+  width: 100%;
+}
 .qr-img {
   width: 240px;
   height: 240px;
@@ -1091,5 +1195,7 @@ onUnmounted(() => {
 .qr-ops {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
 }
 </style>
