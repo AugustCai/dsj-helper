@@ -17,16 +17,19 @@
           :maxlength="5000"
           show-word-limit
           :placeholder="placeholder"
+          @paste="onPasteImage"
         />
       </el-form-item>
 
       <!-- 附件：统一走 `AttachmentUploader`（点选 + **拖拽** + 上限 + 预览/删除，第 14 轮） -->
       <el-form-item label="附件">
         <AttachmentUploader
+          ref="uploaderRef"
           v-model="fileIds"
           :files="files"
           :limit="ATTACHMENT_LIMIT.task"
           variant="thumb"
+          hint="可点选 / 拖拽上传；截图也可以直接在说明框里 Ctrl+V 粘贴"
           @update:files="(v) => (files = v)"
         />
       </el-form-item>
@@ -49,6 +52,7 @@ import { post } from '@/api/http'
 import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
 import { ATTACHMENT_LIMIT } from '@/utils/constants'
+import { extractClipboardImages } from '@/utils/pasteImage'
 import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 const props = withDefaults(
@@ -95,6 +99,18 @@ const form = reactive({ content: '' })
 const files = ref<AttachmentFile[]>([])
 const fileIds = ref<number[]>([])
 const saving = ref(false)
+/** 附件上传器（粘贴截图时调 `uploadFiles`） */
+const uploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+
+/** 说明框粘贴图片 → 直接上传进附件；纯文本粘贴不拦截 */
+function onPasteImage(evt: ClipboardEvent) {
+  const picked = extractClipboardImages(evt)
+  if (!picked.length || !uploaderRef.value) return
+  evt.preventDefault()
+  void uploaderRef.value.uploadFiles(picked).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到附件`)
+  })
+}
 
 /**
  * 未保存保护（与「新建运维任务」一致）：

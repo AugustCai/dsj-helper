@@ -269,11 +269,12 @@
       <div class="note-sub">{{ noteTarget?.title }}</div>
       <el-form label-width="72px">
         <el-form-item label="备注">
-          <el-input v-model="noteForm.note" type="textarea" :rows="4" maxlength="5000" show-word-limit placeholder="记录处理进展、结论、需要说明的情况" />
+          <el-input v-model="noteForm.note" type="textarea" :rows="4" maxlength="5000" show-word-limit placeholder="记录处理进展、结论、需要说明的情况；截图可直接 Ctrl+V 粘贴" @paste="onNotePaste" />
         </el-form-item>
         <!-- 备注附件（第 14 轮：统一走 `AttachmentUploader`，点选 + 拖拽 + 上限 10） -->
         <el-form-item label="附件">
           <AttachmentUploader
+            ref="noteUploaderRef"
             v-model="noteFileIds"
             :files="noteForm.files"
             :limit="ATTACHMENT_LIMIT.task"
@@ -281,6 +282,7 @@
             :biz-id="taskId"
             variant="list"
             noun="步骤附件"
+            hint="可点选 / 拖拽上传；截图也可以直接在备注框里 Ctrl+V 粘贴"
             @update:files="(v) => (noteForm.files = v)"
           />
         </el-form-item>
@@ -298,14 +300,15 @@
           <el-input v-model="form.title" maxlength="255" show-word-limit placeholder="动词开头，如：确认源表最新分区" />
         </el-form-item>
         <el-form-item label="说明">
-          <el-input v-model="form.detail" type="textarea" :rows="3" maxlength="2000" show-word-limit placeholder="怎么做 / 验收标准（可选）" />
+          <el-input v-model="form.detail" type="textarea" :rows="3" maxlength="2000" show-word-limit placeholder="怎么做 / 验收标准（可选）；截图可直接 Ctrl+V 粘贴" @paste="onStepPaste" />
         </el-form-item>
         <el-form-item label="备注">
-          <el-input v-model="form.note" type="textarea" :rows="3" maxlength="5000" show-word-limit placeholder="处理过程补充说明（可随时改）" />
+          <el-input v-model="form.note" type="textarea" :rows="3" maxlength="5000" show-word-limit placeholder="处理过程补充说明（可随时改）；截图可直接 Ctrl+V 粘贴" @paste="onStepPaste" />
         </el-form-item>
         <!-- 步骤附件（第 14 轮：统一走 `AttachmentUploader`） -->
         <el-form-item label="附件">
           <AttachmentUploader
+            ref="stepUploaderRef"
             v-model="formFileIds"
             :files="form.files"
             :limit="ATTACHMENT_LIMIT.task"
@@ -313,6 +316,7 @@
             :biz-id="taskId"
             variant="list"
             noun="步骤附件"
+            hint="可点选 / 拖拽上传；截图也可以直接在说明 / 备注框里 Ctrl+V 粘贴"
             @update:files="(v) => (form.files = v)"
           />
         </el-form-item>
@@ -373,6 +377,7 @@ import UserAvatar from '@/components/common/UserAvatar.vue'
 import { ATTACHMENT_LIMIT } from '@/utils/constants'
 import { docIcon, docIconFullName } from '@/utils/docIcon'
 import { fmtTime } from '@/utils/format'
+import { extractClipboardImages } from '@/utils/pasteImage'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
 import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
@@ -447,6 +452,29 @@ const form = reactive<{ title: string; detail: string; note: string; files: Subt
 /** 附件 id 列表（`AttachmentUploader` 的 v-model；提交时以 `form.files` 为准） */
 const formFileIds = ref<number[]>([])
 const noteFileIds = ref<number[]>([])
+/** 两个弹窗各自的附件上传器（粘贴截图时调 `uploadFiles`） */
+const stepUploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+const noteUploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+
+/** 备注弹窗：备注框粘贴图片 → 上传进步骤附件 */
+function onNotePaste(evt: ClipboardEvent) {
+  const picked = extractClipboardImages(evt)
+  if (!picked.length || !noteUploaderRef.value) return
+  evt.preventDefault()
+  void noteUploaderRef.value.uploadFiles(picked).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到附件`)
+  })
+}
+
+/** 添加/编辑步骤弹窗：说明 / 备注框粘贴图片 → 上传进步骤附件 */
+function onStepPaste(evt: ClipboardEvent) {
+  const picked = extractClipboardImages(evt)
+  if (!picked.length || !stepUploaderRef.value) return
+  evt.preventDefault()
+  void stepUploaderRef.value.uploadFiles(picked).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到附件`)
+  })
+}
 
 /** 添加 / 编辑步骤弹窗的未保存保护（与「新建运维任务」一致） */
 const stepGuard = useUnsavedGuard({

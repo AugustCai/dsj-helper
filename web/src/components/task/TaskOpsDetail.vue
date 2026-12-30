@@ -403,15 +403,17 @@
           />
         </el-form-item>
         <el-form-item label="说明">
-          <el-input v-model="assignForm.content" type="textarea" :rows="3" placeholder="可填写派发说明" />
+          <el-input v-model="assignForm.content" type="textarea" :rows="3" placeholder="可填写派发说明；截图可直接 Ctrl+V 粘贴" @paste="onAssignPaste" />
         </el-form-item>
         <!-- 派发附件：统一走 `AttachmentUploader`（点选 + 拖拽 + 上限 10，第 14 轮） -->
         <el-form-item label="附件">
           <AttachmentUploader
+            ref="assignUploaderRef"
             v-model="assignFileIds"
             :files="assignFiles"
             :limit="ATTACHMENT_LIMIT.task"
             variant="thumb"
+            hint="可点选 / 拖拽上传；截图也可以直接在说明框里 Ctrl+V 粘贴"
             @update:files="(v) => (assignFiles = v)"
           />
         </el-form-item>
@@ -738,6 +740,7 @@ import {
   upgradeablePriorities,
 } from '@/utils/constants'
 import { fmtDate, fmtTime } from '@/utils/format'
+import { extractClipboardImages } from '@/utils/pasteImage'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
 import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
@@ -811,6 +814,18 @@ const assignForm = reactive<{ assignee_id: number | null; due_at: string | null;
  */
 const assignFiles = ref<AttachmentFile[]>([])
 const assignFileIds = ref<number[]>([])
+/** 派发附件上传器（说明框粘贴截图时调 `uploadFiles`） */
+const assignUploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+
+/** 派发说明框粘贴图片 → 直接上传进派发附件；纯文本粘贴不拦截 */
+function onAssignPaste(evt: ClipboardEvent) {
+  const picked = extractClipboardImages(evt)
+  if (!picked.length || !assignUploaderRef.value) return
+  evt.preventDefault()
+  void assignUploaderRef.value.uploadFiles(picked).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到附件`)
+  })
+}
 /** 派发弹窗未保存保护（与「新建运维任务」一致） */
 const assignGuard = useUnsavedGuard({
   label: '派发任务',
