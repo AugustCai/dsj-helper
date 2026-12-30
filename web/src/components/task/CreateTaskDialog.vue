@@ -97,21 +97,23 @@
           v-model="form.description"
           type="textarea"
           :rows="6"
-          placeholder="纯文本描述问题现象；选分类后会自动带入该分类的模板"
+          placeholder="纯文本描述问题现象；选分类后会自动带入该分类的模板；截图可直接 Ctrl+V 粘贴"
           maxlength="5000"
           show-word-limit
+          @paste="onProblemPaste"
         />
       </el-form-item>
 
       <!-- 问题描述附件（第 14 轮：统一走 `AttachmentUploader`，点选 + 拖拽 + 上限 10） -->
       <el-form-item label="问题描述附件">
         <AttachmentUploader
+          ref="uploaderRef"
           v-model="fileIds"
           :files="attachments"
           :limit="ATTACHMENT_LIMIT.task"
           variant="thumb"
           noun="问题描述附件"
-          hint="截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载"
+          hint="截图、日志、导出的明细都可以附上；图片支持在线查看，其它格式可下载。截图也可以直接在「问题描述」里 Ctrl+V 粘贴"
           @update:files="(v) => (attachments = v)"
         />
       </el-form-item>
@@ -159,6 +161,7 @@ import type { AttachmentFile } from '@/components/task/AttachmentList.vue'
 import ReporterPicker from '@/components/task/ReporterPicker.vue'
 import { useAuthStore } from '@/stores/auth'
 import { ATTACHMENT_LIMIT, TASK_PRIORITY_HELP, TASK_PRIORITY_OPTIONS } from '@/utils/constants'
+import { extractClipboardImages } from '@/utils/pasteImage'
 
 const props = defineProps<{
   modelValue: boolean
@@ -274,6 +277,18 @@ async function searchUsers(kw: string) {
  */
 const attachments = ref<AttachmentFile[]>([])
 const fileIds = ref<number[]>([])
+/** 问题描述附件上传器（粘贴截图时调 `uploadFiles`） */
+const uploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+
+/** 问题描述框粘贴图片 → 直接上传进「问题描述附件」；纯文本粘贴不拦截 */
+function onProblemPaste(evt: ClipboardEvent) {
+  const files = extractClipboardImages(evt)
+  if (!files.length || !uploaderRef.value) return
+  evt.preventDefault()
+  void uploaderRef.value.uploadFiles(files).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到问题描述附件`)
+  })
+}
 
 function reset() {
   formRef.value?.clearValidate?.()

@@ -43,7 +43,8 @@
       :rows="6"
       :maxlength="20000"
       show-word-limit
-      placeholder="问题现象、影响范围、期望结果…（纯文本）"
+      placeholder="问题现象、影响范围、期望结果…（纯文本）；截图可直接 Ctrl+V 粘贴"
+      @paste="onProblemPaste"
     />
 
     <!--
@@ -60,13 +61,14 @@
       </div>
 
       <AttachmentUploader
+        ref="uploaderRef"
         v-model="draftIds"
         :files="editing ? draftFiles : files"
         :limit="ATTACHMENT_LIMIT.task"
         :disabled="!editing"
         variant="list"
         noun="问题描述附件"
-        hint=""
+        :hint="editing ? '截图可直接在问题描述框里 Ctrl+V 粘贴上传' : ''"
         @update:files="(v) => (draftFiles = v)"
         @change="onFilesChanged"
       />
@@ -91,6 +93,7 @@ import AttachmentUploader from '@/components/task/AttachmentUploader.vue'
 import TaskProblemReview from '@/components/task/TaskProblemReview.vue'
 import { ATTACHMENT_LIMIT } from '@/utils/constants'
 import { isImageAttachment } from '@/utils/docIcon'
+import { extractClipboardImages } from '@/utils/pasteImage'
 import { TOOLTIP_DELAY } from '@/utils/tooltip'
 
 /**
@@ -159,6 +162,22 @@ const draft = ref('')
  */
 const draftFiles = ref<TaskFile[]>([])
 const draftIds = ref<number[]>([])
+/** 问题描述附件上传器（编辑态粘贴截图时调 `uploadFiles`） */
+const uploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+
+/**
+ * 问题描述编辑框粘贴图片 → 直接上传进「问题描述附件」（进 `draftFiles`，保存时随 `file_ids` 提交）。
+ * 仅编辑态有效；纯文本粘贴不拦截。
+ */
+function onProblemPaste(evt: ClipboardEvent) {
+  if (!editing.value || !uploaderRef.value) return
+  const files = extractClipboardImages(evt)
+  if (!files.length) return
+  evt.preventDefault()
+  void uploaderRef.value.uploadFiles(files).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到问题描述附件，保存后生效`)
+  })
+}
 
 /** 只读态展示父组件传来的附件；编辑态展示草稿 */
 const files = computed<TaskFile[]>(() => (editing.value ? draftFiles.value : props.files || []))

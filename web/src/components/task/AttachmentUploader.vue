@@ -247,16 +247,16 @@ function onPickFile(file: UploadFile) {
  * 上限判断用 `filled`（已选 + 排队中）：一次拖 8 个、已选 5 个时，
  * 只有前 5 个该进去，其余提示超限 —— 不能等它们都传完才发现超了（那时文件已在服务器上）。
  */
-async function doUpload(raw: File, displayName?: string) {
+async function doUpload(raw: File, displayName?: string): Promise<boolean> {
   if (filled.value >= props.limit) {
     ElMessage.warning(`${props.noun}最多 ${props.limit} 个`)
     emit('over-limit', { attempted: filled.value + 1, limit: props.limit })
-    return
+    return false
   }
   // 类型预判（`accept` 只是选择框过滤，拖拽不受它约束，这里补一道）
   if (props.accept && !matchAccept(raw, props.accept)) {
     ElMessage.warning(`只支持 ${props.accept} 类型的文件`)
-    return
+    return false
   }
   pending.value += 1
   try {
@@ -276,8 +276,10 @@ async function doUpload(raw: File, displayName?: string) {
     }
     items.value = [...items.value, item]
     emitChange(item)
+    return true
   } catch {
     /* http.ts 已 toast；单个失败不影响其余文件 */
+    return false
   } finally {
     pending.value = Math.max(0, pending.value - 1)
   }
@@ -325,7 +327,20 @@ function getFileIds(): number[] {
   return items.value.map((f) => f.id)
 }
 
-defineExpose({ reset, getFileIds })
+/**
+ * 对外暴露：上传一组已经拿到的 `File`（**问题描述框粘贴截图**用）。
+ * 逐个走 `doUpload`，与点选/拖拽共用同一套上限校验、排队计数与 `biz_type/biz_id`；
+ * 返回成功加入的个数（上限已满/类型不符的原因由 `doUpload` 内提示）。
+ */
+async function uploadFiles(files: File[]): Promise<number> {
+  let added = 0
+  for (const f of files) {
+    if (await doUpload(f)) added += 1
+  }
+  return added
+}
+
+defineExpose({ reset, getFileIds, uploadFiles })
 
 // 父组件外部替换了 files（打开另一张任务 / 重置）→ 覆盖内部状态
 watch(

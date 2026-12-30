@@ -146,6 +146,12 @@
       **调用方只传 `v-model` + `:limit` + `:files`**，禁止再写 `<el-upload>` 自建拖拽。
       覆盖的 7 个调用点：新建任务弹窗、任务列表建单、问题描述附件、实施步骤附件（新增/备注两处）、
       处理记录/全部流转动作弹窗、派发弹窗、图片识别建单（`:limit="5" accept="image/*"`）。
+    - **问题描述框粘贴截图（第 17 轮）**：新建运维任务 / 新建专项任务 / 任务详情「问题描述」编辑态的 textarea
+      支持 `Ctrl+V` 粘贴图片，**自动上传进「问题描述附件」**（复用 `AttachmentUploader.uploadFiles(files)`，
+      与点选/拖拽同一套上限校验、排队计数与 `bizType`）。剪贴板解析统一走 `web/src/utils/pasteImage.ts`
+      的 `extractClipboardImages(evt)`：**只认 `image/*`**（纯文本粘贴不拦截），剪贴板截图无有意义文件名，
+      统一重命名为 `粘贴图片-YYYYMMDD-HHmmss-N.<ext>`。新增"问题描述文本框 + 附件区"时照此接 `@paste` +
+      uploader 的 `ref`，不要另写一套剪贴板解析。
     - **`bizType` / `bizId` 是权限刚需**：`POST /files` 不挂任务时 `file.can_read` 只认上传者本人与管理员，
       别人打开会 403。凡是"给这张任务的人看的附件"都必须传 `biz-type="task" :biz-id="taskId"`（实施步骤即如此）。
     - **所有流程动作都能带附件**：后端 `flow_*` 一直都收 `file_ids` 并写进 `task_progress.file_ids`。

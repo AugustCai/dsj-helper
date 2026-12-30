@@ -732,20 +732,22 @@
               v-model="createForm.problem"
               type="textarea"
               :rows="7"
-              placeholder="纯文本描述问题现象，不需要写 Markdown；选中任务分类后这里会按模板自动铺好"
+              placeholder="纯文本描述问题现象，不需要写 Markdown；选中任务分类后这里会按模板自动铺好；截图可直接 Ctrl+V 粘贴"
               maxlength="5000"
               show-word-limit
+              @paste="onProblemPaste"
             />
           </el-form-item>
           <!-- 问题描述附件（第 14 轮：统一走 `AttachmentUploader`，点选 + 拖拽 + 上限 10） -->
           <el-form-item label="问题描述附件">
             <AttachmentUploader
+              ref="problemUploaderRef"
               v-model="createForm.file_ids"
               :files="problemAttachments"
               :limit="ATTACHMENT_LIMIT.task"
               variant="thumb"
               noun="问题描述附件"
-              hint="截图、日志、导出的明细都可以附上；图片可在线查看，PDF 与文本也能直接预览，其它格式请下载后查看"
+              hint="截图、日志、导出的明细都可以附上；图片可在线查看，PDF 与文本也能直接预览，其它格式请下载后查看。截图也可以直接在「问题描述」里 Ctrl+V 粘贴"
               @update:files="(v) => (problemAttachments = v)"
             />
           </el-form-item>
@@ -919,6 +921,7 @@ import {
 import { dueText, fmtDate, fmtTime, isOverdue } from '@/utils/format'
 import { DEFAULT_BRAND_NAME, fetchBrandName } from '@/utils/brand'
 import { copyText } from '@/utils/clipboard'
+import { extractClipboardImages } from '@/utils/pasteImage'
 import { useUnsavedGuard } from '@/utils/unsavedGuard'
 
 interface TaskRow {
@@ -2309,6 +2312,21 @@ function resetCreate() {
  */
 type Attachment = AttachmentFile
 const problemAttachments = ref<Attachment[]>([])
+/** 问题描述附件上传器（粘贴截图时调 `uploadFiles`） */
+const problemUploaderRef = ref<InstanceType<typeof AttachmentUploader> | null>(null)
+
+/**
+ * 问题描述框粘贴图片 → 直接上传到「问题描述附件」。
+ * 只拦含图片的粘贴；纯文本粘贴不拦截（`extractClipboardImages` 返回空直接放行）。
+ */
+function onProblemPaste(evt: ClipboardEvent) {
+  const files = extractClipboardImages(evt)
+  if (!files.length || !problemUploaderRef.value) return
+  evt.preventDefault()
+  void problemUploaderRef.value.uploadFiles(files).then((n) => {
+    if (n > 0) ElMessage.success(`已粘贴并上传 ${n} 张图片到问题描述附件`)
+  })
+}
 
 
 async function doCreate() {
