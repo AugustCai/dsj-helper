@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.core.errors import AppError
+from app.core.errors import AppError, forbidden
 from app.core.logging import get_logger
 from app.core.pagination import parse_page
 from app.core.permissions import CurrentUser, get_current_user, require_action, require_admin, require_page
@@ -296,6 +296,8 @@ async def create_task(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(require_action("task.list.create")),
 ):
+    if payload.sync_to_tms and not current.has("task:tms_sync"):
+        raise forbidden("缺少权限：同步到三方任务系统（task:tms_sync）")
     row = None
     try:
         row = service.create_task(
@@ -334,6 +336,7 @@ async def create_task(
             file_ids=payload.file_ids,
             category_template_values=payload.template_values,
             allow_default_category=False,
+            sync_to_tms=bool(payload.sync_to_tms),
         )
     except AppError as exc:
         # 分类三项校验的子码提升为顶层 code（`CATEGORY_NOT_FOUND` / `CATEGORY_DISABLED` /
@@ -378,6 +381,16 @@ async def create_task(
             logger.warning("建单后期进度重算失败（task=%s）：%s", row.id, exc)
     out = service.serialize_detail(db, row, current)
     out["ai"] = ai_result
+    # 三方任务系统（docs/34）：提交后触发 outbox 投递（失败由 worker 兜底）；关闭总开关时仍建单但不入队
+    log_id = getattr(row, "_tms_log_id", None)
+    if payload.sync_to_tms:
+        if log_id:
+            from app.modules.task.tms_sync import kick_deliver_async
+
+            kick_deliver_async(log_id)
+            out["tms"] = {"requested": True, "log_id": log_id}
+        else:
+            out["tms"] = {"requested": False, "log_id": None, "reason": "未开启三方对接或未配置"}
     return out
 
 

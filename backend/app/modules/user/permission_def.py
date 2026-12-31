@@ -246,6 +246,9 @@ PAGES: list[PageDef] = [
     # 进这个 Tab 靠宿主 `menu:sys.settings`；能不能备份/下载/删除/改定时，各由 `backup:*` 操作码决定
     # （默认只给 admin，见 `SYS_ONLY_CODES`）。
     TabHiddenPageDef("sys.backup", "数据备份", "system", "/system/settings?tab=backup", "sys-backup", "系统设置", "FolderOpened", tab_of="sys.settings"),
+    # 工作任务对接三方 TMS（docs/34）：系统设置第 5 个 Tab；进 Tab 靠宿主 `menu:sys.settings`，
+    # 能否配置/立即同步由 `tms:config`（默认仅 admin）决定。
+    TabHiddenPageDef("sys.tms", "工作任务", "system", "/system/settings?tab=tms", "sys-tms", "系统设置", "Connection", tab_of="sys.settings"),
 ]
 
 # ---- 台账（docs/23a §13.2：**由 SPECS 生成式展开，禁止逐台账手写**）----
@@ -386,6 +389,8 @@ ACTIONS: list[ActionDef] = [
     _a("task.detail.share", "分享", "task:share", "task.detail"),
     _a("task.detail.urge", "催办", "task:urge", "task.detail", "催办任务相关人员（每任务每天一次；仅任务负责人可催办，业务层再校验）"),
     _a("task.detail.close", "关闭/删除任务", "task:close", "task.detail"),
+    # 三方任务系统（docs/34）：列表同步按钮 / 详情同步到三方 / 新建任务勾选同步（默认授 admin/leader/operator）
+    _a("task.list.tms_sync", "同步三方任务系统", "task:tms_sync", "task.list", "列表「同步三方任务」、详情「同步到三方系统」、新建任务勾选同步到三方"),
     # 任务分类（docs/22 §5.5）。原来只有一个 `task_template:write` 管全部操作，
     # 现在按"查看 / 改 / 删 / AI 生成"拆成 4 个码：能建≠能删、写模板的人不一定有 CRUD 权。
     # ⚠️ 这 3 个非只读码全部登记在 `_CATEGORY_NO_DEFAULT_ACTION_CODES`，**默认不授予内置角色**，
@@ -498,6 +503,8 @@ ACTIONS: list[ActionDef] = [
     _a("sys.backup.download", "下载备份", "backup:download", "sys.backup", "整库快照，含敏感数据"),
     _a("sys.backup.delete", "删除备份", "backup:delete", "sys.backup"),
     _a("sys.backup.config", "定时备份设置", "backup:config", "sys.backup"),
+    # ------------------------------------------------------------------ 工作任务对接（docs/34）
+    _a("sys.tms.config", "工作任务对接配置", "tms:config", "sys.tms", "三方任务系统对接配置、测试连接、立即同步、用户映射维护、同步日志查看"),
     # ------------------------------------------------------------------ 台账设置（docs/31，动态台账）
     # **只声明不授权**：4 个码全部进 `SYS_ONLY_CODES`（默认只给 admin），内置角色一个都不给。
     # 为什么 write 必须最严：动态台账的 SQL 由管理员手写，等于"把源库任意表搬到页面上"（R6）。
@@ -1054,6 +1061,8 @@ _SYS_PAGE_KEYS = {
     "sys.ledger_setting",
     # 数据备份（docs/29）：Tab 页，跟随 sys.settings 的宿主关系，但操作码默认只给 admin
     "sys.backup",
+    # 工作任务对接三方 TMS（docs/34）：Tab 页，默认只给 admin
+    "sys.tms",
 }
 
 # 「系统管理 / 权限配置」相关权限码：**默认只给 admin**（Q7 确认）。
@@ -1100,6 +1109,8 @@ SYS_ONLY_CODES: set[str] = {
     "ledger_dynamic:verify",
     # 内置台账配置（docs/33）：默认只给 admin（仅改展示/字段开关，不授予业务读者）
     "ledger_builtin:write",
+    # 工作任务对接（docs/34）：配置/秘钥/用户映射默认只给 admin
+    "tms:config",
 }
 
 # 页面码默认授权（leader / operator 共同的部分）

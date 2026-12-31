@@ -1,6 +1,6 @@
 <template>
   <div class="settings-page">
-    <PageContainer title="系统设置" sub="通知配置 / AI 配置 / 系统偏好 三块全局配置集中在这里">
+    <PageContainer title="系统设置" sub="通知配置 / AI 配置 / 系统偏好 / 数据备份 / 工作任务 全局配置集中在这里">
 
       <!-- ============ Tags（用户说的"用多个 Tags 装下这几个页面"） ============ -->
       <div class="tag-bar" role="tablist">
@@ -43,7 +43,7 @@
 
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { FolderOpened, MagicStick, Message, Setting } from '@element-plus/icons-vue'
+import { Connection, FolderOpened, MagicStick, Message, Setting } from '@element-plus/icons-vue'
 import { computed, defineAsyncComponent, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -69,7 +69,7 @@ import { useAuthStore } from '@/stores/auth'
  */
 interface SettingsTab {
   /** 与路由 query `?tab=` 一致；旧路由 /system/notify → tab=notify 等靠它落位 */
-  name: 'notify' | 'ai' | 'pref' | 'backup'
+  name: 'notify' | 'ai' | 'pref' | 'backup' | 'tms'
   label: string
   icon: Component
   /** 任一权限码满足即可见（空数组 = 人人可见；本页目前没有这种 Tag） */
@@ -114,6 +114,14 @@ const TABS: SettingsTab[] = [
     codes: ['backup:view'],
     comp: defineAsyncComponent(() => import('@/views/system/BackupView.vue')),
   },
+  {
+    // 工作任务对接三方 TMS（docs/34）：配置/用户映射/同步日志，权限码 `tms:config`（默认仅 admin）
+    name: 'tms',
+    label: '工作任务',
+    icon: Connection,
+    codes: ['tms:config'],
+    comp: defineAsyncComponent(() => import('@/views/system/TmsView.vue')),
+  },
 ]
 
 /**
@@ -137,7 +145,7 @@ const activeComp = computed(() => visibleTabs.value.find((t) => t.name === curre
 /** URL 里的 `?tab=` 是唯一事实来源（可分享、可刷新、可从旧路径重定向进来） */
 function tabFromRoute(): SettingsTab['name'] | null {
   const raw = String(route.query.tab ?? '')
-  return (['notify', 'ai', 'pref', 'backup'] as const).find((t) => t === raw) ?? null
+  return (['notify', 'ai', 'pref', 'backup', 'tms'] as const).find((t) => t === raw) ?? null
 }
 
 /**

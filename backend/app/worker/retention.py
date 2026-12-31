@@ -122,7 +122,19 @@ def purge_old_rows(db: Session, *, now=None) -> dict[str, int]:
         db.rollback()
         logger.exception("清理导入临时文件失败")
 
-    if any(result.get(k) for k in ("inspect_job", "inspect_snapshot", "notify_log", "audit_log", "sys_log", "import_files")):
+    # 8) 三方接口调用日志（docs/34）：保留 90 天（与接口请求日志 / 推送记录同口径）
+    try:
+        from app.modules.task.tms_models import TaskTmsApiLog
+
+        cutoff = now - timedelta(days=90)
+        n = db.execute(delete(TaskTmsApiLog).where(TaskTmsApiLog.created_at < cutoff)).rowcount or 0
+        result["tms_api_log"] = int(n)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("清理 task_tms_api_log 失败")
+
+    if any(result.get(k) for k in ("inspect_job", "inspect_snapshot", "notify_log", "audit_log", "sys_log", "import_files", "tms_api_log")):
         logger.info("数据清理完成：%s", result)
     return result
 

@@ -21,6 +21,10 @@ ROUTERS: list[tuple[str, str, str, str]] = [
     ("app.modules.alert.router", "router", "/api/v1", "alert"),
     ("app.modules.notify.router", "router", "/api/v1", "notify"),
     ("app.modules.file.router", "router", "/api/v1", "file"),
+    # ---- 工作任务对接三方 TMS（docs/34）----
+    # ⚠️ 必须排在 task.router 之前：`/tasks/tms/meta`、`/tasks/tms/sync` 为静态路径，
+    #    与 `/tasks/{task_id}` 同前缀，后注册会被 `{task_id}` 抢去按 int 解析 → 422。
+    ("app.modules.task.tms_router", "router", "/api/v1", "task-tms"),
     ("app.modules.task.router", "router", "/api/v1", "task"),
     ("app.modules.ai.router", "router", "/api/v1", "ai"),
     ("app.modules.report.router", "router", "/api/v1", "report"),

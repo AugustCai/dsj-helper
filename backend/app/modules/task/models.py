@@ -216,6 +216,31 @@ URGE_SOURCE_MANUAL = "manual"
 URGE_SOURCE_AUTO = "auto"
 URGE_SOURCES = [URGE_SOURCE_MANUAL, URGE_SOURCE_AUTO]
 
+# ---------------------------------------------------------------- 三方任务系统（TMS，docs/34）
+# 处理记录的两个"三方"动作（task_progress.action 列为 String(16)，够用）：
+ACT_TMS_PROGRESS = "tms_progress"   # 由三方系统拉回的进度汇报
+ACT_TMS_IMPORT = "tms_import"       # 由三方系统首次导入入库的说明行
+# 进度来源（task_progress.source）
+PROGRESS_SOURCE_LOCAL = "local"
+PROGRESS_SOURCE_TMS = "tms"
+# 任务侧同步状态（task.tms_sync_state）
+TMS_STATE_NONE = ""
+TMS_STATE_LINKED = "linked"
+TMS_STATE_CONFLICT = "conflict"
+TMS_STATE_FAILED = "failed"
+TMS_STATE_MISSING = "missing"
+TMS_STATE_SYNCING = "syncing"
+# 任务来源（task.tms_origin）
+TMS_ORIGIN_PUSH = "push"
+TMS_ORIGIN_PULL = "pull"
+# 同步日志状态（task_tms_sync_log.status）
+TMS_LOG_PENDING = "pending"
+TMS_LOG_SUCCESS = "success"
+TMS_LOG_FAILED = "failed"
+TMS_LOG_SKIPPED = "skipped"
+TMS_LOG_DUPLICATE = "duplicate"
+TMS_LOG_CONFLICT = "conflict"
+
 
 class Task(PkMixin, TimestampMixin, Base):
     __tablename__ = "task"
@@ -233,6 +258,9 @@ class Task(PkMixin, TimestampMixin, Base):
         Index("idx_task_category", "category_id", "status"),
         # 挂起（第 13 轮）：列表「挂起恒排最后」与挂起池筛选
         Index("idx_task_suspended", "status", "suspended_at"),
+        # 三方任务系统（docs/34）：TMS 主键唯一 + 同步状态筛选
+        UniqueConstraint("tms_task_id", name="uk_task_tms_task_id"),
+        Index("idx_task_tms_state", "tms_sync_state"),
     )
 
     task_no: Mapped[str] = mapped_column(String(32), nullable=False, comment="展示单号 TSK-20261203-0001")
@@ -317,6 +345,19 @@ class Task(PkMixin, TimestampMixin, Base):
         String(16), nullable=True, comment="closed 的来源：confirm 确认完成 / stop 直接停止 / cancel 撤销（空=历史数据）"
     )
 
+    # ------------------------------------------------ 三方任务系统 TMS 对接（docs/34）
+    tms_task_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="TMS 任务主键（save 返回 task.taskId）")
+    tms_seq_no: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="TMS 任务编号")
+    tms_origin: Mapped[str] = mapped_column(String(8), nullable=False, default="", server_default="", comment="push=本地建单推送 / pull=三方拉取入库 / 空=未关联")
+    tms_sync_state: Mapped[str] = mapped_column(String(16), nullable=False, default="", server_default="", comment="linked/conflict/failed/missing/syncing/空")
+    tms_status: Mapped[str | None] = mapped_column(String(24), nullable=True, comment="TMS 侧状态码 NOT_STARTED/DOING/BLOCKED/PENDING_CONFIRM/DONE/CANCELED")
+    tms_progress_percent: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="TMS 侧进度百分比（仅展示，不覆盖本地口径）")
+    tms_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="最近一次成功同步时间(UTC)")
+    tms_sync_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="最近一次双方一致的映射字段指纹 sha256")
+    tms_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="最近一次双方一致的映射字段快照（三向合并 base）")
+    tms_sync_error: Mapped[str | None] = mapped_column(String(500), nullable=True, comment="最近一次失败/冲突原因（中文）")
+    tms_received_date: Mapped[date | None] = mapped_column(Date, nullable=True, comment="TMS 任务接收日")
+
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Task {self.id} {self.task_no} {self.task_type}/{self.status}>"
 
@@ -346,7 +387,20 @@ class TaskProgress(PkMixin, Base):
     content: Mapped[str | None] = mapped_column(Text, nullable=True, comment="处理说明")
     file_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="本条记录附件 file_id 列表（≤20，图片/文件均可）")
     rejected_from: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="仅 reject：被打回的上一条记录 id")
+    # ---- 三方任务系统 TMS（docs/34）
+    source: Mapped[str] = mapped_column(
+        String(8), nullable=False, default=PROGRESS_SOURCE_LOCAL, server_default=PROGRESS_SOURCE_LOCAL, comment="local 本地 / tms 三方拉取"
+    )
+    tms_ref: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="入站去重指纹 sha1（本地记录为空）")
+    tms_author: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="三方汇报人原始显示名")
+    tms_percent: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="该条进展同时汇报的进度（0~98）")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="创建时间(UTC)")
+
+    __table_args__ = (
+        Index("idx_task_progress_task_created", "task_id", "created_at"),
+        Index("idx_task_progress_action", "task_id", "action"),
+        Index("idx_task_progress_tms_ref", "task_id", "tms_ref"),
+    )
 
 
 class TaskAlert(Base):
@@ -612,3 +666,7 @@ class TaskUrgeLog(PkMixin, Base):
     recipient_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="实际通知的收件人 id（去重后）")
     recipient_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="实际通知人数")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="催办时间(UTC)")
+
+
+# 三方对接表（docs/34）：放在独立文件，导入即注册到 Base.metadata
+from app.modules.task import tms_models  # noqa: E402,F401

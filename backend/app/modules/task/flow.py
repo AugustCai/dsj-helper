@@ -268,6 +268,25 @@ def _write_progress(
     return rec
 
 
+
+
+def _tms_after(db: Session, row: Task, action: str, user: CurrentUser, **kw: Any) -> int | None:
+    """三方任务系统（TMS）进度汇报钩子：只写本地 outbox（pending）+ 安排异步投递，任何异常都吞掉。"""
+    try:
+        from app.modules.task import tms_hooks
+
+        lid = tms_hooks.enqueue_progress(db, row, action, user, **kw)
+        if lid:
+            from app.modules.task.tms_sync import kick_deliver_async
+
+            kick_deliver_async(lid)
+        return lid
+    except Exception as exc:  # noqa: BLE001 - 三方钩子绝不能反噬本地流转
+        import logging
+
+        logging.getLogger(__name__).warning("TMS 进度钩子失败（task=%s action=%s）：%s", getattr(row, "id", None), action, exc)
+        return None
+
 def _require_text(value: str | None, label: str) -> str:
     text = (value or "").strip()
     if not text:
@@ -597,6 +616,7 @@ def flow_start(
         link=f"/task/{row.id}",
     )
     db.flush()
+    _tms_after(db, row, "start", user, content=content)
     return flow_snapshot(db, row, user)
 
 
@@ -639,6 +659,7 @@ def flow_add_progress(
         link=f"/task/{row.id}",
     )
     db.flush()
+    _tms_after(db, row, "process", user, content=text)
     return flow_snapshot(db, row, user)
 
 
@@ -678,6 +699,7 @@ def flow_submit(
     )
     _auto_resolve_alerts(db, row)
     db.flush()
+    _tms_after(db, row, "submit", user, content=text)
     return flow_snapshot(db, row, user)
 
 
@@ -715,6 +737,7 @@ def flow_confirm(
     # 放在 flush 之后、与任务状态**同一事务**内；钩子内部**不 rollback、不抛异常**，
     # 失败只 warn（worker 每日兜底重算），因此不会反噬任务确认。
     _project_phase_hook(db, row.id)
+    _tms_after(db, row, "confirm", user, content=comment, reason=comment)
     return flow_snapshot(db, row, user)
 
 
@@ -790,6 +813,7 @@ def flow_reject(
         link=f"/task/{row.id}",
     )
     db.flush()
+    _tms_after(db, row, "reject", user, reason=text, content=text)
     return flow_snapshot(db, row, user)
 
 
@@ -826,6 +850,7 @@ def flow_reopen(
     )
     db.flush()
     _project_phase_hook(db, row.id)  # 重开：该期从"全部闭环"退回未闭环，计数需重算
+    _tms_after(db, row, "reopen", user, reason=text)
     return flow_snapshot(db, row, user)
 
 
@@ -865,6 +890,7 @@ def flow_cancel(
     )
     db.flush()
     _project_phase_hook(db, row.id)  # 撤销也是"closed"，期内计数要重算（docs/20 §7.1）
+    _tms_after(db, row, "cancel", user, reason=text)
     return flow_snapshot(db, row, user)
 
 
@@ -913,6 +939,7 @@ def flow_stop(
     db.flush()
     # 停止也是"closed"：专项期内计数要重算（docs/20 §7.1），与 confirm 同口径
     _project_phase_hook(db, row.id)
+    _tms_after(db, row, "stop", user, reason=tex)
     return flow_snapshot(db, row, user)
 
 
@@ -957,6 +984,7 @@ def flow_suspend(
         link=f"/task/{row.id}",
     )
     db.flush()
+    _tms_after(db, row, "suspend", user, reason=tex)
     return flow_snapshot(db, row, user)
 
 
@@ -1001,6 +1029,7 @@ def flow_resume(
         link=f"/task/{row.id}",
     )
     db.flush()
+    _tms_after(db, row, "resume", user, content=tex)
     return flow_snapshot(db, row, user)
 
 

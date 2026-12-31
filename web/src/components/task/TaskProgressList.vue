@@ -22,6 +22,10 @@
         <span class="rec-time">{{ fmtTime(rec.created_at) }}</span>
         <span class="rec-actor">{{ rec.actor_name }}</span>
         <el-tag size="small" :type="tagType(rec.action)" effect="plain">{{ rec.action_label || actionLabel(rec.action) }}</el-tag>
+        <!-- 三方任务系统（docs/34）：来自 TMS 的进度汇报徽标 -->
+        <el-tag v-if="rec.source === 'tms' || rec.tms_author" size="small" type="info" effect="plain" title="来自三方任务管理系统的进度汇报">三方</el-tag>
+        <span v-if="rec.tms_author" class="rec-actor">{{ rec.tms_author }}</span>
+        <span v-if="rec.tms_percent != null" class="term-hint">进度 {{ rec.tms_percent }}%</span>
         <span v-if="transitionText(rec)" class="rec-transition">{{ transitionText(rec) }}</span>
         <el-tag v-if="rec.rejected_from" size="small" type="danger" effect="plain" class="ml-auto">
           打回自 #{{ rec.rejected_from }}
@@ -66,6 +70,10 @@ export interface TaskProgressItem {
   /** 附件元信息（老接口没有这个字段时退化为用 `file_ids` 渲染） */
   files?: ProgressFile[]
   rejected_from?: number | null
+  /** 三方任务系统（docs/34）：来源 local/tms、三方汇报人、汇报进度 */
+  source?: string
+  tms_author?: string | null
+  tms_percent?: number | null
   created_at: string
 }
 

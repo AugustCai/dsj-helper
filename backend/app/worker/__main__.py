@@ -31,6 +31,7 @@ from app.worker import (
     scheduler,
     task_reminder,
     task_urge,
+    tms_sync,
 )
 
 logger = get_logger("worker")
@@ -76,6 +77,8 @@ def main() -> int:
             ("report_jobs", report_jobs.run_forever),
             # 数据库备份：scheduler 负责"到点入队"，这里负责"执行 mysqldump"（docs/29 §5.4）
             ("backup_jobs", backup_jobs.run_forever),
+            # 工作任务对接三方 TMS（docs/34）：自动同步（interval/daily）+ outbox 重试
+            ("tms_sync", tms_sync.run_forever),
         ],
     )
 

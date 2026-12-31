@@ -127,6 +127,7 @@ declare module 'vue' {
     TaskProgressList: typeof import('./components/task/TaskProgressList.vue')['default']
     TaskStatusTag: typeof import('./components/common/TaskStatusTag.vue')['default']
     TaskSubtaskPanel: typeof import('./components/task/TaskSubtaskPanel.vue')['default']
+    TmsApiLogPanel: typeof import('./components/system/TmsApiLogPanel.vue')['default']
     UserAvatar: typeof import('./components/common/UserAvatar.vue')['default']
     WidgetCard: typeof import('./components/board/WidgetCard.vue')['default']
     WidgetRenderer: typeof import('./components/board/WidgetRenderer.vue')['default']

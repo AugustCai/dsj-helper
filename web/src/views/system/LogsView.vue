@@ -17,7 +17,7 @@
   避免一进页面就打三个列表接口。
 -->
 <template>
-  <PageContainer title="系统日志" sub="排查用：谁改了什么（审计）、AI 为什么失败（调用日志）、接口为什么报错（运行日志）">
+  <PageContainer title="系统日志" sub="排查用：谁改了什么（审计）、AI 为什么失败（调用日志）、接口为什么报错（运行日志 / 三方接口日志）">
     <div class="card tab-card">
       <el-tabs v-model="active" class="log-tabs">
         <el-tab-pane v-if="canSysLog" name="syslog" :label="`运行日志`">
@@ -29,6 +29,10 @@
         <el-tab-pane v-if="canAi" name="ai" :label="`AI 调用日志`">
           <AiCallLogPanel v-if="loaded.ai" />
         </el-tab-pane>
+        <!-- 三方任务系统（docs/34）：每次调用 TMS 接口的记录（`task_tms_api_log`） -->
+        <el-tab-pane v-if="canTmsApi" name="tms" :label="`三方接口日志`">
+          <TmsApiLogPanel v-if="loaded.tms" />
+        </el-tab-pane>
       </el-tabs>
     </div>
   </PageContainer>
@@ -39,12 +43,13 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import AiCallLogPanel from '@/components/system/AiCallLogPanel.vue'
+import TmsApiLogPanel from '@/components/system/TmsApiLogPanel.vue'
 import AuditLogPanel from '@/components/system/AuditLogPanel.vue'
 import SysLogPanel from '@/components/system/SysLogPanel.vue'
 import PageContainer from '@/components/common/PageContainer.vue'
 import { useAuthStore } from '@/stores/auth'
 
-type TabKey = 'syslog' | 'audit' | 'ai'
+type TabKey = 'syslog' | 'audit' | 'ai' | 'tms'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -52,9 +57,11 @@ const route = useRoute()
 const canSysLog = computed(() => auth.hasPage('sys.log') && auth.has('log:view'))
 const canAudit = computed(() => auth.hasPage('sys.audit') && auth.has('audit:view'))
 const canAi = computed(() => auth.hasPage('sys.ai') && auth.has('ai:view'))
+// 三方接口日志：log:view（系统日志同码，默认仅 admin）或 tms:config（三方对接配置）均可看
+const canTmsApi = computed(() => auth.has('log:view') || auth.has('tms:config'))
 
 const active = ref<TabKey>('syslog')
-const loaded = reactive<Record<TabKey, boolean>>({ syslog: false, audit: false, ai: false })
+const loaded = reactive<Record<TabKey, boolean>>({ syslog: false, audit: false, ai: false, tms: false })
 
 /** 当前可见的 tab（按固定顺序：排查高频的运行日志在前） */
 const availableTabs = computed<TabKey[]>(() => {
@@ -62,6 +69,7 @@ const availableTabs = computed<TabKey[]>(() => {
   if (canSysLog.value) list.push('syslog')
   if (canAudit.value) list.push('audit')
   if (canAi.value) list.push('ai')
+  if (canTmsApi.value) list.push('tms')
   return list
 })
 

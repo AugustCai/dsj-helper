@@ -64,6 +64,8 @@ class TaskCreateIn(BaseModel):
     assignee_id: int | None = Field(default=None, description="建单时直接指派处理人")
     # 附件（v1.8 / 第 13 轮）：不再只限图片，与详情页「问题描述附件」同口径（≤20）
     file_ids: list[int] = Field(default_factory=list, max_length=10, description="问题描述附件（≤10，图片/文件均可）")
+    # 三方任务系统（docs/34）：勾选「同时同步到三方任务系统」时 true（需 task:tms_sync 操作权限）
+    sync_to_tms: bool = Field(default=False, description="创建后是否同步到三方任务系统（TMS）")
 
 
 class ImageTaskRecognizeIn(BaseModel):

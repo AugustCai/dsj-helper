@@ -271,6 +271,39 @@
         </div>
         <TaskProgressList :items="task.progress || []" />
       </div>
+
+      <!-- 三方任务系统（TMS，docs/34）：总开关关闭（tms.enabled=false）或未关联时同步按钮一律不渲染 -->
+      <div v-if="tmsInfo" class="card tms-card">
+        <div class="card-title">
+          三方系统（TMS）
+          <template v-if="tmsInfo.enabled && auth.has('task:tms_sync')">
+            <el-button
+              v-if="tmsInfo.can_push"
+              size="small"
+              type="primary"
+              plain
+              :loading="busy === 'tms'"
+              style="margin-left: 8px"
+              @click="doTmsSync('local')"
+            >
+              {{ tmsInfo.linked ? '同步到三方系统' : '同步到三方系统（创建并关联）' }}
+            </el-button>
+            <el-button v-if="tmsInfo.can_resolve" size="small" plain :loading="busy === 'tms'" @click="doTmsSync('remote')">按三方覆盖</el-button>
+          </template>
+        </div>
+        <div v-if="!tmsInfo.enabled" class="term-hint">三方对接未开启（开启后可在 系统设置 → 工作任务 配置；当前同步入口已屏蔽）。</div>
+        <template v-else>
+          <div v-if="tmsInfo.linked" class="tms-info-row">
+            <el-tag size="small" type="primary" effect="plain">TMS #{{ tmsInfo.tms_task_id }}</el-tag>
+            <el-tag v-if="tmsInfo.tms_status" size="small" effect="plain">三方状态：{{ tmsInfo.tms_status_label || tmsInfo.tms_status }}</el-tag>
+            <el-tag v-if="tmsInfo.tms_progress_percent != null" size="small" type="info" effect="plain">三方进度 {{ tmsInfo.tms_progress_percent }}%</el-tag>
+            <span v-if="tmsInfo.synced_at" class="term-hint">最近同步：{{ fmtTime(tmsInfo.synced_at) }}</span>
+          </div>
+          <div v-else class="term-hint">未关联三方任务。<template v-if="tmsInfo.can_push_reason">（{{ tmsInfo.can_push_reason }}）</template></div>
+          <div v-if="tmsInfo.pending_local_change" class="term-hint">本地有未同步到三方的修改，可点「同步到三方系统」。</div>
+          <div v-if="tmsInfo.error" class="text-danger tms-error">{{ tmsInfo.error }}</div>
+        </template>
+      </div>
     </div>
 
     <!-- 操作区（按当前状态显示，§13.2）
@@ -718,6 +751,7 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { patch, post, put } from '@/api/http'
+import { syncTmsTask } from '@/api/tms'
 import { listAllProjects, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
@@ -801,6 +835,39 @@ const canSeeProjects = computed(() => auth.hasPage('proj.list'))
 const auth = useAuthStore()
 
 const busy = ref('')
+
+/* ------------------------------------------------ 三方任务系统（TMS，docs/34） */
+const tmsInfo = computed(() => (props.task?.tms as Record<string, any> | undefined) || null)
+
+async function doTmsSync(resolve: 'local' | 'remote' = 'local') {
+  if (!props.task?.id) return
+  const linked = !!tmsInfo.value?.linked
+  const tip = resolve === 'remote'
+    ? '将用三方系统的字段覆盖本地任务（标题/分类/优先级/负责人/截止时间/需求描述），确定继续？'
+    : linked
+      ? '将把本地任务当前信息更新到三方任务系统（TMS），确定继续？'
+      : '将在三方任务系统（TMS）创建任务并关联，确定继续？'
+  try {
+    await ElMessageBox.confirm(tip, '同步到三方系统', { type: 'warning', confirmButtonText: '确定同步', cancelButtonText: '取消' })
+  } catch {
+    return
+  }
+  busy.value = 'tms'
+  try {
+    const res = await syncTmsTask(props.task.id, resolve === 'remote' ? { resolve: 'remote' } : {})
+    if (res?.ok) {
+      ElMessage.success(`已同步到三方系统${res.tms_task_id ? `（TMS #${res.tms_task_id}）` : ''}`)
+      emit('updated')
+    } else {
+      ElMessage.warning(res?.error || '同步失败')
+      emit('updated')
+    }
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    busy.value = ''
+  }
+}
 const dialogVisible = ref(false)
 const assignForm = reactive<{ assignee_id: number | null; due_at: string | null; content: string }>({
   assignee_id: null,

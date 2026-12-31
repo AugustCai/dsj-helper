@@ -2,6 +2,10 @@
   <PageContainer title="任务列表" :sub="subTitle">
     <template #actions>
       <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+      <!-- 三方任务系统（docs/34）：仅当「开启三方」总开关打开（tmsMeta.enabled）且有 task:tms_sync 权限时渲染 -->
+      <el-button v-if="tmsMeta.enabled && auth.has('task:tms_sync')" :icon="Connection" :loading="tmsSyncing" @click="openTmsSync">
+        同步三方任务
+      </el-button>
       <el-button :icon="Picture" v-has-perm="'task:create'" @click="imageVisible = true">从图片创建</el-button>
       <el-button type="primary" :icon="Plus" v-has-perm="'task:create'" @click="openCreate">新建任务</el-button>
     </template>
@@ -808,6 +812,13 @@
             <el-option v-for="u in userOptionsAll" :key="u.id" :label="u.display_name" :value="u.id" />
           </el-select>
         </el-form-item>
+        <!-- 三方任务系统（docs/34）：总开关关闭（tmsMeta.enabled=false）或无 task:tms_sync 权限时整行不渲染 -->
+        <el-form-item v-if="tmsMeta.enabled && auth.has('task:tms_sync')" label="同步三方任务系统">
+          <el-checkbox v-model="createForm.sync_to_tms">同时同步到三方任务系统（TMS）</el-checkbox>
+          <div class="term-hint">
+            创建后把标题、分类、优先级、负责人、截止时间推送到 TMS；处理记录与进度会自动汇报到 TMS。TMS 不可用不影响建单。
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <!-- 取消也要过脏检查：直接 `createVisible = false` 会绕过 before-close 静默丢弃 -->
@@ -829,6 +840,53 @@
 
     <!-- 从图片识别创建任务 -->
     <ImageTaskDialog v-model="imageVisible" @created="load" />
+
+    <!-- 同步三方任务（docs/34）：手动拉取 + 可选回推 -->
+    <el-dialog v-model="tmsSyncVisible" title="同步三方任务（TMS）" width="480px">
+      <el-alert type="info" :closable="false" show-icon class="tms-sync-tip"
+        title="从三方任务系统拉取指定接收日期范围内的任务，合并到本系统（已关联的任务按冲突策略处理）"
+      />
+      <el-form label-width="110px" class="mt-12">
+        <el-form-item label="同步方式">
+          <el-radio-group v-model="tmsSyncMode">
+            <el-radio value="pull">仅拉取三方任务</el-radio>
+            <el-radio value="both">拉取并回推本地修改</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="接收日期从">
+          <el-date-picker v-model="tmsSyncStart" type="date" value-format="YYYY-MM-DD" placeholder="默认按配置回溯窗口" clearable />
+        </el-form-item>
+        <el-form-item label="到">
+          <el-date-picker v-model="tmsSyncEnd" type="date" value-format="YYYY-MM-DD" placeholder="默认今天" clearable />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="tmsSyncVisible = false">取消</el-button>
+        <el-button type="primary" :loading="tmsSyncing" @click="doTmsSync">开始同步</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 同步结果 -->
+    <el-dialog v-model="tmsResultVisible" title="三方任务同步结果" width="520px">
+      <template v-if="tmsResult">
+        <el-alert v-if="!tmsResult.ok" type="error" :closable="false" show-icon :title="tmsResult.error || '同步失败'" />
+        <div v-else class="tms-result-grid">
+          <div><span>拉取</span><b>{{ tmsResult.total }}</b></div>
+          <div><span>新增</span><b>{{ tmsResult.created }}</b></div>
+          <div><span>更新</span><b>{{ tmsResult.updated }}</b></div>
+          <div><span>未变化</span><b>{{ tmsResult.unchanged }}</b></div>
+          <div><span>进度入库</span><b>{{ tmsResult.progress_imported }}</b></div>
+          <div><span>冲突</span><b>{{ tmsResult.conflicts }}</b></div>
+          <div><span>跳过</span><b>{{ tmsResult.skipped }}</b></div>
+          <div><span>失败</span><b>{{ tmsResult.errors }}</b></div>
+        </div>
+        <div v-if="tmsResult.trace_id" class="term-hint">traceId：{{ tmsResult.trace_id }}</div>
+      </template>
+      <template #footer>
+        <el-button @click="tmsResultVisible = false">关闭</el-button>
+        <el-button type="primary" @click="closeTmsResult">确定并刷新列表</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 批量派发（需求 2）：整批派给同一个处理人 -->
     <el-dialog
@@ -877,12 +935,13 @@
 </template>
 
 <script setup lang="ts">
-import { ArrowDown, ArrowRight, Grid, InfoFilled, List, MagicStick, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, Connection, Grid, InfoFilled, List, MagicStick, Picture, Plus, QuestionFilled, Refresh, Search, SortDown, SortUp, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { get, post } from '@/api/http'
+import { getTmsTaskMeta, syncTmsTasks, type TmsPullStats, type TmsTaskMeta } from '@/api/tms'
 import { listAllProjects, listPhases, projectNameMap, taskTitleWithProject, type Project, type ProjectPhase } from '@/api/project'
 import {
   aiDraftTask,
@@ -1378,6 +1437,7 @@ const createForm = reactive<any>({
   assignee_id: undefined,
   problem: '',
   file_ids: [] as number[],
+  sync_to_tms: false,
 })
 
 /* ------------------------------------------------ 建单：分类模板铺正文（docs/22 §5.2 核心） */
@@ -2243,6 +2303,7 @@ async function searchResources(kw: string) {
  * 但**不自动预填正文**（`ops_other` 的模板为空）——避免用户没选分类就被塞一段模板。
  */
 function openCreate() {
+  void loadTmsMeta()
   if (!categoryOptions.value.length) {
     // 分类加载失败/还没拉到：先拉一次，避免下拉是空的
     void loadCategories()
@@ -2290,6 +2351,7 @@ function resetCreate() {
     assignee_id: undefined,
     problem: '',
     file_ids: [],
+    sync_to_tms: false,
   })
   problemAttachments.value = []
   // 模板快照/变量值必须一起清，否则下一次建单会拿上一次的快照去"替换"
@@ -2371,9 +2433,13 @@ async function doCreate() {
       payload.description = createForm.description || undefined
       payload.content_md = createForm.description || undefined
     }
+    if (createForm.sync_to_tms && tmsMeta.enabled && auth.has('task:tms_sync')) {
+      payload.sync_to_tms = true
+    }
     const res = await post<any>('/tasks', payload)
     createVisible.value = false
-    ElMessage.success('任务已创建')
+    if (res?.tms?.requested) ElMessage.success('任务已创建，正在同步到三方任务系统')
+    else ElMessage.success('任务已创建')
     if (res?.id) router.push(`/task/${res.id}`)
     else load()
     void loadStats()
@@ -2413,7 +2479,59 @@ watch(
   },
 )
 
+/* ------------------------------------------------ 三方任务系统（docs/34） */
+const tmsMeta = reactive<TmsTaskMeta>({ configured: false, enabled: false, can_sync: false, can_push: false, category_map_ready: true })
+const tmsSyncVisible = ref(false)
+const tmsResultVisible = ref(false)
+const tmsSyncing = ref(false)
+const tmsSyncMode = ref<'pull' | 'both'>('pull')
+const tmsSyncStart = ref<string>('')
+const tmsSyncEnd = ref<string>('')
+const tmsResult = ref<TmsPullStats | null>(null)
+
+async function loadTmsMeta() {
+  try {
+    const m = await getTmsTaskMeta()
+    Object.assign(tmsMeta, m)
+  } catch {
+    tmsMeta.enabled = false
+  }
+}
+
+function openTmsSync() {
+  tmsSyncStart.value = ''
+  tmsSyncEnd.value = ''
+  tmsSyncMode.value = 'pull'
+  tmsSyncVisible.value = true
+}
+
+async function doTmsSync() {
+  tmsSyncing.value = true
+  try {
+    const payload: { mode: 'pull' | 'both'; start?: string; end?: string } = { mode: tmsSyncMode.value }
+    if (tmsSyncStart.value) payload.start = tmsSyncStart.value
+    if (tmsSyncEnd.value) payload.end = tmsSyncEnd.value
+    const res = await syncTmsTasks(payload)
+    tmsSyncVisible.value = false
+    tmsResult.value = res
+    tmsResultVisible.value = true
+    if (!res.ok) ElMessage.warning(res.error || '同步失败')
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    tmsSyncing.value = false
+  }
+}
+
+function closeTmsResult() {
+  tmsResultVisible.value = false
+  void loadTmsMeta()
+  void load()
+  void loadStats()
+}
+
 onMounted(async () => {
+  void loadTmsMeta()
   void loadProjects() // 需求 4c：一次拉全量专项，填标题前缀映射 + 建单下拉
   if (route.query.view === 'group') viewMode.value = 'group'
   if (route.query.status) statusList.value = String(route.query.status).split(',')

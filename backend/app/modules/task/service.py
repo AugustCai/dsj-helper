@@ -27,6 +27,8 @@ from app.core.permissions import SCOPE_ALL, SCOPE_TEAM, CurrentUser, team_user_i
 from app.modules.task import categories as cat
 from app.modules.task.models import (
     ACT_AI_GENERATE,
+    ACT_TMS_IMPORT,
+    ACT_TMS_PROGRESS,
     ACT_COMMENT,
     ACT_CREATE,
     ACT_EDIT,
@@ -188,6 +190,8 @@ ACTION_LABELS: dict[str, str] = {
     ACT_STOP: "停止任务",
     ACT_SUSPEND: "挂起",
     ACT_RESUME: "恢复",
+    ACT_TMS_PROGRESS: "三方进度",
+    ACT_TMS_IMPORT: "三方导入",
 }
 
 # 动作的权限点（`permission_def.ACTIONS` 里的权限码）。**只有一处口径**：
@@ -646,6 +650,13 @@ def serialize_brief(
         "suspended_by_name": (names or {}).get(getattr(row, "suspended_by", None)),
         "resume_status": getattr(row, "resume_status", None),
         "stop_reason": getattr(row, "stop_reason", None),
+        # 三方任务系统（docs/34）：列表徽标/筛选用（不触发额外查询）
+        "tms_task_id": getattr(row, "tms_task_id", None),
+        "tms_sync_state": getattr(row, "tms_sync_state", "") or "",
+        "tms_status": getattr(row, "tms_status", None),
+        "tms_progress_percent": getattr(row, "tms_progress_percent", None),
+        "tms_origin": getattr(row, "tms_origin", "") or "",
+        "tms_sync_error": getattr(row, "tms_sync_error", None),
         "ai_generated": bool(row.ai_generated),
         "updated_at": as_iso(row.updated_at),
         "created_at": as_iso(row.created_at),
@@ -811,6 +822,14 @@ def serialize_detail(db: Session, row: Task, user: CurrentUser | None = None) ->
             "urge": _urge_brief(db, row, user),
         }
     )
+    # 三方任务系统（docs/34）：判定全在后端（同 urge 口径），前端只显隐
+    try:
+        from app.modules.task import tms_hooks as _tms_hooks
+
+        base["tms"] = _tms_hooks.tms_brief(db, row, user)
+    except Exception as exc:  # noqa: BLE001 - 绝不弄挂详情
+        logger.warning("组装 tms 状态块失败（task=%s）：%s", getattr(row, "id", None), exc)
+        base["tms"] = {"enabled": False, "linked": False, "can_push": False, "can_push_reason": "状态读取失败"}
     # 详情用精确进度（带子任务完成度），覆盖 brief 里按状态粗算的值
     sub_summary = base.get("subtasks") or {}
     base["progress_info"] = progress_of_task(row, sub_summary.get("stats"))
@@ -1058,6 +1077,9 @@ def list_progress(db: Session, task_id: int) -> list[dict[str, Any]]:
                 # 附件元信息（缺失的文件自动跳过，不出现 `附件 #id` 这种空壳）
                 "files": [meta[f] for f in file_ids if f in meta],
                 "rejected_from": r.rejected_from,
+                "source": getattr(r, "source", "local") or "local",
+                "tms_author": getattr(r, "tms_author", None),
+                "tms_percent": getattr(r, "tms_percent", None),
                 "created_at": as_iso(r.created_at),
             }
         )
@@ -1924,6 +1946,7 @@ def create_task(
     category_template_values: dict[str, Any] | None = None,
     allow_default_category: bool = True,
     category: TaskCategory | None = None,
+    sync_to_tms: bool = False,
 ) -> Task:
     """建任务（docs/18 §4.2 / §6.5，分类改造见 docs/22 §4.4）。
 
@@ -2124,6 +2147,16 @@ def create_task(
             biz_id=row.id,
             link=f"/task/{row.id}",
         )
+    if sync_to_tms:
+        # 三方任务系统（docs/34）：同事务写 outbox（不做网络请求；提交后由 router 触发投递）
+        try:
+            from app.modules.task import tms_hooks as _tms_hooks
+
+            lid = _tms_hooks.enqueue_task_create(db, row, user)
+            if lid:
+                setattr(row, "_tms_log_id", lid)
+        except Exception as exc:  # noqa: BLE001 - 钩子失败绝不影响建单
+            logger.warning("TMS 建单 outbox 写入失败（task=%s）：%s", getattr(row, "id", None), exc)
     return row
 
 
