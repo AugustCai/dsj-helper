@@ -289,6 +289,8 @@
               {{ tmsInfo.linked ? '同步到三方系统' : '同步到三方系统（创建并关联）' }}
             </el-button>
             <el-button v-if="tmsInfo.can_resolve" size="small" plain :loading="busy === 'tms'" @click="doTmsSync('remote')">按三方覆盖</el-button>
+            <el-button v-if="tmsInfo.linked" size="small" :loading="busy === 'tms-refresh'" @click="doTmsRefresh">刷新三方状态</el-button>
+            <el-button v-if="tmsInfo.state === 'missing'" size="small" type="warning" plain :loading="busy === 'tms'" @click="doTmsSync('recreate')">解除关联并重新创建</el-button>
           </template>
         </div>
         <div v-if="!tmsInfo.enabled" class="term-hint">三方对接未开启（开启后可在 系统设置 → 工作任务 配置；当前同步入口已屏蔽）。</div>
@@ -751,7 +753,7 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { patch, post, put } from '@/api/http'
-import { syncTmsTask } from '@/api/tms'
+import { refreshTmsTask, syncTmsTask } from '@/api/tms'
 import { listAllProjects, taskTitleWithProject, type ProjectNameMap } from '@/api/project'
 import { listTaskCategories, type TaskCategory } from '@/api/taskCategory'
 import { fetchUserOptions, type UserOption } from '@/api/users'
@@ -844,9 +846,11 @@ async function doTmsSync(resolve: 'local' | 'remote' = 'local') {
   const linked = !!tmsInfo.value?.linked
   const tip = resolve === 'remote'
     ? '将用三方系统的字段覆盖本地任务（标题/分类/优先级/负责人/截止时间/需求描述），确定继续？'
-    : linked
-      ? '将把本地任务当前信息更新到三方任务系统（TMS），确定继续？'
-      : '将在三方任务系统（TMS）创建任务并关联，确定继续？'
+    : resolve === 'recreate'
+      ? '将解除与当前三方任务的关联，并在三方系统重新创建一个任务，确定继续？'
+      : linked
+        ? '将把本地任务当前信息更新到三方任务系统（TMS），确定继续？'
+        : '将在三方任务系统（TMS）创建任务并关联，确定继续？'
   try {
     await ElMessageBox.confirm(tip, '同步到三方系统', { type: 'warning', confirmButtonText: '确定同步', cancelButtonText: '取消' })
   } catch {
@@ -854,12 +858,33 @@ async function doTmsSync(resolve: 'local' | 'remote' = 'local') {
   }
   busy.value = 'tms'
   try {
-    const res = await syncTmsTask(props.task.id, resolve === 'remote' ? { resolve: 'remote' } : {})
+    const payload = resolve === 'local' ? {} : { resolve }
+    const res = await syncTmsTask(props.task.id, payload)
     if (res?.ok) {
       ElMessage.success(`已同步到三方系统${res.tms_task_id ? `（TMS #${res.tms_task_id}）` : ''}`)
       emit('updated')
     } else {
       ElMessage.warning(res?.error || '同步失败')
+      emit('updated')
+    }
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function doTmsRefresh() {
+  if (!props.task?.id) return
+  busy.value = 'tms-refresh'
+  try {
+    const res = await refreshTmsTask(props.task.id)
+    if (res?.ok) {
+      const extra = res.progress_added ? `，新增三方进度 ${res.progress_added} 条` : ''
+      ElMessage.success(`已刷新三方状态${extra}`)
+      emit('updated')
+    } else {
+      ElMessage.warning(res?.error || '刷新失败')
       emit('updated')
     }
   } catch {

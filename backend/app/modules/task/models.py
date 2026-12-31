@@ -373,6 +373,7 @@ class TaskProgress(PkMixin, Base):
     __table_args__ = (
         Index("idx_task_progress_task_created", "task_id", "created_at"),
         Index("idx_task_progress_action", "task_id", "action"),
+        Index("idx_task_progress_tms_ref", "task_id", "tms_ref"),
     )
 
     task_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="任务 id")
@@ -395,12 +396,6 @@ class TaskProgress(PkMixin, Base):
     tms_author: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="三方汇报人原始显示名")
     tms_percent: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="该条进展同时汇报的进度（0~98）")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_utc, comment="创建时间(UTC)")
-
-    __table_args__ = (
-        Index("idx_task_progress_task_created", "task_id", "created_at"),
-        Index("idx_task_progress_action", "task_id", "action"),
-        Index("idx_task_progress_tms_ref", "task_id", "tms_ref"),
-    )
 
 
 class TaskAlert(Base):

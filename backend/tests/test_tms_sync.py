@@ -372,3 +372,53 @@ def test_worker_tick_runs_auto_pull_when_due(b3, monkeypatch):
         assert logs and logs[-1].status == "success"
     finally:
         db.close()
+
+
+# ====================================================================== 单任务刷新三方状态 + 路由顺序
+def test_refresh_single_task_and_route_order(b3, monkeypatch):
+    ctx = b3
+    _enable(ctx, strict_user_check=False)
+    calls = []
+
+    def handler(rec):
+        url = rec["url"]
+        calls.append(rec)
+        if url.endswith("/openapi/save"):
+            return _ok_save(rec)
+        if url.endswith("/openapi/query"):
+            return FakeResp(200, {"code": 0, "msg": "OK", "data": {"total": 1, "items": [{
+                "id": 101, "seqNo": 101, "title": "三方改名后的标题", "requirement": "三方需求",
+                "categoryName": "其他工作", "urgencyName": "每日盯办", "status": "DOING", "progressPercent": 55,
+                "receivedDate": "2026-12-30", "planStartDate": "2026-12-30", "planEndDate": "2026-12-31",
+                "reporterName": "管理员", "ownerName": "管理员", "assigneeNames": "",
+                "createdAt": "2026-12-30 09:00:00", "updatedAt": "2026-12-30 10:00:00",
+                "progresses": [{"content": "刷新带回来的进度", "percent": 55, "authorName": "管理员", "createdAt": "2026-12-30 10:00:00"}],
+                "subtasks": [],
+            }]}, "traceId": "tr-refresh"})
+        raise AssertionError(url)
+
+    _install_httpx(monkeypatch, handler)
+    out = _create(ctx, sync_to_tms=True)
+    tid = out["id"]
+    from app.modules.task import tms_sync
+
+    db = ctx.fresh()
+    try:
+        tms_sync.deliver_pending(db)
+        db.commit()
+    finally:
+        db.close()
+    res = api_ok(ctx.client().post(f"{BASE}/tasks/{tid}/tms/refresh", json={}, headers=ctx.headers("admin")))
+    assert res["ok"] is True and res["updated"] is True and res["progress_added"] == 1
+    assert res["tms_progress_percent"] == 55
+    detail = api_ok(ctx.client().get(f"{BASE}/tasks/{tid}", headers=ctx.headers("admin")))
+    assert detail["title"] == "三方改名后的标题"
+    assert any(p.get("source") == "tms" and p.get("content") == "刷新带回来的进度" for p in detail["progress"])
+
+    # 路由顺序：静态子路径必须排在动态之前
+    from app.main import app
+
+    paths = [getattr(r, "path", "") for r in app.routes]
+    assert paths.index("/api/v1/tasks/tms/meta") < paths.index("/api/v1/tasks/{task_id}")
+    assert paths.index("/api/v1/tasks/tms/sync") < paths.index("/api/v1/tasks/{task_id}")
+    assert paths.index("/api/v1/system/tms-api-logs/meta") < paths.index("/api/v1/system/tms-api-logs/{log_id}")

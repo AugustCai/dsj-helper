@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import AppError, not_found
 from app.core.permissions import CurrentUser, require_action, require_page
-from app.core.timeutil import as_iso, local_date_of, now_utc, to_local
+from app.core.timeutil import as_iso, now_utc
 from app.db.session import get_db
 from app.modules.task import tms_config, tms_sync, tms_usermap
 from app.modules.task.models import Task
@@ -444,6 +444,21 @@ def sync_tasks_from_tms(
     stats = tms_sync.pull(db, start=start, end=end, trigger="manual", operator_id=current.id, push=do_push)
     db.commit()
     return stats
+
+
+@router.post("/tasks/{task_id}/tms/refresh")
+def refresh_single_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(require_action("task.list.tms_sync")),
+):
+    """刷新三方状态：按 taskId 查询一次 TMS 并走三向合并（不回推）。"""
+    from app.modules.task import service as task_service
+
+    row = task_service.get_task_or_404(db, task_id, current)
+    out = tms_sync.refresh_task(db, row, operator_id=current.id)
+    db.commit()
+    return out
 
 
 @router.post("/tasks/{task_id}/tms/sync")

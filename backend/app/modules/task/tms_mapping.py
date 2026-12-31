@@ -8,8 +8,6 @@ import re
 from typing import Any
 
 from app.modules.task.models import (
-    PRIORITIES,
-    PRIORITY_LABELS,
     TASK_STATUS_ASSIGNED,
     TASK_STATUS_CLOSED,
     TASK_STATUS_PENDING_RECEIVE,
@@ -51,9 +49,6 @@ LOCAL_TO_TMS_STATUS: dict[str, str | None] = {
     TASK_STATUS_CLOSED: None,  # TMS 不接受通过接口置完成/取消（L1/L2）
 }
 
-TMS_STATUS_LABEL_CN = TMS_STATUS_LABELS
-
-
 def tms_status_label(code: str | None) -> str:
     return TMS_STATUS_LABELS.get(str(code or ""), str(code or ""))
 
@@ -71,10 +66,6 @@ def urgency_of(priority: str | None, urgency_map: dict[str, str] | None = None) 
 
 def priority_of_urgency(name: str | None) -> str:
     return URGENCY_REVERSE.get(str(name or "").strip(), "P2")
-
-
-def priority_label_cn(priority: str | None) -> str:
-    return PRIORITY_LABELS.get(str(priority or "").upper(), str(priority or ""))
 
 
 # ---------------------------------------------------------------- 人员名

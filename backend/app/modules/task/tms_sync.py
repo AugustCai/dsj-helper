@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.errors import AppError, conflict, validation_error
+from app.core.errors import AppError, validation_error
 from app.core.logging import get_logger
 from app.core.timeutil import local_date_of, local_day_start_utc, local_tz, now_utc, today_local
 from app.modules.task import tms_config, tms_mapping, tms_usermap
@@ -1000,6 +1000,7 @@ def pull(
         "skipped": 0,
         "errors": 0,
         "pushed": {"success": 0, "failed": 0},
+        "duration_ms": None,
         "log_id": log.id,
         "window": {"start": start.isoformat(), "end": end.isoformat()},
     }
@@ -1084,6 +1085,7 @@ def pull(
                 stats["pushed"]["failed"] += 1
                 logger.warning("TMS 回推失败（log=%s）：%s", plog.id, exc)
     stats["ok"] = True
+    stats["duration_ms"] = res.duration_ms
     _fill_log_from_result(log, res, status=TMS_LOG_SUCCESS if stats["errors"] == 0 else TMS_LOG_FAILED)
     log.response_summary = json.dumps({k: stats[k] for k in ("total", "created", "updated", "unchanged", "conflicts", "progress_imported", "skipped", "errors")}, ensure_ascii=False)
     log.error_msg = None if stats["errors"] == 0 else f"{stats['errors']} 条任务处理失败"[:500]
@@ -1146,6 +1148,52 @@ def test_connection(db: Session, *, base_url: str | None = None, secret: str | N
         "sample_categories": cats[:50],
         "sample_urgencies": urgs[:20],
         "sample_users": sorted(users)[:100],
+        "log_id": log.id,
+    }
+
+def refresh_task(db: Session, row: Task, *, operator_id: int | None = None) -> dict[str, Any]:
+    """刷新单个任务的三方状态：按 taskId 查询一次 TMS，走三向合并（不回推）。"""
+    config = tms_config.get_config(db)
+    ensure_enabled(config)
+    if not row.tms_task_id:
+        raise _err("TMS_TASK_NOT_LINKED", "任务未关联三方任务，无法刷新三方状态")
+    log = create_log(
+        db, direction="in", action="pull", task_id=row.id, tms_task_id=row.tms_task_id,
+        trigger="manual", status=TMS_LOG_PENDING, payload={"taskId": int(row.tms_task_id)}, operator_id=operator_id,
+    )
+    client = client_from_config(config, db=db, log_ctx={"sync_log_id": log.id, "task_id": row.id, "operator_id": operator_id, "trigger": "manual"})
+    res = client.query({"taskId": int(row.tms_task_id)})
+    if not res.ok:
+        msg = translate_error(res)
+        _fill_log_from_result(log, res, status=TMS_LOG_FAILED, error_msg=msg)
+        log.attempts = int(log.attempts or 0) + 1
+        db.flush()
+        return {"ok": False, "error": msg, "trace_id": res.trace_id, "log_id": log.id}
+    data = res.data if isinstance(res.data, dict) else {}
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+    if not items:
+        msg = "三方未返回该任务（可能已被删除）"
+        row.tms_sync_state = TMS_STATE_MISSING
+        row.tms_sync_error = msg
+        _fill_log_from_result(log, res, status=TMS_LOG_SKIPPED, error_msg=msg)
+        db.flush()
+        return {"ok": False, "error": msg, "log_id": log.id}
+    item = items[0]
+    _collect_known(db, [item])
+    m = _merge_existing(db, row, item, config, operator_id=operator_id)
+    _fill_log_from_result(log, res, status=TMS_LOG_SUCCESS)
+    log.response_summary = json.dumps(
+        {"taskId": row.tms_task_id, "updated": m["updated"], "conflicts": len(m["conflicts"]), "progress_added": m["progress_added"]},
+        ensure_ascii=False,
+    )
+    db.flush()
+    return {
+        "ok": True,
+        "updated": bool(m["updated"]),
+        "conflicts": m["conflicts"],
+        "progress_added": int(m["progress_added"] or 0),
+        "tms_status": row.tms_status,
+        "tms_progress_percent": row.tms_progress_percent,
         "log_id": log.id,
     }
 

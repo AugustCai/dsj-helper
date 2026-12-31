@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -296,10 +296,6 @@ def validate_and_normalize(db: Session, payload: dict[str, Any]) -> dict[str, An
             "default": str(rm.get("default") or "新增需求").strip() or "新增需求",
             "alert": str(rm.get("alert") or "问题报障").strip() or "问题报障",
         }
-    # 时间字段统一字符串
-    if "first_sync_from" in out and out["first_sync_from"] is None:
-        out.pop("first_sync_from")
-        out["first_sync_from"] = None
     return out
 
 
@@ -339,12 +335,16 @@ def patch_state(db: Session, **kw: Any) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ 调度判定（纯函数）
 def _parse_iso(value: Any) -> datetime | None:
+    """ISO 字符串 → UTC naive（带时区则转 UTC；解析失败返回 None）。"""
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=None) if "+" in str(value) else datetime.fromisoformat(str(value))
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def due(now: datetime, config: dict[str, Any], state: dict[str, Any]) -> bool:

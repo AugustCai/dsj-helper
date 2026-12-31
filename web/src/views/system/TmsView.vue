@@ -547,7 +547,7 @@ onMounted(loadAll)
 .ml-12 { margin-left: 12px; }
 .mb-12 { margin-bottom: 12px; }
 .test-result { display: flex; flex-direction: column; gap: 4px; }
-.urgent-row, .urgency-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.urgency-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cat-match { display: flex; flex-wrap: wrap; gap: 6px; }
 .cat-tag { margin: 0; }
 .map-editor { display: flex; flex-direction: column; gap: 8px; }

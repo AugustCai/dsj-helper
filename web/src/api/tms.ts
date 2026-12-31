@@ -161,6 +161,11 @@ export const getTmsSyncLogs = (params: Record<string, unknown> = {}) => get<{ to
 // ---------------------------------------------------------------- 任务侧
 export const getTmsTaskMeta = () => get<TmsTaskMeta>('/tasks/tms/meta')
 export const syncTmsTasks = (payload: { mode?: 'pull' | 'both'; start?: string; end?: string; push?: boolean } = {}) => post<TmsPullStats>('/tasks/tms/sync', payload)
+export const refreshTmsTask = (taskId: number) =>
+  post<{ ok: boolean; updated?: boolean; conflicts?: Array<{ field: string; local: string; remote: string }>; progress_added?: number; tms_status?: string | null; tms_progress_percent?: number | null; error?: string; trace_id?: string; log_id?: number }>(
+    `/tasks/${taskId}/tms/refresh`,
+    {},
+  )
 export const syncTmsTask = (taskId: number, payload: { resolve?: 'local' | 'remote' | 'recreate' } = {}) =>
   post<{ ok: boolean; action?: string; tms_task_id?: number | null; tms_seq_no?: string | null; tms_status?: string | null; error?: string; log_id?: number }>(`/tasks/${taskId}/tms/sync`, payload)
 

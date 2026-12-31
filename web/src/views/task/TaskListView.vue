@@ -880,7 +880,10 @@
           <div><span>跳过</span><b>{{ tmsResult.skipped }}</b></div>
           <div><span>失败</span><b>{{ tmsResult.errors }}</b></div>
         </div>
-        <div v-if="tmsResult.trace_id" class="term-hint">traceId：{{ tmsResult.trace_id }}</div>
+        <div v-if="tmsResult.trace_id" class="term-hint">
+          traceId：{{ tmsResult.trace_id }}
+          <el-button v-if="canViewTmsApiLog" text size="small" type="primary" @click="goTmsApiLog(tmsResult.trace_id!)">查看接口日志</el-button>
+        </div>
       </template>
       <template #footer>
         <el-button @click="tmsResultVisible = false">关闭</el-button>
@@ -2521,6 +2524,13 @@ async function doTmsSync() {
   } finally {
     tmsSyncing.value = false
   }
+}
+
+const canViewTmsApiLog = computed(() => auth.has('log:view') || auth.has('tms:config'))
+
+function goTmsApiLog(traceId: string) {
+  tmsResultVisible.value = false
+  router.push({ path: '/system/logs', query: { tab: 'tms', keyword: traceId } })
 }
 
 function closeTmsResult() {
